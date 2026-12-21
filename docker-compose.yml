@@ -1,13 +1,72 @@
 services:
   mikhmon:
     build: .
+    image: mikhmon-vandiza:${MIKHMON_IMAGE_TAG:-0.9.0}
+    restart: unless-stopped
     ports:
-      - "127.0.0.1:8323:80"
+      - "127.0.0.1:${MIKHMON_PORT:-8323}:8080"
     environment:
+      MIKHMON_ENV: ${MIKHMON_ENV:-production}
+      MIKHMON_BASE_URL: ${MIKHMON_BASE_URL:-}
+      MIKHMON_TRUST_PROXY: ${MIKHMON_TRUST_PROXY:-0}
       MIKHMON_ADMIN_EMAIL: ${MIKHMON_ADMIN_EMAIL:?isi email admin}
       MIKHMON_ADMIN_PASSWORD: ${MIKHMON_ADMIN_PASSWORD:?isi kata sandi admin}
       MIKHMON_APP_KEY: ${MIKHMON_APP_KEY:?isi kunci acak panjang}
+      MIKHMON_PAYMENT_PROVIDER: ${MIKHMON_PAYMENT_PROVIDER:-manual}
+      MIKHMON_TRIPAY_API_KEY: ${MIKHMON_TRIPAY_API_KEY:-}
+      MIKHMON_TRIPAY_PRIVATE_KEY: ${MIKHMON_TRIPAY_PRIVATE_KEY:-}
+      MIKHMON_TRIPAY_MERCHANT_CODE: ${MIKHMON_TRIPAY_MERCHANT_CODE:-}
+      MIKHMON_TRIPAY_CHANNEL: ${MIKHMON_TRIPAY_CHANNEL:-QRIS}
+      MIKHMON_DUITKU_MERCHANT_CODE: ${MIKHMON_DUITKU_MERCHANT_CODE:-}
+      MIKHMON_DUITKU_API_KEY: ${MIKHMON_DUITKU_API_KEY:-}
+      MIKHMON_DUITKU_METHOD: ${MIKHMON_DUITKU_METHOD:-SP}
+      MIKHMON_SMTP_HOST: ${MIKHMON_SMTP_HOST:-}
+      MIKHMON_SMTP_PORT: ${MIKHMON_SMTP_PORT:-587}
+      MIKHMON_SMTP_USER: ${MIKHMON_SMTP_USER:-}
+      MIKHMON_SMTP_PASSWORD: ${MIKHMON_SMTP_PASSWORD:-}
+      MIKHMON_SMTP_SECURE: ${MIKHMON_SMTP_SECURE:-tls}
+      MIKHMON_MAIL_FROM: ${MIKHMON_MAIL_FROM:-support@vandiza.com}
     volumes:
       - mikhmon_storage:/var/www/html/storage
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/lock/apache2
+      - /var/log/apache2
+      - /var/run/apache2
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 1.0
+  worker:
+    build: .
+    image: mikhmon-vandiza:${MIKHMON_IMAGE_TAG:-0.9.0}
+    restart: unless-stopped
+    command: ["php", "/var/www/html/scripts/worker.php"]
+    environment:
+      MIKHMON_ENV: ${MIKHMON_ENV:-production}
+      MIKHMON_BASE_URL: ${MIKHMON_BASE_URL:-}
+      MIKHMON_ADMIN_EMAIL: ${MIKHMON_ADMIN_EMAIL:?isi email admin}
+      MIKHMON_ADMIN_PASSWORD: ${MIKHMON_ADMIN_PASSWORD:?isi kata sandi admin}
+      MIKHMON_APP_KEY: ${MIKHMON_APP_KEY:?isi kunci acak panjang}
+      MIKHMON_SMTP_HOST: ${MIKHMON_SMTP_HOST:-}
+      MIKHMON_SMTP_PORT: ${MIKHMON_SMTP_PORT:-587}
+      MIKHMON_SMTP_USER: ${MIKHMON_SMTP_USER:-}
+      MIKHMON_SMTP_PASSWORD: ${MIKHMON_SMTP_PASSWORD:-}
+      MIKHMON_SMTP_SECURE: ${MIKHMON_SMTP_SECURE:-tls}
+      MIKHMON_MAIL_FROM: ${MIKHMON_MAIL_FROM:-support@vandiza.com}
+    volumes:
+      - mikhmon_storage:/var/www/html/storage
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    cpus: 0.5
 volumes:
   mikhmon_storage:

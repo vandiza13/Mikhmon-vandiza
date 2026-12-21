@@ -1,0 +1,95 @@
+<?php
+declare(strict_types=1);
+
+function enqueue_sync_job(PDO $tenantDb, string $kind, array $payload): int {
+    $now = date('c');
+    $tenantDb->prepare("INSERT INTO sync_jobs(kind,payload,status,available_at,created_at,updated_at) VALUES(?,?,'pending',?,?,?)")
+        ->execute([$kind, json_encode($payload), time(), $now, $now]);
+    return (int)$tenantDb->lastInsertId();
+}
+function mark_voucher_sync(PDO $db, array $codes, string $status, string $error = ''): void {
+    if (!$codes) return;
+    $chunks = array_chunk(array_values($codes), 400);
+    foreach ($chunks as $chunk) {
+        $placeholders = implode(',', array_fill(0, count($chunk), '?'));
+        $st = $db->prepare("UPDATE vouchers SET sync_status=?, sync_error=?, synced_at=? WHERE code IN ($placeholders)");
+        $st->execute(array_merge([$status, $error !== '' ? $error : null, $status === 'synced' ? date('c') : null], $chunk));
+    }
+}
+function sync_voucher_batch(PDO $db, string $batch): array {
+    $router = $db->query("SELECT * FROM routers ORDER BY id LIMIT 1")->fetch();
+    $st = $db->prepare("SELECT * FROM vouchers WHERE batch=? AND sync_status!='synced' ORDER BY id");
+    $st->execute([$batch]);
+    $vouchers = $st->fetchAll();
+    if (!$vouchers) return ['ok' => true, 'created' => 0, 'failed' => [], 'message' => 'Semua voucher batch ini sudah tersinkron.'];
+    if (!$router) {
+        mark_voucher_sync($db, array_column($vouchers, 'code'), 'pending', 'Belum ada router.');
+        return ['ok' => false, 'created' => 0, 'failed' => [], 'message' => 'Belum ada router, voucher menunggu sinkronisasi.'];
+    }
+    $users = [];
+    foreach ($vouchers as $v) {
+        $users[] = [
+            'username' => $v['username'], 'password' => $v['password'], 'profile' => $v['profile'],
+            'comment' => 'voucher ' . $batch, 'validity_minutes' => (int)($v['validity_minutes'] ?? 1440),
+        ];
+    }
+    $result = router_action($router, 'add_users', ['users' => $users]);
+    $failed = is_array($result['failed'] ?? null) ? $result['failed'] : [];
+    if (($router['mode'] ?? '') === 'simulasi') {
+        mark_voucher_sync($db, array_column($vouchers, 'code'), 'simulasi', 'Mode simulasi, belum dikirim ke router nyata.');
+        return $result;
+    }
+    $failedCodes = array_keys($failed);
+    $okCodes = array_values(array_diff(array_column($vouchers, 'code'), $failedCodes));
+    // Bila koneksi putus di tengah batch, kode sesudah titik putus belum tentu
+    // dicoba. Tandai hanya yang terbukti dibuat, sisanya tetap pending.
+    $created = (int)($result['created'] ?? 0);
+    if ($created < count($okCodes)) $okCodes = array_slice($okCodes, 0, $created);
+    mark_voucher_sync($db, $okCodes, 'synced');
+    foreach ($failed as $code => $error) mark_voucher_sync($db, [$code], 'failed', (string)$error);
+    $pendingCodes = array_values(array_diff(array_column($vouchers, 'code'), $okCodes, $failedCodes));
+    mark_voucher_sync($db, $pendingCodes, 'pending', 'Sinkronisasi belum selesai, akan dicoba lagi.');
+    $db->prepare("UPDATE routers SET last_status=?, last_seen_at=? WHERE id=?")
+        ->execute([$result['message'], date('c'), (int)$router['id']]);
+    return $result;
+}
+function process_sync_jobs_for_tenant(int $tenantId, int $limit = 10): array {
+    $db = tenant_db($tenantId);
+    $st = $db->prepare("SELECT * FROM sync_jobs WHERE status IN ('pending','failed') AND available_at<=? ORDER BY id LIMIT ?");
+    $st->bindValue(1, time(), PDO::PARAM_INT);
+    $st->bindValue(2, $limit, PDO::PARAM_INT);
+    $st->execute();
+    $done = 0; $failed = 0;
+    foreach ($st->fetchAll() as $job) {
+        $payload = json_decode((string)$job['payload'], true) ?: [];
+        try {
+            $result = match ((string)$job['kind']) {
+                'voucher_batch' => sync_voucher_batch($db, (string)($payload['batch'] ?? '')),
+                default => ['ok' => false, 'message' => 'Jenis job tidak dikenal.'],
+            };
+        } catch (Throwable $ex) {
+            $result = ['ok' => false, 'message' => $ex->getMessage()];
+        }
+        $attempts = (int)$job['attempts'] + 1;
+        if (!empty($result['ok'])) {
+            $db->prepare("UPDATE sync_jobs SET status='done', attempts=?, last_error=NULL, updated_at=?, finished_at=? WHERE id=?")
+                ->execute([$attempts, date('c'), date('c'), (int)$job['id']]);
+            $done++;
+        } else {
+            $delay = min(3600, 60 * (2 ** min(6, $attempts)));
+            $db->prepare("UPDATE sync_jobs SET status=?, attempts=?, last_error=?, available_at=?, updated_at=? WHERE id=?")
+                ->execute([$attempts >= 12 ? 'dead' : 'failed', $attempts, (string)($result['message'] ?? 'Sinkronisasi gagal.'), time() + $delay, date('c'), (int)$job['id']]);
+            $failed++;
+        }
+    }
+    return ['done' => $done, 'failed' => $failed];
+}
+function process_all_sync_jobs(): array {
+    $accounts = central_db()->query("SELECT id FROM accounts WHERE role='tenant' AND status='active'")->fetchAll();
+    $done = 0; $failed = 0;
+    foreach ($accounts as $a) {
+        $r = process_sync_jobs_for_tenant((int)$a['id']);
+        $done += $r['done']; $failed += $r['failed'];
+    }
+    return ['done' => $done, 'failed' => $failed];
+}

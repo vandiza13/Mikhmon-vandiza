@@ -20,5 +20,7 @@
       render();
     });
     document.body.appendChild(b);
+    var printButton = document.getElementById('print-vouchers');
+    if (printButton) printButton.addEventListener('click', function(){ window.print(); });
   });
 })();

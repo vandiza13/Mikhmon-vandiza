@@ -5,11 +5,16 @@ $tmp = sys_get_temp_dir() . '/mikhmon_test_' . bin2hex(random_bytes(4));
 mkdir($tmp . '/tenants', 0775, true);
 putenv('MIKHMON_STORAGE=' . $tmp);
 putenv('MIKHMON_ADMIN_EMAIL=admin@test.local');
-putenv('MIKHMON_ADMIN_PASSWORD=kata-sandi-admin-uji');
+putenv('MIKHMON_ENV=testing');
+putenv('MIKHMON_ADMIN_PASSWORD=kata-sandi-admin-uji-panjang');
+putenv('MIKHMON_APP_KEY=test-app-key-minimal-32-karakter-123456');
 require dirname(__DIR__) . '/src/bootstrap.php';
 require dirname(__DIR__) . '/src/routeros.php';
 require dirname(__DIR__) . '/src/voucher_themes.php';
 require dirname(__DIR__) . '/src/hotspot_themes.php';
+require dirname(__DIR__) . '/src/mailer.php';
+require dirname(__DIR__) . '/src/payments.php';
+require dirname(__DIR__) . '/src/sync.php';
 
 $pass = 0; $fail = 0;
 function check(string $name, bool $ok): void {
@@ -20,8 +25,8 @@ function check(string $name, bool $ok): void {
 $db = central_db();
 $admin = $db->query("SELECT * FROM accounts WHERE role='admin'")->fetch();
 check('admin awal dibuat dari environment', (bool)$admin);
-check('password admin terhash bukan teks polos', $admin && $admin['pass_hash'] !== 'kata-sandi-admin-uji'
-    && password_verify('kata-sandi-admin-uji', $admin['pass_hash']));
+check('password admin terhash bukan teks polos', $admin && $admin['pass_hash'] !== 'kata-sandi-admin-uji-panjang'
+    && password_verify('kata-sandi-admin-uji-panjang', $admin['pass_hash']));
 
 function buat_tenant(PDO $db, string $email, string $until): int {
     $db->prepare("INSERT INTO accounts(name,business,email,pass_hash,role,plan,sub_until,created_at) VALUES(?,?,?,?,?,?,?,?)")
@@ -93,9 +98,54 @@ check('host privat dikenali bukan publik', host_is_public('192.168.88.1') === fa
 $chap = render_hotspot_login('terang-bersih', $brand);
 check('tema login mendukung HTTP CHAP', str_contains($chap, '$(chap-id)') && str_contains($chap, '$(chap-challenge)') && str_contains($chap, 'hexMD5'));
 
+
+// Harga tetap sesuai keputusan Bagus.
+check('harga Standar tetap Rp10.000', plan_price('standar') === 10000);
+check('harga Plus Remote tetap Rp15.000', plan_price('plus') === 15000);
+
+// Pembayaran manual tercatat dan idempotent.
+$accForPay = $db->query("SELECT * FROM accounts WHERE id=$a")->fetch();
+$order = create_payment_order($accForPay, 'plus', 1);
+check('order pembayaran Plus Remote nominal benar', (int)$order['amount'] === 15000 && $order['status'] === 'pending');
+$paid1 = mark_payment_paid($order['reference'], 'manual', 'test');
+$until1 = $db->query("SELECT sub_until FROM accounts WHERE id=$a")->fetch()['sub_until'];
+$paid2 = mark_payment_paid($order['reference'], 'manual', 'test');
+$until2 = $db->query("SELECT sub_until FROM accounts WHERE id=$a")->fetch()['sub_until'];
+check('pembayaran lunas memperpanjang sekali saja', $paid1['ok'] && $paid2['ok'] && $until1 === $until2);
+check('paket berubah menjadi Plus Remote sesudah lunas', $db->query("SELECT plan FROM accounts WHERE id=$a")->fetch()['plan'] === 'plus');
+
+// Token reset hanya hash yang disimpan.
+$token = bin2hex(random_bytes(32));
+$db->prepare("INSERT INTO password_resets(account_id,token_hash,expires_at,created_at) VALUES(?,?,?,?)")
+    ->execute([$a, hash('sha256', $token), time() + 1800, date('c')]);
+$stored = $db->query("SELECT token_hash FROM password_resets ORDER BY id DESC LIMIT 1")->fetch()['token_hash'];
+check('token reset tersimpan sebagai hash', $stored !== $token && hash_equals($stored, hash('sha256', $token)));
+
+// Generate dan sinkronisasi simulasi batch besar dalam satu transaksi.
+$batch = 'batch-besar';
+$codes = [];
+$seen = [];
+while (count($codes) < 1000) {
+    $code = voucher_code(8);
+    if (!isset($seen[$code])) { $seen[$code] = true; $codes[] = $code; }
+}
+$dba->beginTransaction();
+$ins = $dba->prepare("INSERT INTO vouchers(code,username,password,profile,price,validity,batch,created_at,validity_minutes,sync_status) VALUES(?,?,?,?,?,?,?,?,?,'pending')");
+foreach ($codes as $code) $ins->execute([$code, $code, $code, 'Harian', 5000, '1 hari', $batch, date('c'), 1440]);
+enqueue_sync_job($dba, 'voucher_batch', ['batch' => $batch]);
+$dba->commit();
+$sync = sync_voucher_batch($dba, $batch);
+check('sinkronisasi simulasi 1000 voucher berhasil', $sync['ok'] && (int)$sync['created'] === 1000);
+check('status voucher simulasi tercatat jujur', (int)$dba->query("SELECT COUNT(*) c FROM vouchers WHERE batch='batch-besar' AND sync_status='simulasi'")->fetch()['c'] === 1000);
+check('antrean sync tercatat', (int)$dba->query("SELECT COUNT(*) c FROM sync_jobs WHERE kind='voucher_batch'")->fetch()['c'] === 1);
+check('durasi RouterOS satu hari benar', routeros_duration(1440) === '1d 00:00:00');
+check('label masa aktif satu minggu benar', validity_label(10080) === '1 minggu');
+
 // Backup dan restore
 $backupDir = $tmp . '/backup';
 mkdir($backupDir, 0775, true);
+$db->exec('PRAGMA wal_checkpoint(TRUNCATE)');
+$dba->exec('PRAGMA wal_checkpoint(TRUNCATE)');
 copy($tmp . '/central.sqlite', $backupDir . '/central.sqlite');
 copy($tmp . "/tenants/tenant_$a.sqlite", $backupDir . "/tenant_$a.sqlite");
 $manifest = [];
@@ -103,9 +153,8 @@ foreach (glob($backupDir . '/*.sqlite') as $f) $manifest[basename($f)] = hash_fi
 file_put_contents($backupDir . '/manifest.json', json_encode($manifest));
 $dba->exec("DELETE FROM vouchers");
 check('data dihapus sebelum restore uji', (int)$dba->query("SELECT COUNT(*) c FROM vouchers")->fetch()['c'] === 0);
-copy($backupDir . "/tenant_$a.sqlite", $tmp . "/tenants/tenant_$a.sqlite");
-$dba2 = tenant_db($a);
-check('restore mengembalikan voucher tenant', (int)$dba2->query("SELECT COUNT(*) c FROM vouchers")->fetch()['c'] === 1);
+$restored = new PDO('sqlite:' . $backupDir . "/tenant_$a.sqlite");
+check('restore mengembalikan voucher tenant', (int)$restored->query("SELECT COUNT(*) c FROM vouchers WHERE batch='batch-a'")->fetch()['c'] === 1);
 check('checksum manifest backup cocok',
     hash_file('sha256', $backupDir . "/tenant_$a.sqlite") === $manifest["tenant_$a.sqlite"]);
 

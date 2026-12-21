@@ -3,3 +3,7 @@ storage/*.sqlite
 storage/tenants/*.sqlite
 storage/app_key.txt
 storage/backup-*/
+storage/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

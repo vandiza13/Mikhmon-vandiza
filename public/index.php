@@ -2,18 +2,25 @@
 declare(strict_types=1);
 require dirname(__DIR__) . '/src/bootstrap.php';
 require dirname(__DIR__) . '/src/routeros.php';
+require dirname(__DIR__) . '/src/mailer.php';
+require dirname(__DIR__) . '/src/payments.php';
+require dirname(__DIR__) . '/src/sync.php';
 if (file_exists(dirname(__DIR__) . '/src/voucher_themes.php')) require dirname(__DIR__) . '/src/voucher_themes.php';
 if (file_exists(dirname(__DIR__) . '/src/hotspot_themes.php')) require dirname(__DIR__) . '/src/hotspot_themes.php';
 
+$isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+    || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https' && envv('MIKHMON_TRUST_PROXY') === '1');
 session_name('mikhmon_sesi');
-session_set_cookie_params(['httponly' => true, 'samesite' => 'Lax',
-    'secure' => (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')]);
+session_set_cookie_params(['httponly' => true, 'samesite' => 'Lax', 'secure' => $isHttps]);
 session_start();
 if (!empty($_SESSION['last_seen']) && time() - (int)$_SESSION['last_seen'] > 43200) { $_SESSION = []; session_destroy(); session_start(); }
 $_SESSION['last_seen'] = time();
 header('X-Content-Type-Options: nosniff');
 header('X-Frame-Options: SAMEORIGIN');
 header('Referrer-Policy: same-origin');
+header("Content-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'");
+header('Permissions-Policy: camera=(), microphone=(), geolocation=()');
+if ($isHttps) header('Strict-Transport-Security: max-age=31536000; includeSubDomains');
 
 $path = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/';
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
@@ -48,7 +55,7 @@ function layout(string $title, string $body, ?array $acc = null, string $active 
         $items = ['/app' => 'Dashboard', '/app/router' => 'Router', '/app/profil' => 'Profil User',
             '/app/user' => 'User Hotspot', '/app/voucher' => 'Voucher', '/app/laporan' => 'Laporan',
             '/app/tema-voucher' => 'Tema Voucher', '/app/tema-login' => 'Tema Login Hotspot',
-            '/app/langganan' => 'Langganan'];
+            '/app/remote' => 'Plus Remote', '/app/langganan' => 'Langganan', '/app/akun' => 'Akun'];
         $nav = '<aside class="side">';
         foreach ($items as $href => $label) {
             $nav .= '<a href="' . $href . '"' . ($active === $href ? ' class="active"' : '') . '>' . e($label) . '</a>';
@@ -88,8 +95,27 @@ function brand_for(array $acc, PDO $db): array {
 
 try {
 
+if ($path === '/healthz' && $method === 'GET') {
+    header('Content-Type: application/json');
+    echo json_encode(['ok' => true, 'version' => app_version()]);
+    exit;
+}
+if ($path === '/readyz' && $method === 'GET') {
+    try {
+        central_db()->query('SELECT 1');
+        if (!is_writable(storage_dir())) throw new RuntimeException('Storage tidak bisa ditulis.');
+        header('Content-Type: application/json');
+        echo json_encode(['ok' => true, 'version' => app_version(), 'database' => 'ok', 'storage' => 'ok']);
+    } catch (Throwable $ex) {
+        http_response_code(503);
+        header('Content-Type: application/json');
+        echo json_encode(['ok' => false]);
+    }
+    exit;
+}
+
 // ---------- Halaman publik ----------
-if ($path === '/' && $method === 'GET') {
+if ($path === '/' && in_array($method, ['GET','HEAD'], true)) {
     $body = '<section class="hero"><h1>Kelola voucher hotspot dari mana saja</h1>'
         . '<p>Mikhmon online untuk operator RT RW Net dan usaha hotspot. Setiap pelanggan punya akses dan data sendiri, '
         . 'tema voucher dan halaman login bisa dipilih, tampilan terang dan gelap tersedia.</p>'
@@ -124,10 +150,10 @@ if ($path === '/daftar') {
         }
         $db = central_db();
         $st = $db->prepare("SELECT id FROM accounts WHERE email=?"); $st->execute([$email]);
-        if ($st->fetch()) { flash('Email sudah terdaftar. Silakan masuk.', 'err'); redirect('/daftar'); }
-        $db->prepare("INSERT INTO accounts(name,business,email,pass_hash,role,plan,sub_until,created_at) VALUES(?,?,?,?,?,?,?,?)")
+        if ($st->fetch()) { flash('Pendaftaran belum bisa diproses. Bila email ini sudah punya akun, silakan masuk atau reset kata sandi.', 'err'); redirect('/daftar'); }
+        $db->prepare("INSERT INTO accounts(name,business,email,pass_hash,role,plan,sub_until,created_at,status,trial_started_at) VALUES(?,?,?,?,?,?,?,?,?,?)")
             ->execute([$name, $business, $email, password_hash($pass, PASSWORD_DEFAULT), 'tenant', $plan,
-                date('Y-m-d', strtotime('+7 days')), date('c')]);
+                date('Y-m-d', strtotime('+7 days')), date('c'), 'active', date('c')]);
         $id = (int)$db->lastInsertId();
         $tdb = tenant_db($id);
         setting_set($tdb, 'brand_name', $business);
@@ -171,7 +197,8 @@ if ($path === '/masuk') {
         }
         $st = $db->prepare("SELECT * FROM accounts WHERE email=?"); $st->execute([$email]);
         $acc = $st->fetch();
-        if (!$acc || !password_verify($pass, $acc['pass_hash'])) {
+        $hash = $acc['pass_hash'] ?? '$2y$10$usesomesillystringfore7hnbRJHxXVLeakoG8K30oukPsA.ztMG';
+        if (!$acc || !password_verify($pass, $hash) || ($acc['status'] ?? 'active') !== 'active') {
             $db->prepare("INSERT INTO login_attempts(email,ip,at) VALUES(?,?,?)")
                 ->execute([$email, $_SERVER['REMOTE_ADDR'] ?? '', time()]);
             audit($acc['id'] ?? null, 'login_gagal', $email);
@@ -180,6 +207,7 @@ if ($path === '/masuk') {
         $db->prepare("DELETE FROM login_attempts WHERE email=?")->execute([$email]);
         session_regenerate_id(true);
         $_SESSION['account_id'] = (int)$acc['id'];
+        central_db()->prepare("UPDATE accounts SET last_login_at=? WHERE id=?")->execute([date('c'), (int)$acc['id']]);
         audit((int)$acc['id'], 'login');
         redirect($acc['role'] === 'admin' ? '/admin' : '/app');
     }
@@ -188,9 +216,134 @@ if ($path === '/masuk') {
         . '<label>Email</label><input name="email" type="email" required autocomplete="email">'
         . '<label>Kata sandi</label><input name="password" type="password" required autocomplete="current-password">'
         . '<p><button class="btn" type="submit">Masuk</button></p></form>'
+        . '<p class="small muted"><a href="/lupa-kata-sandi">Lupa kata sandi?</a></p>'
         . '<p class="small muted">Belum punya akun? <a href="/daftar">Daftar gratis 7 hari</a></p></div>';
     layout('Masuk', $body, account());
     exit;
+}
+
+
+if ($path === '/lupa-kata-sandi') {
+    if ($method === 'POST') {
+        check_csrf();
+        $email = strtolower(trim((string)($_POST['email'] ?? '')));
+        $ip = $_SERVER['REMOTE_ADDR'] ?? '';
+        $key = 'reset:' . $ip;
+        $st = central_db()->prepare("SELECT COUNT(*) c FROM login_attempts WHERE email=? AND at>?");
+        $st->execute([$key, time() - 3600]);
+        if ((int)$st->fetch()['c'] < 5) {
+            central_db()->prepare("INSERT INTO login_attempts(email,ip,at) VALUES(?,?,?)")->execute([$key, $ip, time()]);
+            $st = central_db()->prepare("SELECT * FROM accounts WHERE email=? AND status='active'");
+            $st->execute([$email]);
+            $acc = $st->fetch();
+            if ($acc) {
+                central_db()->prepare("UPDATE password_resets SET used_at=? WHERE account_id=? AND used_at IS NULL")
+                    ->execute([time(), (int)$acc['id']]);
+                $token = bin2hex(random_bytes(32));
+                central_db()->prepare("INSERT INTO password_resets(account_id,token_hash,expires_at,created_at) VALUES(?,?,?,?)")
+                    ->execute([(int)$acc['id'], hash('sha256', $token), time() + 1800, date('c')]);
+                $link = public_base_url() . '/reset-kata-sandi?token=' . $token;
+                queue_email($email, 'Reset kata sandi Mikhmon',
+                    "Halo {$acc['name']},\n\nBuka tautan ini untuk membuat kata sandi baru. Tautan berlaku 30 menit dan hanya bisa dipakai sekali.\n\n$link\n\nBila Anda tidak meminta reset, abaikan email ini.\n\nVandiza Tech");
+                audit((int)$acc['id'], 'password_reset_request');
+            }
+        }
+        flash('Bila email terdaftar, tautan reset sudah dikirim. Periksa kotak masuk dan folder spam.');
+        redirect('/lupa-kata-sandi');
+    }
+    $body = '<div class="card form-narrow"><h1>Lupa kata sandi</h1>'
+        . '<p class="muted">Masukkan email akun. Bila terdaftar, kami kirim tautan reset yang berlaku 30 menit.</p>'
+        . '<form method="post">' . csrf_field()
+        . '<label>Email</label><input name="email" type="email" required autocomplete="email">'
+        . '<p><button class="btn" type="submit">Kirim tautan reset</button></p></form>'
+        . '<p class="small muted"><a href="/masuk">Kembali masuk</a></p></div>';
+    layout('Lupa kata sandi', $body, account());
+    exit;
+}
+
+if ($path === '/reset-kata-sandi') {
+    header('Referrer-Policy: no-referrer');
+    $token = (string)($_GET['token'] ?? $_POST['token'] ?? '');
+    if ($method === 'POST') {
+        check_csrf();
+        $pass = (string)($_POST['password'] ?? '');
+        $confirm = (string)($_POST['password_confirm'] ?? '');
+        if (mb_strlen($pass) < 10 || $pass !== $confirm) {
+            flash('Kata sandi baru minimal 10 karakter dan harus sama pada kedua kolom.', 'err');
+            redirect('/reset-kata-sandi?token=' . urlencode($token));
+        }
+        $db = central_db();
+        $db->beginTransaction();
+        $st = $db->prepare("SELECT * FROM password_resets WHERE token_hash=? AND used_at IS NULL AND expires_at>?");
+        $st->execute([hash('sha256', $token), time()]);
+        $reset = $st->fetch();
+        if (!$reset) {
+            $db->rollBack();
+            flash('Tautan reset tidak berlaku atau sudah dipakai. Minta tautan baru.', 'err');
+            redirect('/lupa-kata-sandi');
+        }
+        $db->prepare("UPDATE accounts SET pass_hash=?, password_changed_at=? WHERE id=?")
+            ->execute([password_hash($pass, PASSWORD_DEFAULT), date('c'), (int)$reset['account_id']]);
+        $db->prepare("UPDATE password_resets SET used_at=? WHERE id=?")->execute([time(), (int)$reset['id']]);
+        $db->commit();
+        audit((int)$reset['account_id'], 'password_reset_done');
+        $_SESSION = [];
+        session_regenerate_id(true);
+        flash('Kata sandi sudah diganti. Silakan masuk dengan kata sandi baru.');
+        redirect('/masuk');
+    }
+    $body = '<div class="card form-narrow"><h1>Buat kata sandi baru</h1>'
+        . '<form method="post">' . csrf_field()
+        . '<input type="hidden" name="token" value="' . e($token) . '">'
+        . '<label>Kata sandi baru</label><input name="password" type="password" required minlength="10" autocomplete="new-password">'
+        . '<label>Ulangi kata sandi baru</label><input name="password_confirm" type="password" required minlength="10" autocomplete="new-password">'
+        . '<p><button class="btn" type="submit">Simpan kata sandi baru</button></p></form></div>';
+    layout('Reset kata sandi', $body, account());
+    exit;
+}
+
+if (($path === '/webhook/tripay' || $path === '/webhook/duitku') && $method === 'POST') {
+    $raw = file_get_contents('php://input') ?: '';
+    header('Content-Type: application/json');
+    if ($path === '/webhook/tripay') {
+        $privateKey = envv('MIKHMON_TRIPAY_PRIVATE_KEY');
+        $signature = $_SERVER['HTTP_X_CALLBACK_SIGNATURE'] ?? '';
+        $expected = hash_hmac('sha256', $raw, $privateKey);
+        if ($privateKey === '' || !hash_equals($expected, (string)$signature)) {
+            http_response_code(403); echo json_encode(['success' => false]); exit;
+        }
+        $data = json_decode($raw, true) ?: [];
+        $reference = (string)($data['merchant_ref'] ?? '');
+        $status = strtoupper((string)($data['status'] ?? ''));
+        $amount = (int)($data['amount'] ?? 0);
+        $order = payment_order_by_reference($reference);
+        if (!$order || $amount !== (int)$order['amount']) {
+            http_response_code(422); echo json_encode(['success' => false]); exit;
+        }
+        record_payment_event('tripay', 'tripay:' . ($data['reference'] ?? $reference) . ':' . $status, $reference, $raw, $status);
+        if ($status === 'PAID') mark_payment_paid($reference, 'tripay', (string)($data['reference'] ?? ''));
+        echo json_encode(['success' => true]); exit;
+    }
+    $merchantCode = envv('MIKHMON_DUITKU_MERCHANT_CODE');
+    $apiKey = envv('MIKHMON_DUITKU_API_KEY');
+    $data = $_POST;
+    if (!$data) $data = json_decode($raw, true) ?: [];
+    $reference = (string)($data['merchantOrderId'] ?? '');
+    $amount = (int)($data['amount'] ?? 0);
+    $resultCode = (string)($data['resultCode'] ?? '');
+    $signature = (string)($data['signature'] ?? '');
+    $expectedHmac = hash_hmac('sha256', $merchantCode . $amount . $reference, $apiKey);
+    $expectedMd5 = md5($merchantCode . $amount . $reference . $apiKey);
+    if ($merchantCode === '' || $apiKey === '' || (!hash_equals($expectedHmac, $signature) && !hash_equals($expectedMd5, $signature))) {
+        http_response_code(403); echo json_encode(['success' => false]); exit;
+    }
+    $order = payment_order_by_reference($reference);
+    if (!$order || $amount !== (int)$order['amount']) {
+        http_response_code(422); echo json_encode(['success' => false]); exit;
+    }
+    record_payment_event('duitku', 'duitku:' . ($data['reference'] ?? $reference) . ':' . $resultCode, $reference, $raw !== '' ? $raw : json_encode($data), $resultCode);
+    if ($resultCode === '00') mark_payment_paid($reference, 'duitku', (string)($data['reference'] ?? ''));
+    echo json_encode(['success' => true]); exit;
 }
 
 if ($path === '/keluar') {
@@ -209,6 +362,22 @@ if ($path === '/admin') {
         check_csrf();
         $id = (int)($_POST['account_id'] ?? 0);
         $action = (string)($_POST['action'] ?? '');
+        if ($action === 'payment_paid') {
+            $reference = (string)($_POST['reference'] ?? '');
+            $r = mark_payment_paid($reference, 'manual', 'admin:' . (int)$acc['id']);
+            flash($r['message'], $r['ok'] ? 'ok' : 'err');
+            redirect('/admin');
+        }
+        if ($action === 'remote_update') {
+            $rid = (int)($_POST['remote_id'] ?? 0);
+            $status = in_array($_POST['status'] ?? '', ['pending','provisioning','active','frozen','rejected'], true) ? $_POST['status'] : 'pending';
+            central_db()->prepare("UPDATE remote_requests SET status=?, endpoint=?, assigned_address=?, note=?, activated_at=?, updated_at=? WHERE id=?")
+                ->execute([$status, trim((string)($_POST['endpoint'] ?? '')), trim((string)($_POST['assigned_address'] ?? '')),
+                    trim((string)($_POST['note'] ?? '')), $status === 'active' ? date('c') : null, date('c'), $rid]);
+            audit((int)$acc['id'], 'remote_update', "request $rid $status");
+            flash('Status Plus Remote diperbarui.');
+            redirect('/admin');
+        }
         $st = central_db()->prepare("SELECT * FROM accounts WHERE id=? AND role='tenant'"); $st->execute([$id]);
         $target = $st->fetch();
         if ($target) {
@@ -247,16 +416,42 @@ if ($path === '/admin') {
             . '<button class="btn ghost small" name="action" value="paket">Simpan paket</button></form></td></tr>';
     }
     if (!$trs) $trs = '<tr><td colspan="4" class="muted">Belum ada pelanggan terdaftar.</td></tr>';
-    $body = '<h1>Panel Admin Vandiza</h1><p class="muted">Kelola pelanggan dan masa langganan Mikhmon Online. '
-        . 'Pembayaran diterima di luar aplikasi lalu masa aktif diperpanjang dari sini.</p>'
-        . '<div class="card"><h2>Pelanggan</h2><table><tr><th>Usaha</th><th>Paket</th><th>Masa aktif</th><th>Aksi</th></tr>' . $trs . '</table></div>';
+    $payments = central_db()->query("SELECT p.*, a.business, a.email FROM payment_orders p JOIN accounts a ON a.id=p.account_id ORDER BY p.id DESC LIMIT 50")->fetchAll();
+    $payRows = '';
+    foreach ($payments as $pay) {
+        $payRows .= '<tr><td><strong>' . e($pay['reference']) . '</strong><br><span class="muted small">' . e($pay['business']) . ' · ' . e($pay['email']) . '</span></td>'
+            . '<td>' . e(plan_label($pay['plan'])) . '<br>' . rupiah((int)$pay['amount']) . '</td>'
+            . '<td>' . e($pay['provider']) . '<br><span class="badge">' . e($pay['status']) . '</span></td>'
+            . '<td>' . ($pay['status'] === 'pending'
+                ? '<form method="post">' . csrf_field() . '<input type="hidden" name="reference" value="' . e($pay['reference']) . '"><button class="btn small" name="action" value="payment_paid">Tandai lunas manual</button></form>'
+                : e($pay['paid_at'] ?: '')) . '</td></tr>';
+    }
+    if (!$payRows) $payRows = '<tr><td colspan="4" class="muted">Belum ada order pembayaran.</td></tr>';
+    $remotes = central_db()->query("SELECT r.*, a.business, a.email, a.plan, a.sub_until FROM remote_requests r JOIN accounts a ON a.id=r.account_id ORDER BY r.id DESC LIMIT 50")->fetchAll();
+    $remoteRows = '';
+    foreach ($remotes as $rem) {
+        $remoteRows .= '<tr><td><strong>' . e($rem['business']) . '</strong><br><span class="muted small">' . e($rem['email']) . ' · ' . e($rem['router_name']) . ' · RouterOS ' . e($rem['routeros_version'] ?: '-') . '</span></td>'
+            . '<td><span class="badge">' . e($rem['status']) . '</span><br><span class="small muted">' . e($rem['assigned_address'] ?: 'Belum ada alamat') . '</span></td>'
+            . '<td><form method="post" class="row">' . csrf_field() . '<input type="hidden" name="remote_id" value="' . (int)$rem['id'] . '">'
+            . '<select name="status" style="width:auto">'
+            . implode('', array_map(fn($st) => '<option value="' . $st . '"' . ($rem['status'] === $st ? ' selected' : '') . '>' . $st . '</option>', ['pending','provisioning','active','frozen','rejected']))
+            . '</select><input name="endpoint" placeholder="Endpoint VPN" value="' . e($rem['endpoint'] ?: '') . '" style="width:auto">'
+            . '<input name="assigned_address" placeholder="Alamat tunnel" value="' . e($rem['assigned_address'] ?: '') . '" style="width:auto">'
+            . '<input name="note" placeholder="Catatan" value="' . e($rem['note'] ?: '') . '" style="width:auto">'
+            . '<button class="btn small" name="action" value="remote_update">Simpan</button></form></td></tr>';
+    }
+    if (!$remoteRows) $remoteRows = '<tr><td colspan="3" class="muted">Belum ada permintaan Plus Remote.</td></tr>';
+    $body = '<h1>Panel Admin Vandiza</h1><p class="muted">Kelola pelanggan, pembayaran, dan Plus Remote Mikhmon Online.</p>'
+        . '<div class="card"><h2>Pelanggan</h2><table><tr><th>Usaha</th><th>Paket</th><th>Masa aktif</th><th>Aksi</th></tr>' . $trs . '</table></div>'
+        . '<div class="card"><h2>Order pembayaran</h2><table><tr><th>Referensi</th><th>Paket</th><th>Status</th><th>Aksi</th></tr>' . $payRows . '</table></div>'
+        . '<div class="card"><h2>Permintaan Plus Remote</h2><table><tr><th>Pelanggan</th><th>Status</th><th>Provisioning</th></tr>' . $remoteRows . '</table></div>';
     layout('Panel Admin', $body, $acc);
     exit;
 }
 
 // ---------- Area pelanggan ----------
 if (str_starts_with($path, '/app')) {
-    $allowExpired = $path === '/app/langganan';
+    $allowExpired = in_array($path, ['/app/langganan', '/app/akun', '/app/remote'], true);
     $acc = require_tenant($allowExpired);
     $db = tenant_db((int)$acc['id']);
 
@@ -324,7 +519,10 @@ if (str_starts_with($path, '/app')) {
                     flash('Router dihapus dari akun Anda.');
                 } else {
                     $r = router_action($router, 'test', []);
-                    $db->prepare("UPDATE routers SET last_status=? WHERE id=?")->execute([$r['message'], $id]);
+                    $info = $r['info'] ?? [];
+                    $status = $r['message'] . (!empty($info['version']) ? ' RouterOS ' . $info['version'] . '.' : '');
+                    $db->prepare("UPDATE routers SET last_status=?, routeros_version=?, identity=?, last_seen_at=? WHERE id=?")
+                        ->execute([$status, $info['version'] ?? null, $info['name'] ?? null, $r['ok'] ? date('c') : null, $id]);
                     flash($r['message'], $r['ok'] ? 'ok' : 'err');
                 }
             }
@@ -350,7 +548,9 @@ if (str_starts_with($path, '/app')) {
             . '<label>Username API</label><input name="username" required maxlength="60">'
             . '<label>Kata sandi API</label><input name="password" type="password" required>'
             . '<label>Mode</label><select name="mode"><option value="simulasi">Simulasi, untuk mencoba</option>'
-            . '<option value="nyata">Router nyata lewat API</option></select>'
+            . '<option value="nyata">Router nyata lewat API 8728</option>'
+            . '<option value="nyata-ssl">Router nyata lewat API SSL 8729</option></select>'
+            . '<p class="small muted">Untuk API SSL, ubah port menjadi 8729 dan pasang sertifikat yang valid di router. API biasa hanya aman lewat VPN atau firewall yang membatasi sumber.</p>'
             . '<p><button class="btn" name="action" value="tambah">Simpan router</button></p></form></div>';
         layout('Router', $body, $acc, '/app/router');
         exit;
@@ -371,20 +571,23 @@ if (str_starts_with($path, '/app')) {
             } else {
                 $name = trim((string)($_POST['name'] ?? ''));
                 $rate = trim((string)($_POST['rate_limit'] ?? ''));
-                $validity = trim((string)($_POST['validity'] ?? ''));
+                $validityMinutes = max(1, min(525600, (int)($_POST['validity_minutes'] ?? 1440)));
+                $validity = validity_label($validityMinutes);
                 $price = max(0, (int)($_POST['price'] ?? 0));
                 $shared = max(1, min(50, (int)($_POST['shared_users'] ?? 1)));
-                if (!preg_match('/^[A-Za-z0-9 _.\-]+$/', $name) || !preg_match('/^\d+[kKmM]\/\d+[kKmM]$/', $rate) || $validity === '') {
+                if (!preg_match('/^[A-Za-z0-9 _.\-]+$/', $name) || !preg_match('/^\d+[kKmM]\/\d+[kKmM]$/', $rate)) {
                     flash('Periksa nama profil dan batas kecepatan, contoh 2M/2M.', 'err'); redirect('/app/profil');
                 }
                 try {
-                    $db->prepare("INSERT INTO profiles(name,rate_limit,validity,price,shared_users,created_at) VALUES(?,?,?,?,?,?)")
-                        ->execute([$name, $rate, $validity, $price, $shared, date('c')]);
+                    $db->prepare("INSERT INTO profiles(name,rate_limit,validity,price,shared_users,created_at,validity_minutes,sync_status) VALUES(?,?,?,?,?,?,?,'pending')")
+                        ->execute([$name, $rate, $validity, $price, $shared, date('c'), $validityMinutes]);
                 } catch (PDOException $ex) { flash('Nama profil sudah dipakai.', 'err'); redirect('/app/profil'); }
                 $router = $db->query("SELECT * FROM routers ORDER BY id LIMIT 1")->fetch();
                 $note = '';
                 if ($router) {
-                    $r = router_action($router, 'add_profile', ['name' => $name, 'rate_limit' => $rate, 'shared_users' => $shared]);
+                    $r = router_action($router, 'add_profile', ['name' => $name, 'rate_limit' => $rate, 'shared_users' => $shared, 'validity_minutes' => $validityMinutes]);
+                    $db->prepare("UPDATE profiles SET sync_status=?, sync_error=?, synced_at=? WHERE name=?")
+                        ->execute([$r['ok'] ? (($router['mode'] ?? '') === 'simulasi' ? 'simulasi' : 'synced') : 'failed', $r['ok'] ? null : $r['message'], $r['ok'] ? date('c') : null, $name]);
                     $note = ' ' . $r['message'];
                 }
                 flash('Profil ' . $name . ' tersimpan.' . $note);
@@ -404,7 +607,7 @@ if (str_starts_with($path, '/app')) {
             . '<div class="card"><h2>Tambah profil</h2><form method="post">' . csrf_field()
             . '<label>Nama profil</label><input name="name" required maxlength="60" placeholder="Harian">'
             . '<label>Batas kecepatan</label><input name="rate_limit" required placeholder="2M/2M">'
-            . '<label>Masa aktif</label><input name="validity" required maxlength="40" placeholder="1 hari">'
+            . '<label>Masa aktif</label><select name="validity_minutes"><option value="60">1 jam</option><option value="180">3 jam</option><option value="360">6 jam</option><option value="720">12 jam</option><option value="1440" selected>1 hari</option><option value="4320">3 hari</option><option value="10080">1 minggu</option><option value="43200">30 hari</option></select>'
             . '<label>Harga rupiah</label><input name="price" type="number" min="0" value="5000">'
             . '<label>Jumlah perangkat bersamaan</label><input name="shared_users" type="number" min="1" max="50" value="1">'
             . '<p><button class="btn">Simpan profil</button></p></form></div>';
@@ -433,13 +636,15 @@ if (str_starts_with($path, '/app')) {
                     flash('Periksa username, kata sandi, dan profil.', 'err'); redirect('/app/user');
                 }
                 try {
-                    $db->prepare("INSERT INTO hotspot_users(username,password,profile,comment,created_at) VALUES(?,?,?,?,?)")
+                    $db->prepare("INSERT INTO hotspot_users(username,password,profile,comment,created_at,sync_status) VALUES(?,?,?,?,?,'pending')")
                         ->execute([$username, encrypt_secret($password), $profile, $comment, date('c')]);
                 } catch (PDOException $ex) { flash('Username sudah dipakai.', 'err'); redirect('/app/user'); }
                 $router = $db->query("SELECT * FROM routers ORDER BY id LIMIT 1")->fetch();
                 $note = ' Belum ada router, user baru tersimpan di aplikasi.';
                 if ($router) {
                     $r = router_action($router, 'add_user', ['username' => $username, 'password' => $password, 'profile' => $profile, 'comment' => $comment]);
+                    $db->prepare("UPDATE hotspot_users SET sync_status=?, sync_error=?, synced_at=? WHERE username=?")
+                        ->execute([$r['ok'] ? (($router['mode'] ?? '') === 'simulasi' ? 'simulasi' : 'synced') : 'failed', $r['ok'] ? null : $r['message'], $r['ok'] ? date('c') : null, $username]);
                     $note = ' ' . $r['message'];
                 }
                 flash('User ' . $username . ' tersimpan.' . $note);
@@ -473,6 +678,13 @@ if (str_starts_with($path, '/app')) {
         if ($method === 'POST') {
             check_csrf();
             $action = (string)($_POST['action'] ?? 'buat');
+            if ($action === 'sync_retry') {
+                $batch = (string)($_POST['batch'] ?? '');
+                enqueue_sync_job($db, 'voucher_batch', ['batch' => $batch]);
+                $sync = sync_voucher_batch($db, $batch);
+                flash($sync['message'], !empty($sync['ok']) ? 'ok' : 'err');
+                redirect('/app/voucher');
+            }
             if ($action === 'terjual') {
                 $db->prepare("UPDATE vouchers SET status='terjual', sold_at=? WHERE id=?")
                     ->execute([date('c'), (int)($_POST['id'] ?? 0)]);
@@ -480,29 +692,37 @@ if (str_starts_with($path, '/app')) {
                 redirect('/app/voucher');
             }
             $profileName = trim((string)($_POST['profile'] ?? ''));
-            $qty = max(1, min(500, (int)($_POST['qty'] ?? 10)));
+            $qty = max(1, min(5000, (int)($_POST['qty'] ?? 10)));
             $st = $db->prepare("SELECT * FROM profiles WHERE name=?"); $st->execute([$profileName]);
             $profile = $st->fetch();
             if (!$profile) { flash('Pilih profil dulu. Buat profil di menu Profil User.', 'err'); redirect('/app/voucher'); }
-            $batch = date('YmdHis') . '-' . substr(bin2hex(random_bytes(3)), 0, 6);
-            $router = $db->query("SELECT * FROM routers ORDER BY id LIMIT 1")->fetch();
-            $made = 0; $routerFail = 0;
-            $ins = $db->prepare("INSERT INTO vouchers(code,username,password,profile,price,validity,batch,created_at) VALUES(?,?,?,?,?,?,?,?)");
-            for ($i = 0; $i < $qty; $i++) {
-                do { $code = voucher_code(8);
-                     $chk = $db->prepare("SELECT id FROM vouchers WHERE code=?"); $chk->execute([$code]);
-                } while ($chk->fetch());
-                $ins->execute([$code, $code, $code, $profile['name'], (int)$profile['price'], $profile['validity'], $batch, date('c')]);
-                $made++;
-                if ($router) {
-                    $r = router_action($router, 'add_user', ['username' => $code, 'password' => $code,
-                        'profile' => $profile['name'], 'comment' => 'voucher ' . $batch]);
-                    if (!$r['ok']) $routerFail++;
-                }
+            $batch = date('YmdHis') . '-' . substr(bin2hex(random_bytes(4)), 0, 8);
+            $existing = [];
+            foreach ($db->query("SELECT code FROM vouchers")->fetchAll() as $row) $existing[$row['code']] = true;
+            $codes = [];
+            while (count($codes) < $qty) {
+                $code = voucher_code(8);
+                if (!isset($existing[$code])) { $existing[$code] = true; $codes[] = $code; }
             }
-            audit((int)$acc['id'], 'voucher_buat', "$made voucher batch $batch");
-            flash($made . ' voucher dibuat.' . ($routerFail ? ' ' . $routerFail . ' voucher gagal dikirim ke router, periksa koneksi router.' : '')
-                . (!$router ? ' Belum ada router, voucher tersimpan di aplikasi.' : ''));
+            $db->beginTransaction();
+            try {
+                $ins = $db->prepare("INSERT INTO vouchers(code,username,password,profile,price,validity,batch,created_at,validity_minutes,sync_status) VALUES(?,?,?,?,?,?,?,?,?,'pending')");
+                foreach ($codes as $code) {
+                    $ins->execute([$code, $code, $code, $profile['name'], (int)$profile['price'], $profile['validity'], $batch, date('c'), (int)($profile['validity_minutes'] ?? 1440)]);
+                }
+                enqueue_sync_job($db, 'voucher_batch', ['batch' => $batch]);
+                $db->commit();
+            } catch (Throwable $ex) {
+                if ($db->inTransaction()) $db->rollBack();
+                throw $ex;
+            }
+            $sync = sync_voucher_batch($db, $batch);
+            if (!empty($sync['ok'])) {
+                $db->prepare("UPDATE sync_jobs SET status='done', finished_at=?, updated_at=? WHERE kind='voucher_batch' AND payload LIKE ?")
+                    ->execute([date('c'), date('c'), '%"' . $batch . '"%']);
+            }
+            audit((int)$acc['id'], 'voucher_buat', "$qty voucher batch $batch");
+            flash($qty . ' voucher dibuat. ' . $sync['message'], !empty($sync['ok']) ? 'ok' : 'err');
             redirect('/app/voucher/cetak?batch=' . urlencode($batch));
         }
         $profiles = $db->query("SELECT * FROM profiles ORDER BY price")->fetchAll();
@@ -511,7 +731,7 @@ if (str_starts_with($path, '/app')) {
         $rows = '';
         foreach ($db->query("SELECT * FROM vouchers ORDER BY id DESC LIMIT 100")->fetchAll() as $r) {
             $rows .= '<tr><td><strong>' . e($r['code']) . '</strong></td><td>' . e($r['profile']) . '</td><td>' . rupiah((int)$r['price']) . '</td>'
-                . '<td><span class="badge ' . ($r['status'] === 'terjual' ? 'good' : 'warn') . '">' . e($r['status']) . '</span></td>'
+                . '<td><span class="badge ' . ($r['status'] === 'terjual' ? 'good' : 'warn') . '">' . e($r['status']) . '</span><br><span class="small muted">Router: ' . e($r['sync_status'] ?? 'pending') . '</span></td>'
                 . '<td class="row"><a class="btn ghost small" href="/app/voucher/cetak?batch=' . e($r['batch']) . '">Cetak batch</a>'
                 . ($r['status'] !== 'terjual'
                     ? '<form method="post">' . csrf_field() . '<input type="hidden" name="id" value="' . (int)$r['id'] . '"><button class="btn small" name="action" value="terjual">Tandai terjual</button></form>' : '')
@@ -522,7 +742,7 @@ if (str_starts_with($path, '/app')) {
             . '<div class="card"><h2>Buat voucher</h2>'
             . ($options ? '<form method="post">' . csrf_field()
                 . '<label>Profil</label><select name="profile">' . $options . '</select>'
-                . '<label>Jumlah</label><input name="qty" type="number" min="1" max="500" value="20">'
+                . '<label>Jumlah</label><input name="qty" type="number" min="1" max="5000" value="20"><p class="small muted">Maksimal 5.000 voucher sekali buat. Sinkronisasi router memakai satu koneksi dan antrean ulang otomatis bila gagal.</p>'
                 . '<p><button class="btn">Buat dan lihat hasil cetak</button></p></form>'
                 : '<p class="muted">Buat profil dulu di <a href="/app/profil">Profil User</a>, lalu kembali ke sini.</p>')
             . '</div>'
@@ -546,7 +766,7 @@ if (str_starts_with($path, '/app')) {
         }
         $body = '<div class="no-print row"><h1 style="margin-right:auto">Cetak voucher</h1>'
             . '<a class="btn ghost" href="/app/tema-voucher">Ganti tema</a>'
-            . '<button class="btn" onclick="window.print()">Cetak sekarang</button></div>'
+            . '<button class="btn" id="print-vouchers" type="button">Cetak sekarang</button></div>'
             . '<p class="muted no-print">' . count($vouchers) . ' voucher siap cetak.</p>'
             . '<div class="print-grid">' . $cards . '</div>';
         layout('Cetak Voucher', $body, $acc, '/app/voucher');
@@ -669,9 +889,96 @@ if (str_starts_with($path, '/app')) {
         exit;
     }
 
+
+    if ($path === '/app/remote') {
+        if ($method === 'POST') {
+            check_csrf();
+            if (($acc['plan'] ?? '') !== 'plus') {
+                flash('Plus Remote hanya untuk paket Plus Remote. Ubah paket lewat halaman Langganan.', 'err');
+                redirect('/app/langganan');
+            }
+            $routerName = trim((string)($_POST['router_name'] ?? ''));
+            $version = trim((string)($_POST['routeros_version'] ?? ''));
+            if ($routerName === '') { flash('Nama router wajib diisi.', 'err'); redirect('/app/remote'); }
+            $st = central_db()->prepare("SELECT id FROM remote_requests WHERE account_id=? AND status IN ('pending','provisioning','active') ORDER BY id DESC LIMIT 1");
+            $st->execute([(int)$acc['id']]);
+            if ($st->fetch()) { flash('Permintaan Plus Remote Anda sudah tercatat dan sedang diproses.'); redirect('/app/remote'); }
+            central_db()->prepare("INSERT INTO remote_requests(account_id,router_name,routeros_version,status,created_at,updated_at) VALUES(?,?,?,'pending',?,?)")
+                ->execute([(int)$acc['id'], $routerName, $version, date('c'), date('c')]);
+            audit((int)$acc['id'], 'remote_request', $routerName . ' ' . $version);
+            flash('Permintaan Plus Remote tercatat. Tim Vandiza akan menyiapkan VPN dan mengabari Anda.');
+            redirect('/app/remote');
+        }
+        $st = central_db()->prepare("SELECT * FROM remote_requests WHERE account_id=? ORDER BY id DESC LIMIT 5");
+        $st->execute([(int)$acc['id']]);
+        $rows = '';
+        foreach ($st->fetchAll() as $r) {
+            $rows .= '<tr><td>' . e($r['router_name']) . '</td><td>RouterOS ' . e($r['routeros_version'] ?: '-') . '</td>'
+                . '<td><span class="badge">' . e($r['status']) . '</span></td><td>' . e($r['assigned_address'] ?: '-') . '</td>'
+                . '<td>' . e($r['note'] ?: '-') . '</td></tr>';
+        }
+        if (!$rows) $rows = '<tr><td colspan="5" class="muted">Belum ada permintaan Plus Remote.</td></tr>';
+        $body = '<h1>Plus Remote</h1><p class="muted">VPN remote untuk membuka Winbox dan API router Anda dari jaringan Vandiza. '
+            . 'RouterOS 7 memakai WireGuard, RouterOS 6 memakai OpenVPN. Akses tiap pelanggan dipisah dan dibekukan saat langganan berakhir.</p>'
+            . '<div class="card"><h2>Status permintaan</h2><table><tr><th>Router</th><th>Versi</th><th>Status</th><th>Alamat tunnel</th><th>Catatan</th></tr>' . $rows . '</table></div>'
+            . '<div class="card"><h2>Minta disiapkan</h2><form method="post">' . csrf_field()
+            . '<label>Nama router</label><input name="router_name" required maxlength="80" placeholder="Router utama">'
+            . '<label>Versi RouterOS</label><input name="routeros_version" maxlength="30" placeholder="7.25.3 atau 6.49">'
+            . '<p><button class="btn">Kirim permintaan Plus Remote</button></p></form></div>';
+        layout('Plus Remote', $body, $acc, '/app/remote');
+        exit;
+    }
+
+    if ($path === '/app/akun') {
+        if ($method === 'POST') {
+            check_csrf();
+            $current = (string)($_POST['current_password'] ?? '');
+            $new = (string)($_POST['new_password'] ?? '');
+            $confirm = (string)($_POST['new_password_confirm'] ?? '');
+            if (!password_verify($current, $acc['pass_hash']) || mb_strlen($new) < 10 || $new !== $confirm) {
+                flash('Kata sandi sekarang salah, atau kata sandi baru kurang dari 10 karakter dan tidak sama.', 'err');
+                redirect('/app/akun');
+            }
+            central_db()->prepare("UPDATE accounts SET pass_hash=?, password_changed_at=? WHERE id=?")
+                ->execute([password_hash($new, PASSWORD_DEFAULT), date('c'), (int)$acc['id']]);
+            session_regenerate_id(true);
+            audit((int)$acc['id'], 'password_change');
+            flash('Kata sandi akun sudah diganti.');
+            redirect('/app/akun');
+        }
+        $body = '<h1>Akun</h1><div class="card"><h2>' . e($acc['business']) . '</h2>'
+            . '<p class="muted">' . e($acc['name']) . ' · ' . e($acc['email']) . '<br>Paket ' . e(plan_label($acc['plan'])) . ', aktif sampai ' . e($acc['sub_until']) . '.</p></div>'
+            . '<div class="card form-narrow"><h2>Ganti kata sandi</h2><form method="post">' . csrf_field()
+            . '<label>Kata sandi sekarang</label><input name="current_password" type="password" required autocomplete="current-password">'
+            . '<label>Kata sandi baru</label><input name="new_password" type="password" required minlength="10" autocomplete="new-password">'
+            . '<label>Ulangi kata sandi baru</label><input name="new_password_confirm" type="password" required minlength="10" autocomplete="new-password">'
+            . '<p><button class="btn">Simpan kata sandi baru</button></p></form></div>';
+        layout('Akun', $body, $acc, '/app/akun');
+        exit;
+    }
+
     if ($path === '/app/langganan') {
+        if ($method === 'POST') {
+            check_csrf();
+            $plan = ($_POST['plan'] ?? 'standar') === 'plus' ? 'plus' : 'standar';
+            $months = max(1, min(12, (int)($_POST['months'] ?? 1)));
+            $order = create_payment_order($acc, $plan, $months);
+            if (!empty($order['checkout_url'])) redirect($order['checkout_url']);
+            flash('Order ' . $order['reference'] . ' dibuat sebesar ' . rupiah((int)$order['amount']) . '. Selesaikan pembayaran lalu hubungi Vandiza dengan referensi itu bila status belum berubah.');
+            redirect('/app/langganan');
+        }
         $active = subscription_active($acc);
         $price = $acc['plan'] === 'plus' ? 15000 : 10000;
+        $st = central_db()->prepare("SELECT * FROM payment_orders WHERE account_id=? ORDER BY id DESC LIMIT 10");
+        $st->execute([(int)$acc['id']]);
+        $orderRows = '';
+        foreach ($st->fetchAll() as $o) {
+            $orderRows .= '<tr><td><strong>' . e($o['reference']) . '</strong></td><td>' . e(plan_label($o['plan'])) . ' ' . (int)$o['months'] . ' bulan</td>'
+                . '<td>' . rupiah((int)$o['amount']) . '</td><td><span class="badge">' . e($o['status']) . '</span></td>'
+                . '<td>' . (!empty($o['checkout_url']) && $o['status'] === 'pending' ? '<a class="btn small" href="' . e($o['checkout_url']) . '">Bayar</a>' : e($o['paid_at'] ?: '-')) . '</td></tr>';
+        }
+        if (!$orderRows) $orderRows = '<tr><td colspan="5" class="muted">Belum ada order pembayaran.</td></tr>';
+        $orderTable = '<div class="card"><h2>Order terakhir</h2><table><tr><th>Referensi</th><th>Paket</th><th>Nominal</th><th>Status</th><th>Aksi</th></tr>' . $orderRows . '</table></div>';
         $body = '<h1>Langganan</h1>'
             . ($active
                 ? '<div class="alert ok">Langganan Anda aktif sampai ' . e($acc['sub_until']) . '.</div>'
@@ -680,9 +987,13 @@ if (str_starts_with($path, '/app')) {
             . '<div class="card"><h2>Standar</h2><div class="price">Rp10.000<span class="small muted"> per bulan</span></div><p class="muted">Satu router, voucher, user hotspot, laporan, semua tema.</p></div>'
             . '<div class="card"><h2>Plus Remote</h2><div class="price">Rp15.000<span class="small muted"> per bulan</span></div><p class="muted">Semua fitur Standar, disiapkan untuk VPN remote Winbox.</p></div>'
             . '</div>'
-            . '<div class="card"><h2>Cara perpanjang</h2><p>Hubungi Vandiza Tech dan sebutkan email akun Anda, <strong>' . e($acc['email']) . '</strong>. '
-            . 'Paket Anda saat ini ' . ($acc['plan'] === 'plus' ? 'Plus Remote' : 'Standar') . ' sebesar ' . rupiah($price) . ' per bulan. '
-            . 'Setelah pembayaran diterima, masa aktif ditambah 30 hari dari panel admin dan akses terbuka kembali.</p></div>';
+            . '<div class="card"><h2>Perpanjang atau ganti paket</h2><form method="post">' . csrf_field()
+            . '<label>Paket</label><select name="plan"><option value="standar"' . ($acc['plan'] === 'standar' ? ' selected' : '') . '>Standar, Rp10.000 per bulan</option>'
+            . '<option value="plus"' . ($acc['plan'] === 'plus' ? ' selected' : '') . '>Plus Remote, Rp15.000 per bulan</option></select>'
+            . '<label>Durasi</label><select name="months"><option value="1">1 bulan</option><option value="3">3 bulan</option><option value="6">6 bulan</option><option value="12">12 bulan</option></select>'
+            . '<p><button class="btn">Buat order pembayaran</button></p></form>'
+            . '<p class="muted">Bila pembayaran online belum aktif, order tetap tercatat dan Vandiza mengonfirmasi pembayaran manual dari panel admin. Masa aktif bertambah 30 hari per bulan sesudah lunas.</p></div>'
+            . $orderTable;
         layout('Langganan', $body, $acc, '/app/langganan');
         exit;
     }

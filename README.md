@@ -4,84 +4,63 @@ Aplikasi Mikhmon berbasis web untuk operator RT RW Net dan usaha hotspot.
 Setiap pelanggan mendaftar sendiri, mendapat akses sendiri, dan datanya
 disimpan pada database SQLite terpisah per pelanggan.
 
-Harga yang disiapkan: Standar Rp10.000 per bulan dan Plus Remote
-Rp15.000 per bulan. Masa coba gratis 7 hari saat pendaftaran.
+Harga: Standar Rp10.000 per bulan dan Plus Remote Rp15.000 per bulan.
+Masa coba gratis 7 hari saat pendaftaran.
 
 ## Fitur
 
-1. Pendaftaran, login, dan panel admin Vandiza untuk mengelola pelanggan
-   dan masa langganan. Langganan kedaluwarsa mengunci akses aplikasi,
-   data pelanggan tetap aman.
-2. Router MikroTik lewat API port 8728, plus mode simulasi yang dinyatakan
-   terbuka untuk mencoba tanpa router nyata.
-3. Profil user, user hotspot, pembuatan voucher massal, daftar voucher,
-   penandaan terjual, dan laporan penjualan per profil dan per hari.
-4. Enam tema voucher cetak dan enam tema halaman login hotspot, bisa
-   dipilih pelanggan. Berkas login.html hasil unduhan siap dipasang pada
-   folder hotspot router.
-5. Tema terang dan gelap menyeluruh dengan tombol ikon bulan dan matahari.
-   Pilihan tersimpan di peramban pelanggan.
-6. Kata sandi akun terhash, kata sandi API router terenkripsi, sesi aman,
-   pembatasan percobaan login, perlindungan CSRF, dan isolasi data antar
-   pelanggan karena database terpisah.
+1. Pendaftaran, login, lupa kata sandi, ganti kata sandi, dan panel admin Vandiza.
+2. Langganan kedaluwarsa mengunci aplikasi, data pelanggan tetap aman.
+3. Order pembayaran tercatat, konfirmasi manual admin, adapter Tripay dan Duitku.
+4. Router MikroTik lewat API 8728 atau API SSL 8729, mode simulasi terbuka.
+5. Generate sampai 5.000 voucher sekali buat, sinkronisasi satu koneksi RouterOS,
+   antrean retry, dan status sinkronisasi per voucher.
+6. Profil user dengan masa aktif numerik, user hotspot, laporan penjualan.
+7. Enam tema voucher cetak dan enam tema login hotspot dengan login.html PAP dan CHAP.
+8. Permintaan Plus Remote tercatat untuk provisioning WireGuard RouterOS 7
+   atau OpenVPN RouterOS 6 oleh tim Vandiza.
+9. Tema terang dan gelap, health check, readiness check, worker, audit log.
+10. Backup konsisten, manifest checksum, verifikasi, dan restore ke folder kosong.
 
 ## Menjalankan dengan Docker
 
 Salin contoh konfigurasi lalu isi nilai asli pada berkas .env.
 Jangan pernah membagikan atau mengunggah berkas .env berisi nilai asli.
 
-Perintah:
-
     cp .env.example .env
     docker compose up -d --build
 
 Aplikasi berjalan pada http://127.0.0.1:8323 di mesin yang sama.
-Untuk akses publik, letakkan di belakang reverse proxy HTTPS milik Anda
-dan arahkan hanya port proxy yang terbuka ke internet.
+Untuk akses publik, letakkan di belakang reverse proxy HTTPS dan arahkan
+hanya port proxy yang terbuka ke internet. Atur MIKHMON_BASE_URL ke domain
+final dan MIKHMON_TRUST_PROXY=1 hanya bila reverse proxy tepercaya.
 
 Akun admin dibuat otomatis dari MIKHMON_ADMIN_EMAIL dan
-MIKHMON_ADMIN_PASSWORD saat pertama kali aplikasi diakses. Setelah akun
-admin terbentuk, nilai kata sandi pada environment tidak lagi mengubah
-kata sandi yang tersimpan.
-
-## Menjalankan tanpa Docker
-
-Butuh PHP 8.2 ke atas dengan ekstensi pdo_sqlite dan openssl.
-Arahkan document root web server ke folder public.
-Folder storage harus bisa ditulis oleh proses PHP dan tidak boleh
-bisa diakses dari web.
+MIKHMON_ADMIN_PASSWORD saat pertama kali aplikasi diakses.
 
 ## Test
 
     php tests/run.php
+    php scripts/benchmark.php 5000
+    php tests/mock_routeros.php 18728 /tmp/mock-stats.json
+    php tests/routeros_mock.php 5000
+    python3 tests/http_journey.py http://127.0.0.1:8323
 
-Test memeriksa isolasi tenant, penguncian langganan, tema voucher dan
-login hotspot, enkripsi kata sandi router, mode simulasi, dan restore
-backup. Koneksi ke MikroTik nyata tidak diuji oleh test otomatis dan
-wajib diuji pada router milik sendiri sebelum dijual ke pelanggan.
+Mock RouterOS membuktikan protokol dan satu login untuk batch besar.
+Koneksi MikroTik nyata dan pemasangan login.html pada router nyata tetap
+wajib diuji pada router milik Bagus sebelum penjualan publik.
 
 ## Backup dan restore
 
     php scripts/backup.php
+    php scripts/restore.php --verify storage/backup-YYYYMMDD-HHMMSS
+    php scripts/restore.php storage/backup-YYYYMMDD-HHMMSS /path/storage-baru
 
-Perintah itu menyalin database pusat dan semua database tenant beserta
-manifest checksum. Simpan salinan backup di luar server aplikasi.
+Simpan salinan backup di luar server aplikasi dan uji restore berkala.
 
-Restore dilakukan dengan menghentikan aplikasi, menyalin berkas .sqlite
-dari folder backup ke folder storage dengan struktur yang sama, lalu
-menjalankan aplikasi dan memeriksa login satu pelanggan.
+## Catatan production
 
-## Catatan keamanan produksi
-
-1. Wajib HTTPS. Cookie sesi menjadi secure otomatis saat HTTPS aktif.
-2. API MikroTik jangan dibuka ke internet umum. Gunakan API SSL port 8729
-   atau VPN, dan batasi alamat sumber yang boleh mengakses port API.
-   Aplikasi menolak alamat router lokal dan privat demi mencegah
-   pemindaian jaringan internal dari sisi server.
-   Berkas login.html mendukung HTTP PAP dan HTTP CHAP. Pastikan berkas
-   md5.js bawaan folder hotspot tetap ada di router untuk mode CHAP.
-3. Ganti kata sandi admin awal dan simpan MIKHMON_APP_KEY dengan aman.
-   Kunci itu dipakai mengenkripsi kata sandi API router pelanggan.
-4. Backup terjadwal ke luar server dan uji restore secara berkala.
-5. Pembayaran langganan saat ini dicatat manual oleh admin Vandiza dari
-   panel admin. Gerbang pembayaran otomatis belum termasuk.
+Baca docs/production-runbook.md sebelum publik. Pembayaran online butuh
+kredensial merchant, reset email butuh SMTP, Plus Remote butuh hub VPN,
+dan router nyata butuh uji perangkat. Jangan klaim production publik
+sebelum semua gerbang itu terbukti.
