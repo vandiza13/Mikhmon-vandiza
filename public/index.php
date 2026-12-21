@@ -1158,7 +1158,7 @@ if (str_starts_with($path, '/app')) {
             $months = max(1, min(12, (int)($_POST['months'] ?? 1)));
             $order = create_payment_order($acc, $plan, $months);
             if (!empty($order['checkout_url'])) redirect($order['checkout_url']);
-            flash('Order ' . $order['reference'] . ' sebesar ' . rupiah((int)$order['amount']) . '. Admin Vandiza akan membuat QRIS dinamis ShopeePay Merchant, QR berlaku 20 menit sejak dibuat.');
+            flash('Order ' . $order['reference'] . ' sebesar ' . rupiah((int)$order['amount']) . '. Pembayaran berlaku 20 menit dan wajib kirim bukti bayar untuk verifikasi.');
             redirect('/app/langganan');
         }
         expire_payment_orders();
@@ -1170,29 +1170,29 @@ if (str_starts_with($path, '/app')) {
         foreach ($st->fetchAll() as $o) {
             $detail = '';
             if (!empty($o['checkout_url']) && $o['status'] === 'pending') {
-                $detail = '<a class="btn small" href="' . e($o['checkout_url']) . '">Bayar QRIS</a>';
+                $detail = '<a class="btn small" href="' . e($o['checkout_url']) . '">Bayar</a>';
             } elseif (in_array($o['status'], ['pending','awaiting_verification'], true)) {
                 if (!empty($o['qr_file']) && strtotime((string)$o['qr_expires_at']) >= time()) {
-                    $detail .= '<p><strong>QRIS dinamis ShopeePay Merchant</strong><br><span class="muted small">Nominal persis ' . rupiah((int)$o['amount']) . ', berlaku sampai ' . e(date('H:i', strtotime($o['qr_expires_at']))) . ' WIB.</span></p>'
-                        . '<img alt="QRIS dinamis ShopeePay Merchant" style="width:240px;max-width:100%;background:#fff;padding:8px;border-radius:12px" src="/app/langganan/file?kind=qr&reference=' . e(urlencode($o['reference'])) . '">';
+                    $detail .= '<p><strong>Pembayaran</strong><br><span class="muted small">Nominal persis ' . rupiah((int)$o['amount']) . ', berlaku sampai ' . e(date('H:i', strtotime($o['qr_expires_at']))) . ' WIB. Wajib kirim bukti bayar untuk verifikasi.</span></p>'
+                        . '<img alt="Kode pembayaran" style="width:240px;max-width:100%;background:#fff;padding:8px;border-radius:12px" src="/app/langganan/file?kind=qr&reference=' . e(urlencode($o['reference'])) . '">';
                 } elseif (!empty($o['qr_file'])) {
-                    $detail .= '<p class="muted">QR sudah kedaluwarsa. Minta QR baru ke admin Vandiza.</p>';
+                    $detail .= '<p class="muted">Pembayaran sudah kedaluwarsa. Buat order baru.</p>';
                 } else {
-                    $detail .= '<p class="muted">Menunggu admin membuat QRIS dinamis. QR berlaku 20 menit sejak dibuat.</p>';
+                    $detail .= '<p class="muted">Pembayaran berlaku 20 menit dan wajib kirim bukti bayar untuk verifikasi.</p>';
                 }
                 if (!empty($o['proof_file'])) {
                     $detail .= '<p><a target="_blank" href="/app/langganan/file?kind=proof&reference=' . e(urlencode($o['reference'])) . '">Lihat bukti yang diunggah</a></p>';
                 }
                 $detail .= '<form method="post" enctype="multipart/form-data">' . csrf_field()
                     . '<input type="hidden" name="action" value="upload_proof"><input type="hidden" name="reference" value="' . e($o['reference']) . '">'
-                    . '<label>Bukti pembayaran, JPG PNG WebP atau PDF maksimal 5 MB</label><input type="file" name="proof" accept="image/jpeg,image/png,image/webp,application/pdf" required>'
-                    . '<button class="btn small">Unggah bukti</button></form>';
+                    . '<label>Wajib kirim bukti bayar untuk verifikasi, JPG PNG WebP atau PDF maksimal 5 MB</label><input type="file" name="proof" accept="image/jpeg,image/png,image/webp,application/pdf" required>'
+                    . '<button class="btn small">Kirim bukti bayar</button></form>';
             } elseif ($o['status'] === 'rejected') {
                 $detail = e($o['review_note'] ?? 'Pembayaran ditolak.');
             } else {
                 $detail = e($o['paid_at'] ?: '-');
             }
-            $orderRows .= '<tr><td><strong>' . e($o['reference']) . '</strong><br><span class="muted small">' . e(payment_provider_label($o['provider'])) . '</span></td><td>' . e(plan_label($o['plan'])) . ' ' . (int)$o['months'] . ' bulan</td>'
+            $orderRows .= '<tr><td><strong>' . e($o['reference']) . '</strong><br><span class="muted small">' . e(payment_provider_label_customer($o['provider'])) . '</span></td><td>' . e(plan_label($o['plan'])) . ' ' . (int)$o['months'] . ' bulan</td>'
                 . '<td>' . rupiah((int)$o['amount']) . '</td><td><span class="badge">' . e(payment_status_label($o['status'])) . '</span></td>'
                 . '<td>' . $detail . '</td></tr>';
         }
@@ -1211,7 +1211,7 @@ if (str_starts_with($path, '/app')) {
             . '<option value="plus"' . ($acc['plan'] === 'plus' ? ' selected' : '') . '>Plus Remote, Rp15.000 per bulan</option></select>'
             . '<label>Durasi</label><select name="months"><option value="1">1 bulan</option><option value="3">3 bulan</option><option value="6">6 bulan</option><option value="12">12 bulan</option></select>'
             . '<p><button class="btn">Buat order pembayaran</button></p></form>'
-            . '<p class="muted">Pembayaran memakai QRIS dinamis ShopeePay Merchant nomor Vandiza Tech. Admin membuat QR sesudah order masuk, QR berlaku 20 menit, lalu bukti Anda diverifikasi dari riwayat merchant. Masa aktif bertambah 30 hari per bulan sesudah lunas.</p></div>'
+            . '<p class="muted">Pembayaran berlaku 20 menit dan wajib kirim bukti bayar untuk verifikasi.</p></div>'
             . $orderTable;
         layout('Langganan', $body, $acc, '/app/langganan');
         exit;

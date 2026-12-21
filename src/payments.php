@@ -34,7 +34,7 @@ function create_payment_order(array $account, string $plan, int $months = 1): ar
     }
     audit((int)$account['id'], 'payment_order', $reference . ' ' . $plan . ' ' . $amount);
     queue_email((string)$account['email'], 'Order pembayaran Mikhmon ' . $reference,
-        "Halo {$account['name']},\n\nOrder $reference sebesar " . rupiah($amount) . " sudah dibuat. Admin Vandiza akan membuat QRIS dinamis ShopeePay Merchant. QR berlaku 20 menit sejak dibuat admin. Sesudah membayar, unggah bukti di menu Langganan.\n\nVandiza Tech");
+        "Halo {$account['name']},\n\nOrder $reference sebesar " . rupiah($amount) . " sudah dibuat. Pembayaran berlaku 20 menit dan wajib kirim bukti bayar untuk verifikasi di menu Langganan.\n\nVandiza Tech");
     $adminEmail = envv('MIKHMON_ADMIN_EMAIL');
     if ($adminEmail !== '') queue_email($adminEmail, 'Order QRIS ShopeePay baru ' . $reference,
         "Order $reference dari {$account['business']} sebesar " . rupiah($amount) . " menunggu QRIS dinamis ShopeePay Merchant nomor Vandiza Tech.");
@@ -179,6 +179,9 @@ function payment_status_label(string $status): string {
         'expired' => 'Kedaluwarsa',
     ][$status] ?? $status;
 }
+function payment_provider_label_customer(string $provider): string {
+    return 'Pembayaran';
+}
 function payment_provider_label(string $provider): string {
     return [
         'manual' => 'QRIS ShopeePay Merchant',
@@ -236,8 +239,8 @@ function issue_manual_qris(string $reference, array $file, int $adminId): array 
     audit((int)$order['account_id'], 'payment_qr_issued', $reference . ' admin ' . $adminId);
     $st = central_db()->prepare("SELECT * FROM accounts WHERE id=?"); $st->execute([(int)$order['account_id']]);
     $account = $st->fetch();
-    if ($account) queue_email((string)$account['email'], 'QRIS pembayaran Mikhmon siap ' . $reference,
-        "Halo {$account['name']},\\n\\nQRIS dinamis ShopeePay Merchant untuk order $reference sudah siap di menu Langganan dan berlaku 20 menit. Nominal persis " . rupiah((int)$order['amount']) . ". Sesudah membayar, unggah bukti pembayaran.\\n\\nVandiza Tech");
+    if ($account) queue_email((string)$account['email'], 'Pembayaran Mikhmon siap ' . $reference,
+        "Halo {$account['name']},\\n\\nPembayaran order $reference sudah siap di menu Langganan. Nominal persis " . rupiah((int)$order['amount']) . ". Pembayaran berlaku 20 menit dan wajib kirim bukti bayar untuk verifikasi.\\n\\nVandiza Tech");
     return ['ok' => true, 'message' => 'QRIS dinamis aktif 20 menit.', 'order' => payment_order_by_reference($reference)];
 }
 function upload_payment_proof(string $reference, int $accountId, array $file): array {
@@ -246,7 +249,7 @@ function upload_payment_proof(string $reference, int $accountId, array $file): a
     if (!$order || (int)$order['account_id'] !== $accountId) return ['ok' => false, 'message' => 'Order tidak ditemukan.'];
     if (!in_array($order['status'], ['pending','awaiting_verification'], true)) return ['ok' => false, 'message' => 'Order tidak bisa menerima bukti.'];
     if (empty($order['qr_issued_at']) || empty($order['qr_expires_at']) || strtotime((string)$order['qr_expires_at']) < time()) {
-        return ['ok' => false, 'message' => 'QR belum dibuat atau sudah kedaluwarsa. Minta QR baru ke admin.'];
+        return ['ok' => false, 'message' => 'Pembayaran belum siap atau sudah kedaluwarsa. Buat order baru.'];
     }
     $stored = store_payment_upload($file, 'proof');
     if (!$stored['ok']) return $stored;
@@ -257,7 +260,7 @@ function upload_payment_proof(string $reference, int $accountId, array $file): a
     $adminEmail = envv('MIKHMON_ADMIN_EMAIL');
     if ($adminEmail !== '') queue_email($adminEmail, 'Bukti QRIS menunggu verifikasi ' . $reference,
         "Bukti pembayaran order $reference sudah diunggah. Cocokkan nominal, waktu, dan riwayat ShopeePay Merchant nomor Vandiza Tech sebelum menyetujui.");
-    return ['ok' => true, 'message' => 'Bukti diterima, menunggu verifikasi admin.', 'order' => payment_order_by_reference($reference)];
+    return ['ok' => true, 'message' => 'Bukti bayar diterima, menunggu verifikasi.', 'order' => payment_order_by_reference($reference)];
 }
 function reject_payment(string $reference, int $adminId, string $reason): array {
     $order = payment_order_by_reference($reference);
@@ -265,7 +268,8 @@ function reject_payment(string $reference, int $adminId, string $reason): array 
         return ['ok' => false, 'message' => 'Order tidak bisa ditolak.'];
     }
     $reason = trim(mb_substr($reason, 0, 300));
-    if ($reason === '') $reason = 'Pembayaran tidak cocok dengan riwayat ShopeePay Merchant.';
+    $reason = trim(str_ireplace(['QRIS dinamis ShopeePay Merchant nomor Vandiza Tech', 'ShopeePay Merchant nomor Vandiza Tech', 'ShopeePay Merchant', 'ShopeePay', 'nomor Vandiza Tech'], 'pembayaran', $reason));
+    if ($reason === '') $reason = 'Pembayaran belum bisa diverifikasi.';
     central_db()->prepare("UPDATE payment_orders SET status='rejected', review_note=?, reviewed_by=?, reviewed_at=?, updated_at=? WHERE id=?")
         ->execute([$reason, $adminId, date('c'), date('c'), (int)$order['id']]);
     audit((int)$order['account_id'], 'payment_rejected', $reference . ' admin ' . $adminId);

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.1, 21 Desember 2026
+
+- Copy pembayaran pelanggan disederhanakan, pembayaran berlaku 20 menit dan wajib kirim bukti bayar untuk verifikasi, tanpa menyebut merchant.
+
 ## 0.12.0, 21 Desember 2026
 
 - Pembayaran manual memakai QRIS dinamis ShopeePay Merchant nomor Vandiza Tech, QR dibuat admin dan berlaku 20 menit.
