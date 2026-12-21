@@ -1,0 +1,387 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type Allocation struct {
+	AccountID  int    `json:"account_id"`
+	Network    string `json:"network"`
+	RouterIP   string `json:"router_ip"`
+	OwnerIP    string `json:"owner_ip"`
+	APIPort    int    `json:"api_port"`
+	WinboxPort int    `json:"winbox_port"`
+	Plan       string `json:"plan"`
+	Active     bool   `json:"active"`
+}
+
+type Peer struct {
+	AccountID       int    `json:"account_id"`
+	Kind            string `json:"kind"`
+	Protocol        string `json:"protocol"`
+	Address         string `json:"address"`
+	PublicKey       string `json:"public_key"`
+	Username        string `json:"username"`
+	CertFingerprint string `json:"cert_fingerprint"`
+	Generation      int    `json:"generation"`
+	Enabled         bool   `json:"enabled"`
+}
+
+type Snapshot struct {
+	Version       int          `json:"version"`
+	Network       string       `json:"network"`
+	HubIP         string       `json:"hub_ip"`
+	GodIP         string       `json:"god_ip"`
+	AppIP         string       `json:"app_ip"`
+	WireGuardPort int          `json:"wireguard_port"`
+	OpenVPNPort   int          `json:"openvpn_port"`
+	Allocations   []Allocation `json:"allocations"`
+	Peers         []Peer       `json:"peers"`
+}
+
+type Material struct {
+	PrivateKey      string `json:"private_key,omitempty"`
+	PresharedKey    string `json:"preshared_key,omitempty"`
+	PublicKey       string `json:"public_key,omitempty"`
+	HubPublicKey    string `json:"hub_public_key,omitempty"`
+	Username        string `json:"username,omitempty"`
+	Password        string `json:"password,omitempty"`
+	CAPEM           string `json:"ca_pem,omitempty"`
+	CertPEM         string `json:"cert_pem,omitempty"`
+	KeyPEM          string `json:"key_pem,omitempty"`
+	CertFingerprint string `json:"cert_fingerprint,omitempty"`
+	Serial          string `json:"serial,omitempty"`
+}
+
+type Agent struct {
+	mu        sync.Mutex
+	stateDir  string
+	token     string
+	allowCIDR string
+	nonces    map[string]time.Time
+	ovpnCmd   *exec.Cmd
+	ovpnHash  string
+}
+
+func env(name, fallback string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func main() {
+	log.SetFlags(log.LstdFlags | log.LUTC)
+	if len(os.Args) > 1 && os.Args[1] == "verify-auth" {
+		if err := verifyAuth(); err != nil {
+			log.Printf("verify-auth gagal: %v", err)
+			os.Exit(1)
+		}
+		return
+	}
+	token := os.Getenv("VPN_AGENT_TOKEN")
+	if len(token) < 32 {
+		log.Fatal("VPN_AGENT_TOKEN minimal 32 karakter")
+	}
+	agent := &Agent{
+		stateDir:  env("VPN_AGENT_STATE", "/var/lib/mikhmon-vpn"),
+		token:     token,
+		allowCIDR: env("VPN_AGENT_ALLOW_CIDR", "127.0.0.1/32"),
+		nonces:    map[string]time.Time{},
+	}
+	if err := os.MkdirAll(agent.stateDir, 0700); err != nil {
+		log.Fatal(err)
+	}
+	if err := agent.ensureKeys(); err != nil {
+		log.Fatal(err)
+	}
+	if snapshot, err := agent.loadSnapshot("desired.json"); err == nil {
+		if err := agent.applySnapshot(snapshot, false); err != nil {
+			log.Printf("apply state awal gagal: %v", err)
+		}
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", agent.health)
+	mux.HandleFunc("/v1/apply", agent.authenticated(agent.handleApply))
+	mux.HandleFunc("/v1/provision", agent.authenticated(agent.handleProvision))
+	mux.HandleFunc("/v1/status", agent.authenticated(agent.handleStatus))
+	mux.HandleFunc("/v1/rollback", agent.authenticated(agent.handleRollback))
+	listen := env("VPN_AGENT_LISTEN", "127.0.0.1:8797")
+	server := &http.Server{Addr: listen, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	certFile := os.Getenv("VPN_AGENT_TLS_CERT")
+	keyFile := os.Getenv("VPN_AGENT_TLS_KEY")
+	log.Printf("agent VPN mendengar %s", listen)
+	var err error
+	if certFile != "" && keyFile != "" {
+		err = server.ListenAndServeTLS(certFile, keyFile)
+	} else {
+		err = server.ListenAndServe()
+	}
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
+}
+
+func (a *Agent) health(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(`{"ok":true}`))
+}
+
+type handler func(http.ResponseWriter, *http.Request, []byte)
+
+func (a *Agent) authenticated(next handler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			a.respond(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method tidak diizinkan"})
+			return
+		}
+		body, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+		if err != nil {
+			a.respond(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "body tidak valid"})
+			return
+		}
+		timestamp := r.Header.Get("X-Mikhmon-Timestamp")
+		nonce := r.Header.Get("X-Mikhmon-Nonce")
+		signature := r.Header.Get("X-Mikhmon-Signature")
+		ts, err := strconv.ParseInt(timestamp, 10, 64)
+		if err != nil || time.Since(time.Unix(ts, 0)) > 2*time.Minute || time.Until(time.Unix(ts, 0)) > 2*time.Minute || len(nonce) < 16 {
+			a.respond(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "tanda tangan kedaluwarsa"})
+			return
+		}
+		mac := hmac.New(sha256.New, []byte(a.token))
+		mac.Write([]byte(timestamp + "\n" + nonce + "\n"))
+		mac.Write(body)
+		expected := hex.EncodeToString(mac.Sum(nil))
+		if subtle.ConstantTimeCompare([]byte(expected), []byte(strings.ToLower(signature))) != 1 {
+			a.respond(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "tanda tangan tidak valid"})
+			return
+		}
+		a.mu.Lock()
+		for key, seen := range a.nonces {
+			if time.Since(seen) > 5*time.Minute {
+				delete(a.nonces, key)
+			}
+		}
+		if _, exists := a.nonces[nonce]; exists {
+			a.mu.Unlock()
+			a.respond(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "nonce sudah dipakai"})
+			return
+		}
+		a.nonces[nonce] = time.Now()
+		a.mu.Unlock()
+		next(w, r, body)
+	}
+}
+
+func (a *Agent) respond(w http.ResponseWriter, status int, payload map[string]any) {
+	body, _ := json.Marshal(payload)
+	mac := hmac.New(sha256.New, []byte(a.token))
+	mac.Write(body)
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Mikhmon-Signature", hex.EncodeToString(mac.Sum(nil)))
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+func (a *Agent) baseResponse(snapshot Snapshot) map[string]any {
+	hubPublic, _ := a.hubPublicKey()
+	return map[string]any{
+		"ok":              true,
+		"applied_version": snapshot.Version,
+		"hub_public_key":  hubPublic,
+		"ca_fingerprint":  a.caFingerprint(),
+	}
+}
+
+func (a *Agent) handleApply(w http.ResponseWriter, r *http.Request, body []byte) {
+	var req struct {
+		Snapshot Snapshot `json:"snapshot"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		a.respond(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "snapshot tidak valid"})
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.applySnapshot(req.Snapshot, true); err != nil {
+		a.respond(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	a.respond(w, http.StatusOK, a.baseResponse(req.Snapshot))
+}
+
+func (a *Agent) handleProvision(w http.ResponseWriter, r *http.Request, body []byte) {
+	var req struct {
+		Snapshot Snapshot `json:"snapshot"`
+		Peer     Peer     `json:"peer"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		a.respond(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "permintaan provision tidak valid"})
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	material, err := a.loadOrCreateMaterial(req.Peer)
+	if err != nil {
+		a.respond(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	peer := req.Peer
+	peer.PublicKey = material.PublicKey
+	peer.Username = material.Username
+	peer.CertFingerprint = material.CertFingerprint
+	peer.Enabled = true
+	snapshot := req.Snapshot
+	replaced := false
+	for i := range snapshot.Peers {
+		if snapshot.Peers[i].AccountID == peer.AccountID && snapshot.Peers[i].Kind == peer.Kind {
+			snapshot.Peers[i] = peer
+			replaced = true
+		}
+	}
+	if !replaced {
+		snapshot.Peers = append(snapshot.Peers, peer)
+	}
+	for i := range snapshot.Allocations {
+		if snapshot.Allocations[i].AccountID == peer.AccountID {
+			snapshot.Allocations[i].Active = true
+		}
+	}
+	if err := a.applySnapshot(snapshot, true); err != nil {
+		a.respond(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	response := a.baseResponse(snapshot)
+	response["material"] = material
+	response["peer"] = peer
+	a.respond(w, http.StatusOK, response)
+}
+
+func (a *Agent) handleStatus(w http.ResponseWriter, r *http.Request, body []byte) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	snapshot, err := a.loadSnapshot("desired.json")
+	if err != nil {
+		snapshot = Snapshot{Version: 0}
+	}
+	response := a.baseResponse(snapshot)
+	response["peers"] = a.peerStatuses(snapshot)
+	a.respond(w, http.StatusOK, response)
+}
+
+func (a *Agent) handleRollback(w http.ResponseWriter, r *http.Request, body []byte) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	previous, err := a.loadSnapshot("previous.json")
+	if err != nil {
+		a.respond(w, http.StatusConflict, map[string]any{"ok": false, "error": "tidak ada snapshot rollback"})
+		return
+	}
+	current, _ := a.loadSnapshot("desired.json")
+	if err := a.applySnapshot(previous, false); err != nil {
+		a.respond(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	_ = a.saveSnapshot("desired.json", previous)
+	_ = a.saveSnapshot("previous.json", current)
+	a.respond(w, http.StatusOK, a.baseResponse(previous))
+}
+
+func (a *Agent) loadSnapshot(name string) (Snapshot, error) {
+	var snapshot Snapshot
+	data, err := os.ReadFile(filepath.Join(a.stateDir, name))
+	if err != nil {
+		return snapshot, err
+	}
+	err = json.Unmarshal(data, &snapshot)
+	return snapshot, err
+}
+
+func (a *Agent) saveSnapshot(name string, snapshot Snapshot) error {
+	data, err := json.MarshalIndent(snapshot, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeAtomic(filepath.Join(a.stateDir, name), append(data, '\n'), 0600)
+}
+
+func writeAtomic(path string, data []byte, mode os.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, mode); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp, mode); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func run(ctx context.Context, name string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return stdout.String(), fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.String(), nil
+}
+
+func runInput(ctx context.Context, input, name string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Stdin = strings.NewReader(input)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return stdout.String(), fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.String(), nil
+}
+
+func randomHex(bytes int) string {
+	buf := make([]byte, bytes)
+	_, _ = rand.Read(buf)
+	return hex.EncodeToString(buf)
+}
+
+func validIP(value string) bool {
+	ip := net.ParseIP(value)
+	return ip != nil && ip.To4() != nil
+}
+
+func sortSnapshot(snapshot *Snapshot) {
+	sort.Slice(snapshot.Allocations, func(i, j int) bool {
+		return snapshot.Allocations[i].AccountID < snapshot.Allocations[j].AccountID
+	})
+	sort.Slice(snapshot.Peers, func(i, j int) bool {
+		if snapshot.Peers[i].AccountID != snapshot.Peers[j].AccountID {
+			return snapshot.Peers[i].AccountID < snapshot.Peers[j].AccountID
+		}
+		return snapshot.Peers[i].Kind < snapshot.Peers[j].Kind
+	})
+}

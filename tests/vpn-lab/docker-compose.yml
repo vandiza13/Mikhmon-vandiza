@@ -1,0 +1,57 @@
+services:
+  hub:
+    build:
+      context: ../../agent
+    image: mikhmon-vpn-agent:lab
+    environment:
+      VPN_AGENT_TOKEN: lab-token-mikhmon-vpn-0123456789abcdef
+      VPN_AGENT_LISTEN: 0.0.0.0:8797
+      VPN_AGENT_ALLOW_CIDR: 172.16.0.0/12
+      VPN_AGENT_STATE: /var/lib/mikhmon-vpn
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    sysctls:
+      net.ipv4.ip_forward: "1"
+      net.ipv4.conf.all.rp_filter: "1"
+    volumes:
+      - hub_state:/var/lib/mikhmon-vpn
+    networks: [lab]
+  god:
+    build: .
+    image: mikhmon-vpn-peer:lab
+    command: ["sleep", "infinity"]
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    networks: [lab]
+  owner-a:
+    build: .
+    image: mikhmon-vpn-peer:lab
+    command: ["sleep", "infinity"]
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    networks: [lab]
+  router-a:
+    build: .
+    image: mikhmon-vpn-peer:lab
+    command: ["sleep", "infinity"]
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    networks: [lab]
+  router-b:
+    build: .
+    image: mikhmon-vpn-peer:lab
+    command: ["sleep", "infinity"]
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    networks: [lab]
+  old-router-a:
+    build: .
+    image: mikhmon-vpn-peer:lab
+    command: ["sleep", "infinity"]
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    networks: [lab]
+networks:
+  lab:
+volumes:
+  hub_state:

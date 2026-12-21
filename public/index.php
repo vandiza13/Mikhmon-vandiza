@@ -5,6 +5,7 @@ require dirname(__DIR__) . '/src/routeros.php';
 require dirname(__DIR__) . '/src/mailer.php';
 require dirname(__DIR__) . '/src/payments.php';
 require dirname(__DIR__) . '/src/sync.php';
+require dirname(__DIR__) . '/src/vpn.php';
 if (file_exists(dirname(__DIR__) . '/src/voucher_themes.php')) require dirname(__DIR__) . '/src/voucher_themes.php';
 if (file_exists(dirname(__DIR__) . '/src/hotspot_themes.php')) require dirname(__DIR__) . '/src/hotspot_themes.php';
 
@@ -56,7 +57,7 @@ function layout(string $title, string $body, ?array $acc = null, string $active 
         $items = ['/app' => 'Dashboard', '/app/router' => 'Router', '/app/profil' => 'Profil User',
             '/app/user' => 'User Hotspot', '/app/voucher' => 'Voucher', '/app/laporan' => 'Laporan',
             '/app/tema-voucher' => 'Tema Voucher', '/app/tema-login' => 'Tema Login Hotspot',
-            '/app/remote' => 'Plus Remote', '/app/langganan' => 'Langganan', '/app/akun' => 'Akun'];
+            '/app/remote' => 'VPN Remote', '/app/langganan' => 'Langganan', '/app/akun' => 'Akun'];
         $nav = '<aside class="side">';
         foreach ($items as $href => $label) {
             $nav .= '<a href="' . $href . '"' . ($active === $href ? ' class="active"' : '') . '>' . e($label) . '</a>';
@@ -125,7 +126,7 @@ if ($path === '/' && in_array($method, ['GET','HEAD'], true)) {
         . '<div class="card"><h2>Standar</h2><div class="price">Rp10.000<span class="small muted"> per bulan</span></div>'
         . '<p class="muted">Satu router, voucher dan user hotspot, laporan penjualan, tema voucher dan login hotspot.</p></div>'
         . '<div class="card"><h2>Plus Remote</h2><div class="price">Rp15.000<span class="small muted"> per bulan</span></div>'
-        . '<p class="muted">Semua fitur Standar, disiapkan untuk tambahan VPN remote Winbox oleh tim Vandiza.</p></div>'
+        . '<p class="muted">Semua fitur Standar, VPN router dan remote Winbox terisolasi per pelanggan.</p></div>'
         . '<div class="card"><h2>Data terpisah</h2><p class="muted">Data tiap pelanggan disimpan pada database tersendiri. '
         . 'Pelanggan lain tidak bisa melihat router, voucher, dan laporan Anda.</p></div>'
         . '</div>';
@@ -375,16 +376,33 @@ if ($path === '/admin') {
             $reference = (string)($_POST['reference'] ?? '');
             $r = mark_payment_paid($reference, 'manual', 'admin:' . (int)$acc['id']);
             flash($r['message'], $r['ok'] ? 'ok' : 'err');
+            try { vpn_reconcile_all(); } catch (Throwable $ex) { error_log('vpn reconcile: ' . $ex->getMessage()); }
             redirect('/admin');
         }
-        if ($action === 'remote_update') {
-            $rid = (int)($_POST['remote_id'] ?? 0);
-            $status = in_array($_POST['status'] ?? '', ['pending','provisioning','active','frozen','rejected'], true) ? $_POST['status'] : 'pending';
-            central_db()->prepare("UPDATE remote_requests SET status=?, endpoint=?, assigned_address=?, note=?, activated_at=?, updated_at=? WHERE id=?")
-                ->execute([$status, trim((string)($_POST['endpoint'] ?? '')), trim((string)($_POST['assigned_address'] ?? '')),
-                    trim((string)($_POST['note'] ?? '')), $status === 'active' ? date('c') : null, date('c'), $rid]);
-            audit((int)$acc['id'], 'remote_update', "request $rid $status");
-            flash('Status Plus Remote diperbarui.');
+        if ($action === 'vpn_god') {
+            try {
+                vpn_set_god_public_key((string)($_POST['god_public_key'] ?? ''));
+                flash('Kunci publik god VPN aktif.');
+            } catch (Throwable $ex) {
+                flash('God VPN belum aktif: ' . $ex->getMessage(), 'err');
+            }
+            redirect('/admin');
+        }
+        if (in_array($action, ['vpn_freeze','vpn_unfreeze','vpn_revoke_router','vpn_revoke_owner'], true)) {
+            $st = central_db()->prepare("SELECT * FROM accounts WHERE id=? AND role='tenant'");
+            $st->execute([$id]);
+            $target = $st->fetch();
+            if ($target) {
+                try {
+                    if ($action === 'vpn_freeze') vpn_set_allocation_status($target, 'frozen', 'admin');
+                    elseif ($action === 'vpn_unfreeze') vpn_set_allocation_status($target, 'active', 'admin');
+                    elseif ($action === 'vpn_revoke_router') vpn_revoke($target, 'router');
+                    else vpn_revoke($target, 'owner');
+                    flash('VPN pelanggan diperbarui dan agent mengonfirmasi.');
+                } catch (Throwable $ex) {
+                    flash('VPN belum terkonfirmasi agent: ' . $ex->getMessage(), 'err');
+                }
+            }
             redirect('/admin');
         }
         $st = central_db()->prepare("SELECT * FROM accounts WHERE id=? AND role='tenant'"); $st->execute([$id]);
@@ -406,6 +424,7 @@ if ($path === '/admin') {
                 central_db()->prepare("UPDATE accounts SET plan=? WHERE id=?")->execute([$plan, $id]);
                 flash('Paket ' . $target['business'] . ' diubah.');
             }
+            try { vpn_reconcile_all(); } catch (Throwable $ex) { error_log('vpn reconcile: ' . $ex->getMessage()); }
         }
         redirect('/admin');
     }
@@ -436,24 +455,27 @@ if ($path === '/admin') {
                 : e($pay['paid_at'] ?: '')) . '</td></tr>';
     }
     if (!$payRows) $payRows = '<tr><td colspan="4" class="muted">Belum ada order pembayaran.</td></tr>';
-    $remotes = central_db()->query("SELECT r.*, a.business, a.email, a.plan, a.sub_until FROM remote_requests r JOIN accounts a ON a.id=r.account_id ORDER BY r.id DESC LIMIT 50")->fetchAll();
-    $remoteRows = '';
-    foreach ($remotes as $rem) {
-        $remoteRows .= '<tr><td><strong>' . e($rem['business']) . '</strong><br><span class="muted small">' . e($rem['email']) . ' · ' . e($rem['router_name']) . ' · RouterOS ' . e($rem['routeros_version'] ?: '-') . '</span></td>'
-            . '<td><span class="badge">' . e($rem['status']) . '</span><br><span class="small muted">' . e($rem['assigned_address'] ?: 'Belum ada alamat') . '</span></td>'
-            . '<td><form method="post" class="row">' . csrf_field() . '<input type="hidden" name="remote_id" value="' . (int)$rem['id'] . '">'
-            . '<select name="status" style="width:auto">'
-            . implode('', array_map(fn($st) => '<option value="' . $st . '"' . ($rem['status'] === $st ? ' selected' : '') . '>' . $st . '</option>', ['pending','provisioning','active','frozen','rejected']))
-            . '</select><input name="endpoint" placeholder="Endpoint VPN" value="' . e($rem['endpoint'] ?: '') . '" style="width:auto">'
-            . '<input name="assigned_address" placeholder="Alamat tunnel" value="' . e($rem['assigned_address'] ?: '') . '" style="width:auto">'
-            . '<input name="note" placeholder="Catatan" value="' . e($rem['note'] ?: '') . '" style="width:auto">'
-            . '<button class="btn small" name="action" value="remote_update">Simpan</button></form></td></tr>';
+    vpn_schema();
+    $godPeer = vpn_peer(0, 'god');
+    $agentState = central_db()->query('SELECT * FROM vpn_agent_state WHERE id=1')->fetch();
+    $vpnRows = '';
+    $vpnTenants = central_db()->query("SELECT a.*, acc.business, acc.email, acc.plan, acc.sub_until FROM vpn_allocations a JOIN accounts acc ON acc.id=a.account_id ORDER BY a.block_index")->fetchAll();
+    foreach ($vpnTenants as $vpn) {
+        $vpnRows .= '<tr><td><strong>' . e($vpn['business']) . '</strong><br><span class="muted small">' . e($vpn['email']) . ' · ' . e(plan_label($vpn['plan'])) . ' · sampai ' . e($vpn['sub_until']) . '</span></td>'
+            . '<td><span class="badge">' . e($vpn['status']) . '</span><br><span class="small muted">Router ' . e($vpn['router_ip']) . ':' . (int)$vpn['api_port'] . '<br>Owner ' . e($vpn['owner_ip']) . '</span></td>'
+            . '<td><form method="post" class="row">' . csrf_field() . '<input type="hidden" name="account_id" value="' . (int)$vpn['account_id'] . '">'
+            . '<button class="btn small" name="action" value="vpn_freeze">Freeze</button>'
+            . '<button class="btn ghost small" name="action" value="vpn_unfreeze">Unfreeze</button>'
+            . '<button class="btn ghost small" name="action" value="vpn_revoke_owner">Cabut owner</button>'
+            . '<button class="btn ghost small" name="action" value="vpn_revoke_router">Cabut router</button></form></td></tr>';
     }
-    if (!$remoteRows) $remoteRows = '<tr><td colspan="3" class="muted">Belum ada permintaan Plus Remote.</td></tr>';
-    $body = '<h1>Panel Admin Vandiza</h1><p class="muted">Kelola pelanggan, pembayaran, dan Plus Remote Mikhmon Online.</p>'
+    if (!$vpnRows) $vpnRows = '<tr><td colspan="3" class="muted">Belum ada VPN tenant.</td></tr>';
+    $body = '<h1>Panel Admin Vandiza</h1><p class="muted">Kelola pelanggan, pembayaran, dan VPN tenant Mikhmon Online.</p>'
         . '<div class="card"><h2>Pelanggan</h2><table><tr><th>Usaha</th><th>Paket</th><th>Masa aktif</th><th>Aksi</th></tr>' . $trs . '</table></div>'
         . '<div class="card"><h2>Order pembayaran</h2><table><tr><th>Referensi</th><th>Paket</th><th>Status</th><th>Aksi</th></tr>' . $payRows . '</table></div>'
-        . '<div class="card"><h2>Permintaan Plus Remote</h2><table><tr><th>Pelanggan</th><th>Status</th><th>Provisioning</th></tr>' . $remoteRows . '</table></div>';
+        . '<div class="card"><h2>God VPN Vandiza</h2><p class="muted">God hanya Bagus, alamat 10.77.0.2, hanya Winbox dan API tiap router. Private key god tidak pernah masuk aplikasi. Status agent: ' . e($agentState['status'] ?? 'unknown') . ', versi terpasang ' . (int)($agentState['applied_version'] ?? 0) . '.</p>'
+        . '<form method="post" class="row">' . csrf_field() . '<input name="god_public_key" placeholder="Kunci publik WireGuard god" value="' . e($godPeer['public_key'] ?? '') . '" style="min-width:320px"><button class="btn" name="action" value="vpn_god">Aktifkan god</button></form></div>'
+        . '<div class="card"><h2>VPN tenant</h2><table><tr><th>Pelanggan</th><th>Status dan alamat</th><th>Aksi</th></tr>' . $vpnRows . '</table></div>';
     layout('Panel Admin', $body, $acc);
     exit;
 }
@@ -473,7 +495,7 @@ if (str_starts_with($path, '/app')) {
         $routerRows = '';
         foreach ($routers as $r) {
             $routerRows .= '<tr><td><strong>' . e($r['name']) . '</strong></td><td>' . e($r['host']) . '</td>'
-                . '<td><span class="badge">' . e($r['mode'] === 'simulasi' ? 'Simulasi' : ($r['mode'] === 'nyata-ssl' ? 'Router nyata SSL' : 'Router nyata')) . '</span></td>'
+                . '<td><span class="badge">' . e($r['mode'] === 'simulasi' ? 'Simulasi' : ($r['mode'] === 'vpn' ? 'VPN Vandiza' : ($r['mode'] === 'nyata-ssl' ? 'Router nyata SSL' : 'Router nyata'))) . '</span></td>'
                 . '<td>' . e($r['last_status'] ?: 'Belum diuji') . '</td></tr>';
         }
         if (!$routerRows) $routerRows = '<tr><td colspan="4" class="muted">Belum ada router. Tambahkan di menu Router.</td></tr>';
@@ -501,14 +523,20 @@ if (str_starts_with($path, '/app')) {
             if ($action === 'tambah') {
                 $name = trim((string)($_POST['name'] ?? ''));
                 $host = trim((string)($_POST['host'] ?? ''));
-                $port = max(1024, min(65535, (int)($_POST['api_port'] ?? 8728)));
+                $port = max(1, min(65535, (int)($_POST['api_port'] ?? 8728)));
                 $user = trim((string)($_POST['username'] ?? ''));
                 $pass = (string)($_POST['password'] ?? '');
-                $mode = in_array($_POST['mode'] ?? 'simulasi', ['nyata', 'nyata-ssl'], true) ? $_POST['mode'] : 'simulasi';
+                $mode = in_array($_POST['mode'] ?? 'simulasi', ['nyata', 'nyata-ssl', 'vpn'], true) ? $_POST['mode'] : 'simulasi';
+                if ($mode === 'vpn') {
+                    $allocation = vpn_allocation((int)$acc['id']);
+                    if (!$allocation || $allocation['status'] !== 'active') { flash('Buat VPN router dulu di menu VPN Remote.', 'err'); redirect('/app/remote'); }
+                    $host = $allocation['router_ip'];
+                    $port = (int)$allocation['api_port'];
+                }
                 if ($name === '' || $host === '' || $user === '' || $pass === '') {
                     flash('Semua isian router wajib diisi.', 'err'); redirect('/app/router');
                 }
-                if ($mode !== 'simulasi' && (!preg_match('/^[A-Za-z0-9.\-]+$/', $host) || !host_is_public($host))) {
+                if (!in_array($mode, ['simulasi','vpn'], true) && (!preg_match('/^[A-Za-z0-9.\-]+$/', $host) || !host_is_public($host))) {
                     flash('Alamat router harus alamat publik yang valid. Alamat lokal dan privat ditolak demi keamanan server.', 'err'); redirect('/app/router');
                 }
                 if ((int)$db->query("SELECT COUNT(*) c FROM routers")->fetch()['c'] >= 1) {
@@ -545,7 +573,7 @@ if (str_starts_with($path, '/app')) {
         $rows = '';
         foreach ($db->query("SELECT * FROM routers ORDER BY id")->fetchAll() as $r) {
             $rows .= '<tr><td><strong>' . e($r['name']) . '</strong></td><td>' . e($r['host']) . ':' . (int)$r['api_port'] . '</td>'
-                . '<td>' . e($r['username']) . '</td><td><span class="badge">' . e($r['mode'] === 'simulasi' ? 'Simulasi' : ($r['mode'] === 'nyata-ssl' ? 'Router nyata SSL' : 'Router nyata')) . '</span></td>'
+                . '<td>' . e($r['username']) . '</td><td><span class="badge">' . e($r['mode'] === 'simulasi' ? 'Simulasi' : ($r['mode'] === 'vpn' ? 'VPN Vandiza' : ($r['mode'] === 'nyata-ssl' ? 'Router nyata SSL' : 'Router nyata'))) . '</span></td>'
                 . '<td>' . e($r['last_status'] ?: 'Belum diuji') . '</td>'
                 . '<td><form method="post" class="row">' . csrf_field() . '<input type="hidden" name="id" value="' . (int)$r['id'] . '">'
                 . '<button class="btn small" name="action" value="uji">Uji koneksi</button>'
@@ -563,7 +591,7 @@ if (str_starts_with($path, '/app')) {
             . '<label>Kata sandi API</label><input name="password" type="password" required>'
             . '<label>Mode</label><select name="mode"><option value="simulasi">Simulasi, untuk mencoba</option>'
             . '<option value="nyata">Router nyata lewat API 8728</option>'
-            . '<option value="nyata-ssl">Router nyata lewat API SSL 8729</option></select>'
+            .  '<option value="nyata-ssl">Router nyata lewat API SSL 8729</option><option value="vpn">Router lewat VPN Vandiza</option></select>'
             . '<p class="small muted">Untuk API SSL, ubah port menjadi 8729 dan pasang sertifikat yang valid di router. API biasa hanya aman lewat VPN atau firewall yang membatasi sumber.</p>'
             . '<p><button class="btn" name="action" value="tambah">Simpan router</button></p></form></div>';
         layout('Router', $body, $acc, '/app/router');
@@ -912,41 +940,76 @@ if (str_starts_with($path, '/app')) {
 
 
     if ($path === '/app/remote') {
+        vpn_schema();
         if ($method === 'POST') {
             check_csrf();
-            if (($acc['plan'] ?? '') !== 'plus') {
-                flash('Plus Remote hanya untuk paket Plus Remote. Ubah paket lewat halaman Langganan.', 'err');
-                redirect('/app/langganan');
+            $action = (string)($_POST['action'] ?? '');
+            try {
+                if ($action === 'buat_router' || $action === 'rotasi_router') {
+                    $protocol = (($_POST['routeros'] ?? '7') === '6') ? 'openvpn' : 'wireguard';
+                    $apiPort = max(1, min(65535, (int)($_POST['api_port'] ?? 8728)));
+                    vpn_provision($acc, 'router', $protocol, $apiPort);
+                    flash('VPN router aktif. Salin script di bawah ke Terminal Winbox.');
+                } elseif ($action === 'buat_owner' || $action === 'rotasi_owner') {
+                    $allocation = vpn_allocation((int)$acc['id']);
+                    vpn_provision($acc, 'owner', 'wireguard', (int)($allocation['api_port'] ?? 8728));
+                    flash('VPN owner aktif. Unduh konfigurasinya dan jaga seperti kata sandi.');
+                } elseif ($action === 'cabut_router') {
+                    vpn_revoke($acc, 'router');
+                    flash('VPN router dicabut dan sesi aktif diputus.');
+                } elseif ($action === 'cabut_owner') {
+                    vpn_revoke($acc, 'owner');
+                    flash('VPN owner dicabut dan sesi aktif diputus.');
+                } else {
+                    flash('Aksi VPN tidak dikenal.', 'err');
+                }
+            } catch (Throwable $ex) {
+                flash('VPN belum aktif: ' . $ex->getMessage(), 'err');
             }
-            $routerName = trim((string)($_POST['router_name'] ?? ''));
-            $version = trim((string)($_POST['routeros_version'] ?? ''));
-            if ($routerName === '') { flash('Nama router wajib diisi.', 'err'); redirect('/app/remote'); }
-            $st = central_db()->prepare("SELECT id FROM remote_requests WHERE account_id=? AND status IN ('pending','provisioning','active') ORDER BY id DESC LIMIT 1");
-            $st->execute([(int)$acc['id']]);
-            if ($st->fetch()) { flash('Permintaan Plus Remote Anda sudah tercatat dan sedang diproses.'); redirect('/app/remote'); }
-            central_db()->prepare("INSERT INTO remote_requests(account_id,router_name,routeros_version,status,created_at,updated_at) VALUES(?,?,?,'pending',?,?)")
-                ->execute([(int)$acc['id'], $routerName, $version, date('c'), date('c')]);
-            audit((int)$acc['id'], 'remote_request', $routerName . ' ' . $version);
-            flash('Permintaan Plus Remote tercatat. Tim Vandiza akan menyiapkan VPN dan mengabari Anda.');
             redirect('/app/remote');
         }
-        $st = central_db()->prepare("SELECT * FROM remote_requests WHERE account_id=? ORDER BY id DESC LIMIT 5");
-        $st->execute([(int)$acc['id']]);
-        $rows = '';
-        foreach ($st->fetchAll() as $r) {
-            $rows .= '<tr><td>' . e($r['router_name']) . '</td><td>RouterOS ' . e($r['routeros_version'] ?: '-') . '</td>'
-                . '<td><span class="badge">' . e($r['status']) . '</span></td><td>' . e($r['assigned_address'] ?: '-') . '</td>'
-                . '<td>' . e($r['note'] ?: '-') . '</td></tr>';
+        if (($_GET['unduh'] ?? '') === 'owner') {
+            $config = vpn_owner_config($acc);
+            if ($config === '') { http_response_code(404); exit('Konfigurasi owner belum ada.'); }
+            header('Content-Type: text/plain; charset=utf-8');
+            header('Content-Disposition: attachment; filename="vandiza-mikhmon-owner.conf"');
+            echo $config;
+            exit;
         }
-        if (!$rows) $rows = '<tr><td colspan="5" class="muted">Belum ada permintaan Plus Remote.</td></tr>';
-        $body = '<h1>Plus Remote</h1><p class="muted">VPN remote untuk membuka Winbox dan API router Anda dari jaringan Vandiza. '
-            . 'RouterOS 7 memakai WireGuard, RouterOS 6 memakai OpenVPN. Akses tiap pelanggan dipisah dan dibekukan saat langganan berakhir.</p>'
-            . '<div class="card"><h2>Status permintaan</h2><table><tr><th>Router</th><th>Versi</th><th>Status</th><th>Alamat tunnel</th><th>Catatan</th></tr>' . $rows . '</table></div>'
-            . '<div class="card"><h2>Minta disiapkan</h2><form method="post">' . csrf_field()
-            . '<label>Nama router</label><input name="router_name" required maxlength="80" placeholder="Router utama">'
-            . '<label>Versi RouterOS</label><input name="routeros_version" maxlength="30" placeholder="7.25.3 atau 6.49">'
-            . '<p><button class="btn">Kirim permintaan Plus Remote</button></p></form></div>';
-        layout('Plus Remote', $body, $acc, '/app/remote');
+        $allocation = vpn_allocation((int)$acc['id']);
+        $routerPeer = vpn_peer((int)$acc['id'], 'router');
+        $ownerPeer = vpn_peer((int)$acc['id'], 'owner');
+        $routerRow = $db->query('SELECT * FROM routers ORDER BY id LIMIT 1')->fetch();
+        $apiPort = (int)($allocation['api_port'] ?? $routerRow['api_port'] ?? 8728);
+        $statusLabel = !$allocation ? 'Belum dibuat' : ($allocation['status'] === 'active' ? 'Aktif' : ($allocation['status'] === 'frozen' ? 'Dibekukan' : 'Dicabut'));
+        $body = '<h1>VPN Remote</h1><p class="muted">RouterOS 7 memakai WireGuard, RouterOS 6 memakai OpenVPN. '
+            . 'Akses tiap pelanggan dipisah, aplikasi hanya boleh ke port API router Anda, dan VPN dibekukan saat langganan berakhir.</p>'
+            . '<div class="card"><h2>Status VPN</h2><table><tr><th>Bagian</th><th>Status</th><th>Alamat</th><th>Handshake terakhir</th></tr>'
+            . '<tr><td>Router</td><td><span class="badge">' . e($statusLabel) . '</span></td><td>' . e($allocation['router_ip'] ?? '-') . '</td><td>' . e($routerPeer['last_handshake_at'] ?? 'Belum terlihat') . '</td></tr>'
+            . '<tr><td>Owner Plus Remote</td><td><span class="badge">' . e($ownerPeer ? $ownerPeer['status'] : 'Belum dibuat') . '</span></td><td>' . e($allocation['owner_ip'] ?? '-') . '</td><td>' . e($ownerPeer['last_handshake_at'] ?? 'Belum terlihat') . '</td></tr>'
+            . '</table>' . (!empty($allocation['last_error']) ? '<p class="small muted">Catatan agent: ' . e($allocation['last_error']) . '</p>' : '') . '</div>'
+            . '<div class="card"><h2>' . ($routerPeer ? 'Rotasi VPN router' : 'Buat VPN router') . '</h2>'
+            . '<form method="post">' . csrf_field()
+            . '<label>Versi RouterOS</label><select name="routeros"><option value="7">RouterOS 7, WireGuard</option><option value="6">RouterOS 6, OpenVPN</option></select>'
+            . '<label>Port API MikroTik Anda</label><input name="api_port" type="number" min="1" max="65535" value="' . $apiPort . '">'
+            . '<p class="small muted">Port custom Anda dipertahankan. Klik ini langsung membuat peer dan firewall di hub, script muncul sesudah agent mengonfirmasi.</p>'
+            . '<p class="row"><button class="btn" name="action" value="' . ($routerPeer ? 'rotasi_router' : 'buat_router') . '">' . ($routerPeer ? 'Rotasi VPN router' : 'Buat VPN') . '</button>'
+            . ($routerPeer ? '<button class="btn ghost" name="action" value="cabut_router">Cabut VPN router</button>' : '') . '</p></form></div>';
+        $script = vpn_router_script($acc);
+        if ($script !== '') {
+            $body .= '<div class="card"><h2>Script router Anda</h2><p class="muted">Salin ke Terminal Winbox. Script ini hanya untuk akun Anda dan aman dijalankan ulang.</p>'
+                . '<textarea readonly rows="18" style="width:100%;font-family:monospace">' . e($script) . '</textarea></div>';
+        }
+        if (($acc['plan'] ?? '') === 'plus') {
+            $body .= '<div class="card"><h2>VPN owner untuk Winbox</h2><p class="muted">Owner hanya boleh membuka Winbox dan API router Anda sendiri.</p>'
+                . '<form method="post" class="row">' . csrf_field()
+                . '<button class="btn" name="action" value="' . ($ownerPeer ? 'rotasi_owner' : 'buat_owner') . '">' . ($ownerPeer ? 'Rotasi VPN owner' : 'Buat VPN owner') . '</button>'
+                . ($ownerPeer ? '<a class="btn ghost" href="/app/remote?unduh=owner">Unduh konfigurasi WireGuard</a><button class="btn ghost" name="action" value="cabut_owner">Cabut VPN owner</button>' : '')
+                . '</form></div>';
+        } else {
+            $body .= '<div class="card"><h2>Plus Remote</h2><p class="muted">Paket Standar mendapat VPN router untuk API. VPN owner untuk Winbox tersedia di paket Plus Remote.</p></div>';
+        }
+        layout('VPN Remote', $body, $acc, '/app/remote');
         exit;
     }
 
@@ -1006,7 +1069,7 @@ if (str_starts_with($path, '/app')) {
                 : '<div class="alert err">Masa aktif Anda sudah berakhir pada ' . e($acc['sub_until']) . '. Akses aplikasi dikunci sampai langganan diperpanjang. Data Anda tetap aman dan tidak dihapus.</div>')
             . '<div class="grid">'
             . '<div class="card"><h2>Standar</h2><div class="price">Rp10.000<span class="small muted"> per bulan</span></div><p class="muted">Satu router, voucher, user hotspot, laporan, semua tema.</p></div>'
-            . '<div class="card"><h2>Plus Remote</h2><div class="price">Rp15.000<span class="small muted"> per bulan</span></div><p class="muted">Semua fitur Standar, disiapkan untuk VPN remote Winbox.</p></div>'
+            . '<div class="card"><h2>Plus Remote</h2><div class="price">Rp15.000<span class="small muted"> per bulan</span></div><p class="muted">Semua fitur Standar, VPN router dan remote Winbox terisolasi per pelanggan.</p></div>'
             . '</div>'
             . '<div class="card"><h2>Perpanjang atau ganti paket</h2><form method="post">' . csrf_field()
             . '<label>Paket</label><select name="plan"><option value="standar"' . ($acc['plan'] === 'standar' ? ' selected' : '') . '>Standar, Rp10.000 per bulan</option>'

@@ -17,8 +17,8 @@ Masa coba gratis 7 hari saat pendaftaran.
    antrean retry, dan status sinkronisasi per voucher.
 6. Profil user dengan masa aktif numerik, user hotspot, laporan penjualan.
 7. Enam tema voucher cetak dan enam tema login hotspot dengan login.html PAP dan CHAP.
-8. Permintaan Plus Remote tercatat untuk provisioning WireGuard RouterOS 7
-   atau OpenVPN RouterOS 6 oleh tim Vandiza.
+8. VPN tenant terisolasi, WireGuard RouterOS 7 dan OpenVPN RouterOS 6.
+   Standar untuk API router, Plus Remote menambah owner Winbox.
 9. Tema terang dan gelap, health check, readiness check, worker, audit log.
 10. Backup konsisten, manifest checksum, verifikasi, dan restore ke folder kosong.
 
@@ -28,7 +28,7 @@ Salin contoh konfigurasi lalu isi nilai asli pada berkas .env.
 Jangan pernah membagikan atau mengunggah berkas .env berisi nilai asli.
 
     cp .env.example .env
-    docker compose up -d --build
+    MIKHMON_VPN_ENABLED=1 ./scripts/deploy.sh
 
 Aplikasi berjalan pada http://127.0.0.1:8323 di mesin yang sama.
 Untuk akses publik, letakkan di belakang reverse proxy HTTPS dan arahkan
@@ -45,6 +45,8 @@ MIKHMON_ADMIN_PASSWORD saat pertama kali aplikasi diakses.
     php tests/mock_routeros.php 18728 /tmp/mock-stats.json
     php tests/routeros_mock.php 5000
     python3 tests/http_journey.py http://127.0.0.1:8323
+    cd agent && go vet ./... && go test ./...
+    python3 tests/vpn-lab/run.py
 
 Mock RouterOS membuktikan protokol dan satu login untuk batch besar.
 Koneksi MikroTik nyata dan pemasangan login.html pada router nyata tetap
@@ -61,6 +63,6 @@ Simpan salinan backup di luar server aplikasi dan uji restore berkala.
 ## Catatan production
 
 Baca docs/production-runbook.md sebelum publik. Pembayaran online butuh
-kredensial merchant, reset email butuh SMTP, Plus Remote butuh hub VPN,
+kredensial merchant, reset email butuh SMTP, hub VPN butuh host dan endpoint publik,
 dan router nyata butuh uji perangkat. Jangan klaim production publik
 sebelum semua gerbang itu terbukti.

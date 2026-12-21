@@ -15,6 +15,7 @@ require dirname(__DIR__) . '/src/hotspot_themes.php';
 require dirname(__DIR__) . '/src/mailer.php';
 require dirname(__DIR__) . '/src/payments.php';
 require dirname(__DIR__) . '/src/sync.php';
+require dirname(__DIR__) . '/src/vpn.php';
 
 $pass = 0; $fail = 0;
 function check(string $name, bool $ok): void {
@@ -164,6 +165,35 @@ $restored = new PDO('sqlite:' . $backupDir . "/tenant_$a.sqlite");
 check('restore mengembalikan voucher tenant', (int)$restored->query("SELECT COUNT(*) c FROM vouchers WHERE batch='batch-a'")->fetch()['c'] === 1);
 check('checksum manifest backup cocok',
     hash_file('sha256', $backupDir . "/tenant_$a.sqlite") === $manifest["tenant_$a.sqlite"]);
+
+// VPN tenant: alokasi, isolasi script, snapshot policy, secret terenkripsi.
+$accVpnA = $db->query("SELECT * FROM accounts WHERE id=$a")->fetch();
+$allocA = vpn_allocate($accVpnA, 1011, 'wireguard');
+$tenantC = buat_tenant($db, 'c@test.local', date('Y-m-d', strtotime('+30 days')));
+$accVpnC = $db->query("SELECT * FROM accounts WHERE id=$tenantC")->fetch();
+$allocC = vpn_allocate($accVpnC, 8728, 'openvpn');
+check('blok VPN tenant berbeda dan /29', $allocA['network'] !== $allocC['network']
+    && str_ends_with($allocA['network'], '/29') && $allocA['router_ip'] !== $allocC['router_ip']);
+check('port API custom tenant dipertahankan', (int)$allocA['api_port'] === 1011);
+$materialA = ['private_key' => 'private-a', 'preshared_key' => 'psk-a', 'public_key' => str_repeat('A', 43) . '=', 'hub_public_key' => str_repeat('B', 43) . '='];
+$db->prepare("INSERT INTO vpn_peers(account_id,kind,protocol,address,public_key,secret_enc,generation,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)")
+    ->execute([$a, 'router', 'wireguard', $allocA['router_ip'], $materialA['public_key'], encrypt_secret(json_encode($materialA)), 1, 'active', date('c'), date('c')]);
+$db->prepare("UPDATE vpn_allocations SET status='active' WHERE account_id=?")->execute([$a]);
+$scriptA = vpn_router_script($accVpnA);
+check('script VPN tenant memuat alamat dan port sendiri', str_contains($scriptA, $allocA['router_ip'])
+    && str_contains($scriptA, 'dst-port=1011'));
+check('script VPN tenant tidak memuat alamat tenant lain', !str_contains($scriptA, $allocC['router_ip']));
+$storedSecret = $db->query("SELECT secret_enc FROM vpn_peers WHERE account_id=$a AND kind='router'")->fetch()['secret_enc'];
+check('secret VPN tenant tersimpan terenkripsi', !str_contains($storedSecret, 'private-a'));
+$snapshot = vpn_desired_snapshot(99);
+$snapshotJson = json_encode($snapshot);
+check('snapshot agent tidak memuat secret tenant', !str_contains($snapshotJson, 'private-a') && !str_contains($snapshotJson, 'psk-a'));
+check('snapshot VPN memakai hub god app tetap', $snapshot['hub_ip'] === '10.77.0.1'
+    && $snapshot['god_ip'] === '10.77.0.2' && $snapshot['app_ip'] === '10.77.0.3');
+audit($a, 'vpn_test', 'router wireguard generasi 1');
+$auditDetail = $db->query("SELECT detail FROM audit_log WHERE account_id=$a AND action='vpn_test' ORDER BY id DESC LIMIT 1")->fetch()['detail'];
+check('audit VPN tidak memuat secret', !str_contains($auditDetail, 'private-a'));
+
 
 echo "\nHasil: $pass lulus, $fail gagal\n";
 exit($fail === 0 ? 0 : 1);

@@ -58,9 +58,15 @@ status, _, html = request('/app/tema-login/unduh?tema=terang-bersih')
 check('unduh login.html variabel MikroTik', status == 200 and '$(link-login-only)' in html and '$(chap-id)' in html)
 status, _, html = request('/app/remote')
 status, url, html = request('/app/remote', {
-    'csrf': csrf(html), 'router_name': 'Router Simulasi', 'routeros_version': '7.25.3'
+    'csrf': csrf(html), 'action': 'buat_router', 'routeros': '7', 'api_port': '1011'
 })
-check('permintaan Plus Remote tercatat', 'pending' in html)
+check('VPN router terkonfirmasi agent dan script tampil', 'VPN router aktif' in html and 'vandiza-mikhmon' in html and '10.77.' in html)
+status, url, html = request('/app/remote', {
+    'csrf': csrf(html), 'action': 'buat_owner'
+})
+check('VPN owner Plus Remote aktif', 'VPN owner aktif' in html)
+status, _, html = request('/app/remote?unduh=owner')
+check('unduh konfigurasi owner WireGuard', status == 200 and '[Interface]' in html and 'AllowedIPs' in html)
 status, _, html = request('/app/langganan')
 status, url, html = request('/app/langganan', {
     'csrf': csrf(html), 'plan': 'plus', 'months': '1'

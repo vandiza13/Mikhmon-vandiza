@@ -235,10 +235,12 @@ final class RouterOsClient {
 }
 
 function router_client(array $router): RouterOsClient {
+    $isVpn = (($router['mode'] ?? '') === 'vpn')
+        && preg_match('/^10\.77\.(?:[0-9]{1,3})\.(?:[0-9]{1,3})$/', (string)$router['host']) === 1;
     return new RouterOsClient(
         (string)$router['host'], (int)$router['api_port'], (string)$router['username'],
         decrypt_secret((string)$router['pass_enc']), (($router['mode'] ?? '') === 'nyata-ssl'),
-        null, (int)($router['tls_verify'] ?? 1) === 1
+        $isVpn ? true : null, (int)($router['tls_verify'] ?? 1) === 1
     );
 }
 function router_action(array $router, string $action, array $args): array {

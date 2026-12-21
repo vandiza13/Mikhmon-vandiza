@@ -8,5 +8,5 @@
 6. Cetak voucher dan tandai terjual untuk laporan.
 7. Pilih tema login, unduh login.html, simpan salinan login.html lama router, lalu pasang di folder hotspot.
 8. Uji login voucher dari ponsel, termasuk halaman sukses dan logout.
-9. Untuk Plus Remote, kirim permintaan dari menu Plus Remote dan tunggu status active.
+9. Buka menu VPN Remote, pilih RouterOS 7 atau 6 dan port API, klik Buat VPN, lalu salin script ke Terminal Winbox. Plus Remote juga membuat VPN owner untuk Winbox.
 10. Perpanjang dari menu Langganan sebelum trial berakhir. Standar Rp10.000 dan Plus Remote Rp15.000 per bulan.

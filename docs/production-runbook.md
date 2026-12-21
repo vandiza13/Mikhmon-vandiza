@@ -7,7 +7,7 @@
 3. MIKHMON_APP_KEY dan kata sandi admin disimpan di password manager Bagus.
 4. SMTP aktif dengan SPF, DKIM, dan DMARC, email reset terbukti sampai.
 5. Merchant pembayaran aktif, webhook sandbox dan nominal kecil terbukti idempotent.
-6. Hub VPN Plus Remote aktif, isolasi dua tenant dan freeze terbukti.
+6. Hub VPN aktif di host produksi, endpoint publik, UDP 51820 dan TCP 1195 terbuka, isolasi dua tenant dan freeze terbukti.
 7. RouterOS 7 nyata terbukti untuk API, profil, voucher, hapus user, dan login.html.
 8. Backup keluar server terjadwal dan restore drill terbukti.
 9. Monitoring health, readiness, worker, disk, dan backup aktif.
@@ -42,6 +42,10 @@ Voucher tetap tersimpan lokal dengan status pending atau failed. Perbaiki koneks
 
 Order manual dilunasi admin dari panel. Webhook Tripay dan Duitku memverifikasi signature dan nominal, event dicatat, pelunasan idempotent. Return URL pelanggan tidak pernah menjadi bukti pembayaran.
 
-## Plus Remote
+## VPN tenant
 
-Permintaan pelanggan masuk antrean provisioning. Admin mencatat endpoint, alamat tunnel, dan status. Langganan kedaluwarsa harus membekukan peer atau akun VPN di hub, bukan menghapus konfigurasi router pelanggan.
+Baca docs/vpn-runbook.md. Tenant membuat VPN dari menu VPN Remote dan
+menyalin script sendiri. Admin hanya mengatur kunci publik god dan aksi
+freeze, unfreeze, atau revoke. Langganan kedaluwarsa membekukan peer di
+hub, downgrade mencabut owner, dan backup wajib mencakup state agent
+terenkripsi.

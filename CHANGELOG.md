@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.10.0, 21 Desember 2026
+
+- VPN tenant kaya Velonix, blok /29 per pelanggan di 10.77.0.0/16, hub .1, god .2, app .3.
+- RouterOS 7 memakai WireGuard, RouterOS 6 memakai OpenVPN TCP 1195 sertifikat unik dan kata sandi acak.
+- Standar mendapat peer router untuk API custom tenant. Plus Remote mendapat peer owner hanya Winbox dan API router sendiri.
+- Agent hub Go memasang peer, route, nftables, CRL, freeze, rotasi, revoke, rollback, dan state persisten.
+- Script router copy paste idempotent hanya terlihat tenant pemilik. Aktivasi menunggu konfirmasi agent.
+- Worker membekukan VPN kedaluwarsa dan mencabut owner saat downgrade.
+- Secret tenant terenkripsi di aplikasi, private key hub dan CA hanya di agent, audit tanpa secret.
+
 ## 0.9.1, 21 Desember 2026
 
 - Sesi mempunyai umur absolut tujuh hari, token CSRF dirotasi sesudah daftar dan masuk, cookie sesi dihapus saat keluar.
