@@ -52,10 +52,10 @@ function op_date($value): string {
     return $t ? date('d-m-Y H:i', $t) : (string)$value;
 }
 function op_badge(string $text, string $kind = ''): string {
-    return '<span class="badge ' . e($kind) . '">' . e($text) . '</span>';
+    return '<span class="badge ' . e($kind) . '"><span class="badge-dot" aria-hidden="true"></span>' . e($text) . '</span>';
 }
 function op_empty(string $text): string {
-    return '<div class="empty">' . e($text) . '</div>';
+    return '<div class="empty"><span class="empty-icon" aria-hidden="true">○</span><strong>' . e($text) . '</strong></div>';
 }
 function op_table(array $headers, array $rows, string $empty = 'Belum ada data.'): string {
     if (!$rows) return op_empty($empty);
@@ -72,8 +72,8 @@ function op_table(array $headers, array $rows, string $empty = 'Belum ada data.'
 function op_cards(array $items): string {
     $html = '<div class="grid">';
     foreach ($items as [$num, $label, $sub]) {
-        $html .= '<div class="card stat"><div class="num">' . e($num) . '</div><div class="lbl">' . e($label)
-            . '</div>' . ($sub !== '' ? '<div class="small muted">' . e($sub) . '</div>' : '') . '</div>';
+        $html .= '<div class="card stat"><div class="stat-top"><div class="num">' . e($num) . '</div><div class="lbl">' . e($label)
+            . '</div></div>' . ($sub !== '' ? '<div class="small muted stat-sub">' . e($sub) . '</div>' : '') . '</div>';
     }
     return $html . '</div>';
 }
@@ -317,7 +317,7 @@ function op_page_dashboard(array $acc, PDO $db): void {
     $body = '<div class="page-head"><div><h1>Dashboard Hotspot</h1><p class="muted">'
         . e($resource['identity'] ?? $router['name'] ?? 'Belum ada router') . ' · '
         . e($snapshot['message']) . ' Langganan sampai ' . e($acc['sub_until']) . ' (' . $days . ' hari lagi).</p></div>'
-        . '<a class="btn ghost" href="/app?refresh=1">Refresh router</a></div>';
+        . '<a class="btn ghost" href="/app?refresh=1">Muat ulang router</a></div>';
     if (!$snapshot['ok']) $body .= '<div class="alert err">' . e($snapshot['message']) . '</div>';
     $body .= op_cards([
         [count($snapshot['active'] ?? []), 'Hotspot Active', 'User sedang login'],
@@ -392,11 +392,11 @@ function op_page_active(array $acc, PDO $db): void {
         ];
     }
     $body = '<div class="page-head"><div><h1>Hotspot Active</h1><p class="muted">' . e($snapshot['message'])
-        . ' ' . count($rows) . ' user sedang login.</p></div><a class="btn ghost" href="/app/active?refresh=1">Refresh</a></div>'
+        . ' ' . count($rows) . ' user sedang login.</p></div><a class="btn ghost" href="/app/active?refresh=1">Muat ulang</a></div>'
         . '<section class="card">' . op_filter_form('/app/active', [
             'q' => ['label' => 'Cari user, IP, atau MAC', 'placeholder' => 'Ketik pencarian'],
         ], ['q' => $q])
-        . op_table(['User','IP','MAC','Server','Uptime','Bytes in','Bytes out','Sisa waktu','Aksi'], $rows,
+        . op_table(['User','IP','MAC','Server','Uptime','Masuk','Keluar','Sisa waktu','Aksi'], $rows,
             'Belum ada user aktif yang cocok.') . '</section>';
     layout('Hotspot Active', $body, $acc, '/app/active');
 }
@@ -434,7 +434,7 @@ function op_page_host(array $acc, PDO $db): void {
         $rows[] = [
             e($row['address'] ?? '-'), '<strong>' . e($row['mac-address'] ?? '-') . '</strong>',
             e($row['server'] ?? '-'),
-            op_badge($authorized ? 'Authorized' : 'Belum login', $authorized ? 'good' : 'warn'),
+            op_badge($authorized ? 'Sudah login' : 'Belum login', $authorized ? 'good' : 'warn'),
             op_badge($bypassed ? 'Bypass' : 'Normal', $bypassed ? 'good' : ''),
             e(op_duration($row['uptime'] ?? '-')),
             e(op_bytes($row['bytes-in'] ?? 0) . ' / ' . op_bytes($row['bytes-out'] ?? 0)),
@@ -446,8 +446,8 @@ function op_page_host(array $acc, PDO $db): void {
                     . '<button class="btn small">Jadikan bypass</button></form>',
         ];
     }
-    $body = '<div class="page-head"><div><h1>Host</h1><p class="muted">Perangkat yang terlihat hotspot, status authorized dan bypass.</p></div>'
-        . '<a class="btn ghost" href="/app/host?refresh=1">Refresh</a></div>'
+    $body = '<div class="page-head"><div><h1>Host</h1><p class="muted">Perangkat yang terlihat hotspot, status sudah login dan bypass.</p></div>'
+        . '<a class="btn ghost" href="/app/host?refresh=1">Muat ulang</a></div>'
         . '<section class="card">' . op_filter_form('/app/host', [
             'q' => ['label' => 'Cari IP atau MAC', 'placeholder' => 'Ketik pencarian'],
         ], ['q' => $q])
@@ -472,12 +472,12 @@ function op_page_traffic(array $acc, PDO $db): void {
             e(op_duration($row['uptime'] ?? '-'))];
     }
     $body = '<div class="page-head"><div><h1>Traffic</h1><p class="muted">Traffic interface dan pemakaian user aktif.</p></div>'
-        . '<a class="btn ghost" href="/app/traffic?refresh=1">Refresh</a></div>'
+        . '<a class="btn ghost" href="/app/traffic?refresh=1">Muat ulang</a></div>'
         . '<section class="card"><h2>Interface router</h2>'
         . op_table(['Interface','Tipe','Status','Rx rate','Tx rate','Total Rx','Total Tx'], $rows,
             'Interface router belum terbaca.') . '</section>'
         . '<section class="card"><h2>Traffic user aktif</h2>'
-        . op_table(['User','IP','Bytes in','Bytes out','Uptime'], $activeRows, 'Belum ada user aktif.') . '</section>';
+        . op_table(['User','IP','Masuk','Keluar','Uptime'], $activeRows, 'Belum ada user aktif.') . '</section>';
     layout('Traffic', $body, $acc, '/app/traffic');
 }
 
@@ -740,7 +740,7 @@ function op_user_form(PDO $db, ?array $user = null): string {
         . '<div><label>MAC address</label><input name="mac_address" value="' . e($user['mac_address']) . '" placeholder="AA:BB:CC:DD:EE:FF"></div>'
         . '<div><label>Harga rupiah</label><input name="price" type="number" min="0" value="' . (int)$user['price'] . '"></div>'
         . '<div><label>Status</label><select name="disabled"><option value="0"' . (!$user['disabled'] ? ' selected' : '')
-            . '>Aktif</option><option value="1"' . ($user['disabled'] ? ' selected' : '') . '>Disable</option></select></div>'
+            . '>Aktif</option><option value="1"' . ($user['disabled'] ? ' selected' : '') . '>Nonaktif</option></select></div>'
         . '<div class="form-actions"><button class="btn" name="action" value="' . (isset($user['id']) ? 'edit' : 'tambah') . '">'
             . (isset($user['id']) ? 'Simpan perubahan user' : 'Simpan user') . '</button></div></form>';
 }
@@ -843,13 +843,13 @@ function op_page_users(array $acc, PDO $db): void {
             '<input type="checkbox" name="ids[]" value="' . (int)$user['id'] . '" form="bulk-user">',
             '<strong>' . e($user['username']) . '</strong>', e($user['profile']), e($user['server'] ?: 'all'),
             e($user['batch'] ?: $user['comment']),
-            op_badge($user['disabled'] ? 'Disable' : 'Aktif', $user['disabled'] ? 'bad' : 'good'),
+            op_badge($user['disabled'] ? 'Nonaktif' : 'Aktif', $user['disabled'] ? 'bad' : 'good'),
             op_badge($user['sync_status'] ?? 'pending', ($user['sync_status'] ?? '') === 'synced' ? 'good' : 'warn'),
             '<a class="btn ghost small" href="#edit-user-' . (int)$user['id'] . '">Edit</a> '
                 . '<form method="post" style="display:inline">' . csrf_field()
                 . '<input type="hidden" name="id" value="' . (int)$user['id'] . '">'
                 . '<button class="btn ghost small" name="action" value="' . ($user['disabled'] ? 'enable' : 'disable') . '">'
-                . ($user['disabled'] ? 'Enable' : 'Disable') . '</button></form>',
+                . ($user['disabled'] ? 'Aktifkan' : 'Nonaktifkan') . '</button></form>',
         ];
         $editForms .= '<section class="card" id="edit-user-' . (int)$user['id'] . '"><h2>Edit user '
             . e($user['username']) . '</h2>' . op_user_form($db, $user) . '</section>';
@@ -861,11 +861,11 @@ function op_page_users(array $acc, PDO $db): void {
             'q' => ['label' => 'Cari username, catatan, MAC', 'placeholder' => 'Ketik pencarian'],
             'profile' => ['label' => 'Profil', 'type' => 'select', 'options' => $profileOptions],
             'batch' => ['label' => 'Batch atau comment', 'placeholder' => 'Nama batch'],
-            'status' => ['label' => 'Status', 'type' => 'select', 'options' => ['' => 'Semua', 'aktif' => 'Aktif', 'disable' => 'Disable']],
+            'status' => ['label' => 'Status', 'type' => 'select', 'options' => ['' => 'Semua', 'aktif' => 'Aktif', 'disable' => 'Nonaktif']],
         ], ['q' => $q, 'profile' => $profileFilter, 'batch' => $batchFilter, 'status' => $statusFilter])
         . '<form id="bulk-user" method="post" class="row">' . csrf_field()
-        . '<button class="btn ghost small" name="action" value="disable">Disable terpilih</button>'
-        . '<button class="btn ghost small" name="action" value="enable">Enable terpilih</button>'
+        . '<button class="btn ghost small" name="action" value="disable">Nonaktifkan terpilih</button>'
+        . '<button class="btn ghost small" name="action" value="enable">Aktifkan terpilih</button>'
         . '<button class="btn danger small" name="action" value="hapus" onclick="return confirm(\'Hapus user terpilih?\')">Hapus terpilih</button></form>'
         . op_table(['Pilih','Username','Profil','Server','Batch / catatan','Status','Sync','Aksi'], $rows,
             'Belum ada user yang cocok.')
@@ -1058,8 +1058,8 @@ function op_page_voucher(array $acc, PDO $db): void {
         ], ['q' => $q, 'profile' => $profileFilter, 'batch' => $batchFilter, 'status' => $statusFilter])
         . '<form id="bulk-voucher" method="post" class="row">' . csrf_field()
         . '<button class="btn small" name="action" value="terjual">Tandai terjual</button>'
-        . '<button class="btn ghost small" name="action" value="disable">Disable</button>'
-        . '<button class="btn ghost small" name="action" value="enable">Enable</button>'
+        . '<button class="btn ghost small" name="action" value="disable">Nonaktifkan</button>'
+        . '<button class="btn ghost small" name="action" value="enable">Aktifkan</button>'
         . '<button class="btn danger small" name="action" value="hapus" onclick="return confirm(\'Hapus voucher terpilih?\')">Hapus</button></form>'
         . op_table(['Pilih','Username','Profil','Server','Batch','Harga jual','Status','Sync','Aksi'], $rows,
             'Belum ada voucher yang cocok.')
@@ -1111,7 +1111,7 @@ function op_page_batches(array $acc, PDO $db): void {
             . '<a class="btn ghost small" href="/app/voucher/cetak?batch=' . e($batchUrl) . '&mode=thermal">Thermal</a>'
             . '<form method="post">' . csrf_field() . '<input type="hidden" name="batch" value="' . e($b['batch']) . '">'
             . '<button class="btn ghost small" name="action" value="terjual">Terjual</button> '
-            . '<button class="btn ghost small" name="action" value="sync_retry">Sync ulang</button> '
+            . '<button class="btn ghost small" name="action" value="sync_retry">Sinkron ulang</button> '
             . '<button class="btn danger small" name="action" value="hapus" onclick="return confirm(\'Hapus batch ini?\')">Hapus</button>'
             . '</form></div>'];
     }
@@ -1206,7 +1206,7 @@ function op_page_print(array $acc, PDO $db): void {
         . '<a class="btn ghost" href="/app/voucher/cetak?batch=' . e($batchUrl) . '&mode=qr">QR</a>'
         . '<a class="btn ghost" href="/app/voucher/cetak?batch=' . e($batchUrl) . '&mode=small">Small</a>'
         . '<a class="btn ghost" href="/app/voucher/cetak?batch=' . e($batchUrl) . '&mode=thermal">Thermal 58mm</a>'
-        . '<a class="btn ghost" href="/app/tema-voucher">Template editor</a>'
+        . '<a class="btn ghost" href="/app/tema-voucher">Editor template</a>'
         . '<button class="btn" id="print-vouchers" type="button">Cetak sekarang</button></div></div>'
         . '<div class="print-grid mode-' . e($mode) . '">' . $cards . '</div>';
     layout('Cetak Voucher', $body, $acc, '/app/batch');
@@ -1269,7 +1269,7 @@ function op_page_template(array $acc, PDO $db): void {
         }
     }
     $body = '<h1>Tema Voucher dan Template Editor</h1><p class="muted">Atur judul, footer, warna, QR, password, logo, lalu pratinjau sebelum cetak.</p>'
-        . '<section class="card"><h2>Template editor</h2><form method="post" enctype="multipart/form-data" class="form-grid">' . csrf_field()
+        . '<section class="card"><h2>Editor template</h2><form method="post" enctype="multipart/form-data" class="form-grid">' . csrf_field()
         . '<div><label>Tema dasar</label><select name="theme">' . $themeOptions . '</select></div>'
         . '<div><label>Nama usaha</label><input name="brand_name" maxlength="60" value="' . e($brand['name']) . '"></div>'
         . '<div><label>Nomor kontak</label><input name="brand_phone" maxlength="30" value="' . e($brand['phone']) . '"></div>'
@@ -1405,8 +1405,8 @@ function op_page_report(array $acc, PDO $db, bool $export = false): void {
     $dayRows = [];
     foreach (array_reverse($byDay, true) as $day => $data) $dayRows[] = [e($day), $data['qty'], rupiah($data['total'])];
     $body = '<div class="page-head"><div><h1>Laporan Penjualan</h1><p class="muted">Filter tanggal, profil, batch, server, export CSV dan XLSX.</p></div>'
-        . '<div class="row"><a class="btn ghost" href="/app/laporan/export?format=csv&' . e($query) . '">Export CSV</a>'
-        . '<a class="btn" href="/app/laporan/export?format=xlsx&' . e($query) . '">Export XLSX</a></div></div>'
+        . '<div class="row"><a class="btn ghost" href="/app/laporan/export?format=csv&' . e($query) . '">Unduh CSV</a>'
+        . '<a class="btn" href="/app/laporan/export?format=xlsx&' . e($query) . '">Unduh XLSX</a></div></div>'
         . op_cards([
             [rupiah($total), 'Pendapatan', count($rowsData) . ' voucher terjual'],
             [rupiah($cost), 'Harga modal', 'Nilai modal voucher'],
@@ -1439,7 +1439,7 @@ function op_page_logs(array $acc, PDO $db, string $kind): void {
             $rows[] = [e($log['time'] ?? '-'), e($log['topics'] ?? '-'), e($log['message'] ?? '-')];
         }
         $body = '<div class="page-head"><div><h1>Log Hotspot</h1><p class="muted">Log dari router atau simulasi operator.</p></div>'
-            . '<a class="btn ghost" href="/app/log-hotspot?refresh=1">Refresh</a></div>'
+            . '<a class="btn ghost" href="/app/log-hotspot?refresh=1">Muat ulang</a></div>'
             . '<section class="card">' . op_filter_form('/app/log-hotspot', [
                 'q' => ['label' => 'Cari log', 'placeholder' => 'Username, IP, pesan'],
             ], ['q' => $q])
@@ -1623,11 +1623,11 @@ function op_page_dhcp(array $acc, PDO $db): void {
             e($lease['host-name'] ?? '-'), e($lease['server'] ?? '-'), op_badge($lease['status'] ?? '-'),
             e(($lease['dynamic'] ?? '') === 'yes' ? 'Dynamic' : 'Static'), e($lease['expires-after'] ?? '-'),
             '<form method="post" class="row">' . csrf_field() . '<input type="hidden" name="id" value="' . e($lease['.id'] ?? '') . '">'
-                . '<button class="btn ghost small" name="action" value="static">Make static</button>'
+                . '<button class="btn ghost small" name="action" value="static">Jadikan statis</button>'
                 . '<button class="btn danger small" name="action" value="hapus">Hapus</button></form>'];
     }
     $body = '<div class="page-head"><div><h1>DHCP Leases</h1><p class="muted">Alamat IP perangkat hotspot dari router.</p></div>'
-        . '<a class="btn ghost" href="/app/dhcp?refresh=1">Refresh</a></div>'
+        . '<a class="btn ghost" href="/app/dhcp?refresh=1">Muat ulang</a></div>'
         . '<section class="card">' . op_filter_form('/app/dhcp', [
             'q' => ['label' => 'Cari IP, MAC, hostname', 'placeholder' => 'Ketik pencarian'],
         ], ['q' => $q])
@@ -1697,13 +1697,13 @@ function op_page_bindings(array $acc, PDO $db): void {
     foreach ($snapshot['bindings'] ?? [] as $binding) {
         $disabled = ($binding['disabled'] ?? 'no') === 'yes';
         $rows[] = ['<strong>' . e($binding['mac-address'] ?? '-') . '</strong>', e($binding['address'] ?: '-'),
-            e($binding['server'] ?? 'all'), op_badge($binding['type'] ?? 'regular',
+            e($binding['server'] ?? 'all'), op_badge(['regular' => 'Biasa', 'bypassed' => 'Bypass', 'blocked' => 'Diblokir'][$binding['type'] ?? 'regular'] ?? ($binding['type'] ?? 'Biasa'),
                 ($binding['type'] ?? '') === 'bypassed' ? 'good' : (($binding['type'] ?? '') === 'blocked' ? 'bad' : '')),
-            e($binding['comment'] ?? ''), op_badge($disabled ? 'Disable' : 'Aktif', $disabled ? 'bad' : 'good'),
+            e($binding['comment'] ?? ''), op_badge($disabled ? 'Nonaktif' : 'Aktif', $disabled ? 'bad' : 'good'),
             '<div class="row"><a class="btn ghost small" href="#edit-binding-' . e(preg_replace('/[^A-Za-z0-9]/', '', $binding['.id'] ?? '')) . '">Edit</a>'
                 . '<form method="post">' . csrf_field() . '<input type="hidden" name="id" value="' . e($binding['.id'] ?? '') . '">'
                 . '<button class="btn ghost small" name="action" value="' . ($disabled ? 'enable' : 'disable') . '">'
-                . ($disabled ? 'Enable' : 'Disable') . '</button> '
+                . ($disabled ? 'Aktifkan' : 'Nonaktifkan') . '</button> '
                 . '<button class="btn danger small" name="action" value="hapus">Hapus</button></form></div>'];
         $editForms .= '<section class="card" id="edit-binding-' . e(preg_replace('/[^A-Za-z0-9]/', '', $binding['.id'] ?? '')) . '">'
             . '<h2>Edit IP binding ' . e($binding['mac-address'] ?? '') . '</h2>'
@@ -1713,25 +1713,25 @@ function op_page_bindings(array $acc, PDO $db): void {
             . '<div><label>Alamat IP</label><input name="address" value="' . e($binding['address'] ?? '') . '"></div>'
             . '<div><label>Server</label><input name="server" value="' . e($binding['server'] ?? 'all') . '"></div>'
             . '<div><label>Tipe</label><select name="type">'
-            . '<option value="regular"' . (($binding['type'] ?? '') === 'regular' ? ' selected' : '') . '>Regular</option>'
-            . '<option value="bypassed"' . (($binding['type'] ?? '') === 'bypassed' ? ' selected' : '') . '>Bypassed</option>'
-            . '<option value="blocked"' . (($binding['type'] ?? '') === 'blocked' ? ' selected' : '') . '>Blocked</option></select></div>'
+            . '<option value="regular"' . (($binding['type'] ?? '') === 'regular' ? ' selected' : '') . '>Biasa</option>'
+            . '<option value="bypassed"' . (($binding['type'] ?? '') === 'bypassed' ? ' selected' : '') . '>Bypass</option>'
+            . '<option value="blocked"' . (($binding['type'] ?? '') === 'blocked' ? ' selected' : '') . '>Diblokir</option></select></div>'
             . '<div><label>Comment</label><input name="comment" value="' . e($binding['comment'] ?? '') . '"></div>'
-            . '<label class="check"><input type="checkbox" name="disabled" value="1"' . ($disabled ? ' checked' : '') . '> Disable</label>'
+            . '<label class="check"><input type="checkbox" name="disabled" value="1"' . ($disabled ? ' checked' : '') . '> Nonaktifkan</label>'
             . '<div class="form-actions"><button class="btn" name="action" value="edit">Simpan perubahan</button></div></form></section>';
     }
-    $body = '<div class="page-head"><div><h1>IP Binding</h1><p class="muted">Regular, bypassed, dan blocked untuk perangkat hotspot.</p></div>'
-        . '<a class="btn ghost" href="/app/ip-binding?refresh=1">Refresh</a></div>'
+    $body = '<div class="page-head"><div><h1>IP Binding</h1><p class="muted">Biasa, bypass, dan diblokir untuk perangkat hotspot.</p></div>'
+        . '<a class="btn ghost" href="/app/ip-binding?refresh=1">Muat ulang</a></div>'
         . '<section class="card">' . op_table(['MAC','IP','Server','Tipe','Comment','Status','Aksi'], $rows,
             'Belum ada IP binding.') . '</section>'
         . '<section class="card"><h2>Tambah IP binding</h2><form method="post" class="form-grid">' . csrf_field()
         . '<div><label>MAC address</label><input name="mac_address" required placeholder="AA:BB:CC:DD:EE:FF"></div>'
         . '<div><label>Alamat IP</label><input name="address" placeholder="10.5.50.10"></div>'
         . '<div><label>Server</label><input name="server" value="all"></div>'
-        . '<div><label>Tipe</label><select name="type"><option value="regular">Regular</option>'
-        . '<option value="bypassed">Bypassed</option><option value="blocked">Blocked</option></select></div>'
+        . '<div><label>Tipe</label><select name="type"><option value="regular">Biasa</option>'
+        . '<option value="bypassed">Bypass</option><option value="blocked">Diblokir</option></select></div>'
         . '<div><label>Comment</label><input name="comment" placeholder="Perangkat kasir"></div>'
-        . '<label class="check"><input type="checkbox" name="disabled" value="1"> Disable</label>'
+        . '<label class="check"><input type="checkbox" name="disabled" value="1"> Nonaktifkan</label>'
         . '<div class="form-actions"><button class="btn" name="action" value="tambah">Simpan IP binding</button></div></form></section>'
         . $editForms;
     layout('IP Binding', $body, $acc, '/app/ip-binding');
@@ -1797,13 +1797,13 @@ function op_page_more(array $acc, PDO $db): void {
         'Operasional' => ['/app' => 'Dashboard', '/app/active' => 'Hotspot Active', '/app/host' => 'Host', '/app/traffic' => 'Traffic'],
         'Hotspot' => ['/app/user' => 'User Hotspot', '/app/profil' => 'Profil User', '/app/voucher' => 'Generate Voucher', '/app/batch' => 'Batch Voucher', '/app/tema-voucher' => 'Tema Voucher', '/app/tema-login' => 'Tema Login Hotspot'],
         'Laporan' => ['/app/laporan' => 'Laporan Penjualan', '/app/log-hotspot' => 'Log Hotspot', '/app/log-aktivitas' => 'Log Aktivitas'],
-        'Router' => ['/app/router' => 'Router Saya', '/app/vpn' => 'VPN Remote', '/app/dhcp' => 'DHCP Leases', '/app/ip-binding' => 'IP Binding', '/app/backup-router' => 'Backup Router'],
+        'Router' => ['/app/router' => 'Router Saya', '/app/remote' => 'VPN Remote', '/app/dhcp' => 'DHCP Leases', '/app/ip-binding' => 'IP Binding', '/app/backup-router' => 'Backup Router'],
         'Akun' => ['/app/langganan' => 'Langganan', '/app/akun' => 'Akun', '/app/bantuan' => 'Bantuan'],
     ];
     $body = '<div class="page-head"><div><h1>Menu operator</h1><p class="muted">Semua menu Mikhmon Online.</p></div></div>';
     foreach ($groups as $group => $items) {
         $body .= '<div class="card"><h2>' . e($group) . '</h2><div class="menu-grid">';
-        foreach ($items as $href => $label) $body .= '<a class="btn ghost" href="' . e($href) . '">' . e($label) . '</a>';
+        foreach ($items as $href => $label) $body .= '<a class="btn ghost" href="' . e($href) . '">' . nav_icon($href) . '<span>' . e($label) . '</span></a>';
         $body .= '</div></div>';
     }
     layout('Menu operator', $body, $acc, '/app/lainnya');

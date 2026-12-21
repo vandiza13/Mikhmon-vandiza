@@ -48,6 +48,34 @@ function account(): ?array {
 function subscription_active(array $acc): bool {
     return $acc['role'] === 'admin' || strtotime($acc['sub_until']) >= strtotime(date('Y-m-d'));
 }
+function nav_icon(string $href): string {
+    $paths = [
+        '/app' => '<rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/>',
+        '/app/active' => '<circle cx="12" cy="8" r="3"/><path d="M5 20c1.5-3 4-4.5 7-4.5S17.5 17 19 20"/>',
+        '/app/host' => '<rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 21h8M12 17v4"/>',
+        '/app/traffic' => '<path d="M4 19V9M10 19V5M16 19v-8M22 19H2"/>',
+        '/app/user' => '<circle cx="9" cy="8" r="3"/><path d="M3 20c1-3.5 3.2-5 6-5s5 1.5 6 5M16 5.5a3 3 0 0 1 0 5.5M18 15.5c1.7.7 2.7 2.2 3 4.5"/>',
+        '/app/profil' => '<rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 10h8M8 14h5"/>',
+        '/app/voucher' => '<path d="M4 8a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v2a2 2 0 0 0 0 4v2a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-2a2 2 0 0 0 0-4z"/><path d="M13 6v2M13 11v2M13 16v2"/>',
+        '/app/batch' => '<path d="m12 3 9 5-9 5-9-5z"/><path d="m3 13 9 5 9-5"/>',
+        '/app/tema-voucher' => '<circle cx="12" cy="12" r="9"/><circle cx="8.5" cy="10" r="1"/><circle cx="12" cy="7.5" r="1"/><circle cx="15.5" cy="10" r="1"/><path d="M12 21c4 0 3-3 6-3"/>',
+        '/app/tema-login' => '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M7 6.5h.01M10 6.5h.01"/>',
+        '/app/laporan' => '<path d="M6 3h9l4 4v14H6z"/><path d="M15 3v5h5M9 16v-4M12 16V9M15 16v-6"/>',
+        '/app/log-hotspot' => '<path d="M5 4h14v16H5z"/><path d="M8 8h8M8 12h8M8 16h5"/>',
+        '/app/log-aktivitas' => '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+        '/app/router' => '<rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 17h.01M11 17h.01M7 10a7 7 0 0 1 10 0M9.5 12.5a3.5 3.5 0 0 1 5 0"/>',
+        '/app/remote' => '<path d="M12 3l7 3v5c0 5-3 8-7 10-4-2-7-5-7-10V6z"/><path d="m9 12 2 2 4-4"/>',
+        '/app/dhcp' => '<rect x="4" y="4" width="16" height="6" rx="2"/><rect x="4" y="14" width="16" height="6" rx="2"/><path d="M8 7h.01M8 17h.01"/>',
+        '/app/ip-binding' => '<path d="M10 14a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1.5 1.5"/><path d="M14 10a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7L12.5 18.5"/>',
+        '/app/backup-router' => '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>',
+        '/app/langganan' => '<rect x="3" y="6" width="18" height="13" rx="2"/><path d="M3 10h18M7 15h4"/>',
+        '/app/akun' => '<circle cx="12" cy="8" r="4"/><path d="M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6"/>',
+        '/app/bantuan' => '<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 3.4 2.3c-.8.3-.9 1-.9 1.7M12 17h.01"/>',
+        '/app/lainnya' => '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
+    ];
+    return '<svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        . ($paths[$href] ?? $paths['/app/lainnya']) . '</svg>';
+}
 function layout(string $title, string $body, ?array $acc = null, string $active = ''): void {
     $flash = '';
     if (!empty($_SESSION['flash'])) {
@@ -69,34 +97,43 @@ function layout(string $title, string $body, ?array $acc = null, string $active 
                 '/app/backup-router' => 'Backup Router'],
             'Akun' => ['/app/langganan' => 'Langganan', '/app/akun' => 'Akun', '/app/bantuan' => 'Bantuan'],
         ];
-        $nav = '<aside class="side">';
+        $nav = '<aside class="side" aria-label="Menu operator">';
         foreach ($groups as $group => $items) {
             $nav .= '<div class="side-group">' . e($group) . '</div>';
             foreach ($items as $href => $label) {
                 $isActive = $active === $href
                     || ($href === '/app/batch' && $active === '/app/voucher/cetak')
                     || ($href === '/app/voucher' && $active === '/app/generate');
-                $nav .= '<a href="' . $href . '"' . ($isActive ? ' class="active"' : '') . '>' . e($label) . '</a>';
+                $nav .= '<a href="' . $href . '"' . ($isActive ? ' class="active" aria-current="page"' : '') . '>'
+                    . nav_icon($href) . '<span>' . e($label) . '</span></a>';
             }
         }
-        $nav .= '</aside><nav class="bottom-nav" aria-label="Menu utama">'
-            . '<a href="/app"' . ($active === '/app' ? ' class="active"' : '') . '>Dashboard</a>'
-            . '<a href="/app/active"' . ($active === '/app/active' ? ' class="active"' : '') . '>Active</a>'
-            . '<a href="/app/voucher"' . (in_array($active, ['/app/voucher','/app/batch'], true) ? ' class="active"' : '') . '>Voucher</a>'
-            . '<a href="/app/laporan"' . ($active === '/app/laporan' ? ' class="active"' : '') . '>Laporan</a>'
-            . '<a href="/app/lainnya"' . ($active === '/app/lainnya' ? ' class="active"' : '') . '>Lainnya</a></nav>';
+        $bottom = [
+            '/app' => 'Dashboard', '/app/active' => 'Active', '/app/voucher' => 'Voucher',
+            '/app/laporan' => 'Laporan', '/app/lainnya' => 'Lainnya',
+        ];
+        $nav .= '</aside><nav class="bottom-nav" aria-label="Menu utama">';
+        foreach ($bottom as $href => $label) {
+            $isActive = $active === $href
+                || ($href === '/app/voucher' && in_array($active, ['/app/batch', '/app/voucher/cetak'], true));
+            $nav .= '<a href="' . $href . '"' . ($isActive ? ' class="active" aria-current="page"' : '') . '>'
+                . nav_icon($href) . '<span>' . e($label) . '</span></a>';
+        }
+        $nav .= '</nav>';
     }
     $authLinks = $acc
-        ? '<span class="small muted">' . e($acc['business']) . '</span> <form method="post" action="/keluar" style="display:inline">' . csrf_field() . '<button class="btn ghost small">Keluar</button></form>'
-        : '<a href="/masuk">Masuk</a> <a class="btn small" href="/daftar">Daftar</a>';
+        ? '<span class="account-chip" title="' . e($acc['business']) . '">' . e($acc['business']) . '</span>'
+            . '<form method="post" action="/keluar" class="logout-form">' . csrf_field() . '<button class="btn ghost small">Keluar</button></form>'
+        : '<a class="top-link" href="/masuk">Masuk</a> <a class="btn small" href="/daftar">Daftar</a>';
     $main = $nav ? '<div class="layout">' . $nav . '<main class="main">' . $flash . $body . '</main></div>'
                  : '<main class="wrap">' . $flash . $body . '</main>';
     echo '<!doctype html><html lang="id"><head><meta charset="utf-8">'
         . '<meta name="viewport" content="width=device-width,initial-scale=1">'
         . '<title>' . e($title) . ' | Mikhmon</title>'
-        . '<link rel="stylesheet" href="/assets/app.css">'
-        . '<script src="/assets/app.js"></script></head><body>'
-        . '<header class="topbar"><a class="brand" href="/">MIKHMON<small>Online untuk operator hotspot</small></a>'
+        . '<link rel="stylesheet" href="/assets/app.css?v=' . e(app_version()) . '">'
+        . '<script src="/assets/app.js?v=' . e(app_version()) . '"></script></head><body>'
+        . '<header class="topbar"><a class="brand" href="/"><span class="brand-mark" aria-hidden="true">M</span>'
+        . '<span class="brand-text">MIKHMON<small>Online untuk operator hotspot</small></span></a>'
         . '<div class="spacer"></div>' . $authLinks . '</header>'
         . $main . '</body></html>';
 }

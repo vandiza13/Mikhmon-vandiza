@@ -1,7 +1,7 @@
 services:
   mikhmon:
     build: .
-    image: mikhmon-vandiza:${MIKHMON_IMAGE_TAG:-0.11.0}
+    image: mikhmon-vandiza:${MIKHMON_IMAGE_TAG:-0.11.1}
     restart: unless-stopped
     ports:
       - "127.0.0.1:${MIKHMON_PORT:-8323}:8080"
@@ -49,7 +49,7 @@ services:
     cpus: 1.0
   worker:
     build: .
-    image: mikhmon-vandiza:${MIKHMON_IMAGE_TAG:-0.11.0}
+    image: mikhmon-vandiza:${MIKHMON_IMAGE_TAG:-0.11.1}
     restart: unless-stopped
     command: ["php", "/var/www/html/scripts/worker.php"]
     environment:

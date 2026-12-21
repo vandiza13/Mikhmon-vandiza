@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.1, 21 Desember 2026
+
+- Antarmuka operator dirapikan tanpa mengubah alur atau menghapus fitur, ikon menu, hierarki sidebar, kartu statistik, tabel, form, tombol, status, dan empty state lebih konsisten.
+- Ponsel memakai header ringkas dan navigasi bawah berikon dengan area sentuh lebih lega, tabel tetap bisa digeser tanpa membuat halaman overflow.
+- Bahasa tombol dan status dibuat lebih sederhana, aset CSS dan JavaScript memakai versi aplikasi agar pembaruan tidak tertahan cache.
+
 ## 0.11.0, 21 Desember 2026
 
 - Arah operator dibetulkan setara Mikhmon asli lalu disempurnakan, menu Operasional, Hotspot, Laporan, Router, Akun.

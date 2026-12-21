@@ -19,7 +19,19 @@
       localStorage.setItem('mikhmon-theme', next);
       render();
     });
-    document.body.appendChild(b);
+    var topbar=document.querySelector('.topbar'); if(topbar){var logout=topbar.querySelector('.logout-form'); topbar.insertBefore(b,logout||null);}else{document.body.appendChild(b);}
+    document.querySelectorAll('form').forEach(function(form){
+      form.addEventListener('submit', function(){
+        var submitter=document.activeElement;
+        if(!submitter || submitter.tagName!=='BUTTON') submitter=form.querySelector('button[type="submit"],button:not([type])');
+        if(submitter && !submitter.disabled){
+          submitter.setAttribute('aria-busy','true');
+          submitter.dataset.label=submitter.textContent;
+          submitter.textContent='Memproses';
+          setTimeout(function(){submitter.disabled=true;},0);
+        }
+      });
+    });
     var printButton = document.getElementById('print-vouchers');
     if (printButton) printButton.addEventListener('click', function(){ window.print(); });
   });
