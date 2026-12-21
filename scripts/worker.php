@@ -11,6 +11,7 @@ do {
     $sync = process_all_sync_jobs();
     central_db()->prepare("DELETE FROM login_attempts WHERE at<?")->execute([time() - 604800]);
     central_db()->prepare("DELETE FROM password_resets WHERE expires_at<? AND used_at IS NULL")->execute([time() - 86400]);
+    @file_put_contents(storage_dir() . '/worker-heartbeat', (string)time());
     echo date('c') . " email terkirim {$email['sent']} gagal {$email['failed']}; sync selesai {$sync['done']} gagal {$sync['failed']}\n";
     if (!$once) sleep(30);
 } while (!$once);

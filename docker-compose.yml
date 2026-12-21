@@ -1,7 +1,7 @@
 services:
   mikhmon:
     build: .
-    image: mikhmon-vandiza:${MIKHMON_IMAGE_TAG:-0.9.0}
+    image: mikhmon-vandiza:${MIKHMON_IMAGE_TAG:-0.9.1}
     restart: unless-stopped
     ports:
       - "127.0.0.1:${MIKHMON_PORT:-8323}:8080"
@@ -42,7 +42,7 @@ services:
     cpus: 1.0
   worker:
     build: .
-    image: mikhmon-vandiza:${MIKHMON_IMAGE_TAG:-0.9.0}
+    image: mikhmon-vandiza:${MIKHMON_IMAGE_TAG:-0.9.1}
     restart: unless-stopped
     command: ["php", "/var/www/html/scripts/worker.php"]
     environment:
@@ -68,5 +68,11 @@ services:
       - no-new-privileges:true
     mem_limit: 256m
     cpus: 0.5
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /var/www/html/storage/worker-heartbeat && test $$(($$(date +%s) - $$(cat /var/www/html/storage/worker-heartbeat))) -lt 120"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
 volumes:
   mikhmon_storage:

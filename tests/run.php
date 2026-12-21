@@ -97,6 +97,13 @@ check('router nyata alamat lokal ditolak demi keamanan SSRF', $nyata['ok'] === f
 check('host privat dikenali bukan publik', host_is_public('192.168.88.1') === false && host_is_public('10.0.0.1') === false);
 $chap = render_hotspot_login('terang-bersih', $brand);
 check('tema login mendukung HTTP CHAP', str_contains($chap, '$(chap-id)') && str_contains($chap, '$(chap-challenge)') && str_contains($chap, 'hexMD5'));
+check('tema login jatuh ke PAP bila md5.js tidak tersedia', str_contains($chap, "typeof hexMD5!=='function'"));
+$brandTemplate = ['name' => '$(error)', 'phone' => '$(mac)', 'tagline' => '$(if trial)'];
+$loginTemplate = render_hotspot_login('terang-bersih', $brandTemplate);
+$voucherTemplate = render_voucher('klasik', $sample, $brandTemplate);
+check('brand tidak dapat menyuntik variabel template MikroTik', !str_contains($loginTemplate, '<h1>$(error)</h1>') && str_contains($loginTemplate, '$ (error)') && str_contains($voucherTemplate, '$ (error)'));
+$encryptedVoucher = encrypt_secret('KODEUJI1');
+check('kata sandi voucher dapat disimpan terenkripsi', str_starts_with($encryptedVoucher, 'gcm:') && decrypt_secret($encryptedVoucher) === 'KODEUJI1');
 
 
 // Harga tetap sesuai keputusan Bagus.

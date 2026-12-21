@@ -13,7 +13,8 @@ $isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
 session_name('mikhmon_sesi');
 session_set_cookie_params(['httponly' => true, 'samesite' => 'Lax', 'secure' => $isHttps]);
 session_start();
-if (!empty($_SESSION['last_seen']) && time() - (int)$_SESSION['last_seen'] > 43200) { $_SESSION = []; session_destroy(); session_start(); }
+if ((!empty($_SESSION['last_seen']) && time() - (int)$_SESSION['last_seen'] > 43200) || (!empty($_SESSION['created_at']) && time() - (int)$_SESSION['created_at'] > 604800)) { $_SESSION = []; session_destroy(); session_start(); }
+if (empty($_SESSION['created_at'])) $_SESSION['created_at'] = time();
 $_SESSION['last_seen'] = time();
 header('X-Content-Type-Options: nosniff');
 header('X-Frame-Options: SAMEORIGIN');
@@ -161,6 +162,8 @@ if ($path === '/daftar') {
         setting_set($tdb, 'hotspot_theme', 'terang-bersih');
         audit($id, 'daftar', $plan);
         session_regenerate_id(true);
+        $_SESSION['csrf'] = bin2hex(random_bytes(24));
+        $_SESSION['created_at'] = time();
         $_SESSION['account_id'] = $id;
         flash('Selamat datang. Masa coba gratis 7 hari sudah aktif.');
         redirect('/app');
@@ -206,6 +209,8 @@ if ($path === '/masuk') {
         }
         $db->prepare("DELETE FROM login_attempts WHERE email=?")->execute([$email]);
         session_regenerate_id(true);
+        $_SESSION['csrf'] = bin2hex(random_bytes(24));
+        $_SESSION['created_at'] = time();
         $_SESSION['account_id'] = (int)$acc['id'];
         central_db()->prepare("UPDATE accounts SET last_login_at=? WHERE id=?")->execute([date('c'), (int)$acc['id']]);
         audit((int)$acc['id'], 'login');
@@ -350,6 +355,10 @@ if ($path === '/keluar') {
     if ($method !== 'POST') { http_response_code(405); exit('Gunakan tombol Keluar.'); }
     check_csrf();
     $_SESSION = [];
+    if (ini_get('session.use_cookies')) {
+        $params = session_get_cookie_params();
+        setcookie(session_name(), '', time() - 42000, $params['path'], $params['domain'], $params['secure'], $params['httponly']);
+    }
     session_destroy();
     redirect('/');
 }
@@ -492,7 +501,7 @@ if (str_starts_with($path, '/app')) {
             if ($action === 'tambah') {
                 $name = trim((string)($_POST['name'] ?? ''));
                 $host = trim((string)($_POST['host'] ?? ''));
-                $port = max(1, min(65535, (int)($_POST['api_port'] ?? 8728)));
+                $port = max(1024, min(65535, (int)($_POST['api_port'] ?? 8728)));
                 $user = trim((string)($_POST['username'] ?? ''));
                 $pass = (string)($_POST['password'] ?? '');
                 $mode = in_array($_POST['mode'] ?? 'simulasi', ['nyata', 'nyata-ssl'], true) ? $_POST['mode'] : 'simulasi';
@@ -518,6 +527,11 @@ if (str_starts_with($path, '/app')) {
                     $db->prepare("DELETE FROM routers WHERE id=?")->execute([$id]);
                     flash('Router dihapus dari akun Anda.');
                 } else {
+                    $rateKey = 'router-test:' . (int)$acc['id'];
+                    $stRate = central_db()->prepare("SELECT COUNT(*) c FROM login_attempts WHERE email=? AND at>?");
+                    $stRate->execute([$rateKey, time() - 900]);
+                    if ((int)$stRate->fetch()['c'] >= 10) { flash('Uji koneksi router dibatasi. Tunggu 15 menit.', 'err'); redirect('/app/router'); }
+                    central_db()->prepare("INSERT INTO login_attempts(email,ip,at) VALUES(?,?,?)")->execute([$rateKey, $_SERVER['REMOTE_ADDR'] ?? '', time()]);
                     $r = router_action($router, 'test', []);
                     $info = $r['info'] ?? [];
                     $status = $r['message'] . (!empty($info['version']) ? ' RouterOS ' . $info['version'] . '.' : '');
@@ -696,6 +710,12 @@ if (str_starts_with($path, '/app')) {
             $st = $db->prepare("SELECT * FROM profiles WHERE name=?"); $st->execute([$profileName]);
             $profile = $st->fetch();
             if (!$profile) { flash('Pilih profil dulu. Buat profil di menu Profil User.', 'err'); redirect('/app/voucher'); }
+            $quota = subscription_active($acc) && strtotime($acc['sub_until']) > strtotime('+7 days') ? 50000 : 1000;
+            $existingCount = (int)$db->query("SELECT COUNT(*) c FROM vouchers")->fetch()['c'];
+            if ($existingCount + $qty > $quota) {
+                flash('Kuota voucher akun ini ' . number_format($quota, 0, ',', '.') . '. Hapus voucher lama atau perpanjang langganan.', 'err');
+                redirect('/app/voucher');
+            }
             $batch = date('YmdHis') . '-' . substr(bin2hex(random_bytes(4)), 0, 8);
             $existing = [];
             foreach ($db->query("SELECT code FROM vouchers")->fetchAll() as $row) $existing[$row['code']] = true;
@@ -708,7 +728,7 @@ if (str_starts_with($path, '/app')) {
             try {
                 $ins = $db->prepare("INSERT INTO vouchers(code,username,password,profile,price,validity,batch,created_at,validity_minutes,sync_status) VALUES(?,?,?,?,?,?,?,?,?,'pending')");
                 foreach ($codes as $code) {
-                    $ins->execute([$code, $code, $code, $profile['name'], (int)$profile['price'], $profile['validity'], $batch, date('c'), (int)($profile['validity_minutes'] ?? 1440)]);
+                    $ins->execute([$code, $code, encrypt_secret($code), $profile['name'], (int)$profile['price'], $profile['validity'], $batch, date('c'), (int)($profile['validity_minutes'] ?? 1440)]);
                 }
                 enqueue_sync_job($db, 'voucher_batch', ['batch' => $batch]);
                 $db->commit();
@@ -760,6 +780,7 @@ if (str_starts_with($path, '/app')) {
         $brand = brand_for($acc, $db);
         $cards = '';
         foreach ($vouchers as $v) {
+            if (str_starts_with((string)$v['password'], 'gcm:')) $v['password'] = decrypt_secret((string)$v['password']);
             $cards .= function_exists('render_voucher')
                 ? render_voucher($theme, $v, $brand)
                 : '<div class="card"><strong>' . e($v['code']) . '</strong></div>';
@@ -846,7 +867,7 @@ if (str_starts_with($path, '/app')) {
             foreach (hotspot_themes() as $t) {
                 $cards .= '<div class="card"><h3>' . e($t['nama']) . ($t['slug'] === $current ? ' <span class="badge good">Dipakai</span>' : '') . '</h3>'
                     . '<p class="muted small">' . e($t['deskripsi']) . '</p>'
-                    . '<div class="preview"><iframe title="Pratinjau ' . e($t['nama']) . '" src="/app/tema-login/pratinjau?tema=' . e($t['slug']) . '"></iframe></div>'
+                    . '<div class="preview"><iframe sandbox title="Pratinjau ' . e($t['nama']) . '" src="/app/tema-login/pratinjau?tema=' . e($t['slug']) . '"></iframe></div>'
                     . '<div class="row" style="margin-top:12px"><form method="post">' . csrf_field()
                     . '<input type="hidden" name="theme" value="' . e($t['slug']) . '">'
                     . '<input type="hidden" name="brand_tagline" value="' . e($brand['tagline']) . '">'

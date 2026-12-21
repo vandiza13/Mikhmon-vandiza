@@ -15,7 +15,8 @@ function hotspot_themes(): array
 
 function hotspot_e($value): string
 {
-    return htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8');
+    $value = str_replace('$(', '$ (', (string) $value);
+    return htmlspecialchars($value, ENT_QUOTES, 'UTF-8');
 }
 
 function hotspot_form(): string
@@ -25,7 +26,7 @@ function hotspot_form(): string
         . '<input type="hidden" name="username"><input type="hidden" name="password">'
         . '<input type="hidden" name="dst" value="$(link-orig)"><input type="hidden" name="popup" value="true"></form>'
         . '<script src="/md5.js"></script>'
-        . '<script>function doLogin(){document.sendin.username.value=document.login.username.value;'
+        . '<script>function doLogin(){if(typeof hexMD5!==\'function\')return true;document.sendin.username.value=document.login.username.value;'
         . 'document.sendin.password.value=hexMD5(\'$(chap-id)\'+document.login.password.value+\'$(chap-challenge)\');'
         . 'document.sendin.submit();return false;}</script>$(endif)'
         . '$(if error)<div class="error" role="alert">$(error)</div>$(endif)'

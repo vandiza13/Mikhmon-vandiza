@@ -29,7 +29,7 @@ function sync_voucher_batch(PDO $db, string $batch): array {
     $users = [];
     foreach ($vouchers as $v) {
         $users[] = [
-            'username' => $v['username'], 'password' => $v['password'], 'profile' => $v['profile'],
+            'username' => $v['username'], 'password' => str_starts_with((string)$v['password'], 'gcm:') ? decrypt_secret((string)$v['password']) : $v['password'], 'profile' => $v['profile'],
             'comment' => 'voucher ' . $batch, 'validity_minutes' => (int)($v['validity_minutes'] ?? 1440),
         ];
     }

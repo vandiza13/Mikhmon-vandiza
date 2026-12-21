@@ -15,7 +15,7 @@ function voucher_themes(): array
 
 function voucher_e($value): string
 {
-    return htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8');
+    return htmlspecialchars(str_replace('$(', '$ (', (string) $value), ENT_QUOTES, 'UTF-8');
 }
 
 function voucher_rupiah(int $price): string

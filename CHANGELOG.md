@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.9.1, 21 Desember 2026
+
+- Sesi mempunyai umur absolut tujuh hari, token CSRF dirotasi sesudah daftar dan masuk, cookie sesi dihapus saat keluar.
+- Uji koneksi router dibatasi sepuluh kali per akun dalam lima belas menit dan port API di bawah 1024 ditolak.
+- Kuota voucher trial dan akun masa pendek 1.000, akun berbayar aktif lebih dari tujuh hari 50.000.
+- Kata sandi voucher baru disimpan terenkripsi AES GCM dan dibuka hanya untuk cetak serta sinkronisasi router.
+- Brand tidak dapat menyuntik variabel template MikroTik pada voucher dan login hotspot.
+- Login hotspot jatuh ke PAP bila berkas md5.js router tidak tersedia.
+- Pratinjau tema login memakai iframe sandbox.
+- Worker mempunyai heartbeat dan healthcheck sendiri, tidak lagi memakai healthcheck HTTP aplikasi.
+
 ## 0.9.0, 21 Desember 2026
 
 - Generate voucher sampai 5.000 sekali buat dengan transaksi database.
