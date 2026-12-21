@@ -8,6 +8,7 @@ require dirname(__DIR__) . '/src/sync.php';
 require dirname(__DIR__) . '/src/vpn.php';
 if (file_exists(dirname(__DIR__) . '/src/qrcode.php')) require dirname(__DIR__) . '/src/qrcode.php';
 require dirname(__DIR__) . '/src/operator.php';
+require dirname(__DIR__) . '/src/admin_customers.php';
 if (file_exists(dirname(__DIR__) . '/src/voucher_themes.php')) require dirname(__DIR__) . '/src/voucher_themes.php';
 if (file_exists(dirname(__DIR__) . '/src/hotspot_themes.php')) require dirname(__DIR__) . '/src/hotspot_themes.php';
 
@@ -43,7 +44,9 @@ function account(): ?array {
     if (empty($_SESSION['account_id'])) return null;
     $st = central_db()->prepare("SELECT * FROM accounts WHERE id=?");
     $st->execute([(int)$_SESSION['account_id']]);
-    return $st->fetch() ?: null;
+    $row = $st->fetch() ?: null;
+    if ($row && $row['role'] === 'tenant' && ($row['status'] ?? 'active') !== 'active') return null;
+    return $row;
 }
 function subscription_active(array $acc): bool {
     return $acc['role'] === 'admin' || strtotime($acc['sub_until']) >= strtotime(date('Y-m-d'));
@@ -443,7 +446,7 @@ if (($path === '/admin/payment-file' || $path === '/app/langganan/file') && $met
 }
 
 // ---------- Panel admin Vandiza ----------
-if ($path === '/admin') {
+if ($path === '/admin' || $path === '/admin/pelanggan') {
     $acc = require_login();
     if ($acc['role'] !== 'admin') { http_response_code(403); exit('Halaman ini khusus admin Vandiza.'); }
     if ($method === 'POST') {
@@ -492,45 +495,35 @@ if ($path === '/admin') {
             }
             redirect('/admin');
         }
-        $st = central_db()->prepare("SELECT * FROM accounts WHERE id=? AND role='tenant'"); $st->execute([$id]);
-        $target = $st->fetch();
-        if ($target) {
-            if ($action === 'perpanjang') {
-                $base = max(strtotime($target['sub_until']), strtotime(date('Y-m-d')));
-                $until = date('Y-m-d', strtotime('+30 days', $base));
-                central_db()->prepare("UPDATE accounts SET sub_until=? WHERE id=?")->execute([$until, $id]);
-                audit((int)$acc['id'], 'admin_perpanjang', "tenant $id sampai $until");
-                flash('Langganan ' . $target['business'] . ' diperpanjang sampai ' . $until . '.');
-            } elseif ($action === 'kedaluwarsa') {
-                $until = date('Y-m-d', strtotime('-1 day'));
-                central_db()->prepare("UPDATE accounts SET sub_until=? WHERE id=?")->execute([$until, $id]);
-                audit((int)$acc['id'], 'admin_kedaluwarsa', "tenant $id");
-                flash('Langganan ' . $target['business'] . ' ditandai kedaluwarsa.');
-            } elseif ($action === 'paket') {
-                $plan = ($_POST['plan'] ?? 'standar') === 'plus' ? 'plus' : 'standar';
-                central_db()->prepare("UPDATE accounts SET plan=? WHERE id=?")->execute([$plan, $id]);
-                flash('Paket ' . $target['business'] . ' diubah.');
-            }
+        $back = (($_POST['back'] ?? '') === 'detail' && $id > 0) ? '/admin/pelanggan?id=' . $id : '/admin';
+        $r = null;
+        if ($action === 'perpanjang') {
+            $r = admin_extend_customer($id, 30, 'Perpanjang 30 hari oleh admin.', (int)$acc['id']);
+        } elseif ($action === 'perpanjang_bebas') {
+            $r = admin_extend_customer($id, (int)($_POST['days'] ?? 0), (string)($_POST['note'] ?? ''), (int)$acc['id']);
+        } elseif ($action === 'kedaluwarsa') {
+            $r = admin_expire_customer($id, (int)$acc['id']);
+        } elseif ($action === 'paket') {
+            $r = admin_change_customer_plan($id, (string)($_POST['plan'] ?? 'standar'), (int)$acc['id']);
+        } elseif ($action === 'suspend') {
+            $r = admin_set_customer_suspend($id, true, (int)$acc['id']);
+        } elseif ($action === 'aktifkan') {
+            $r = admin_set_customer_suspend($id, false, (int)$acc['id']);
+        } elseif ($action === 'kirim_reset') {
+            $r = admin_send_customer_reset($id, (int)$acc['id']);
+        }
+        if ($r) {
+            flash($r['message'], $r['ok'] ? 'ok' : 'err');
             try { vpn_reconcile_all(); } catch (Throwable $ex) { error_log('vpn reconcile: ' . $ex->getMessage()); }
         }
-        redirect('/admin');
+        redirect($back);
     }
-    $rows = central_db()->query("SELECT * FROM accounts WHERE role='tenant' ORDER BY created_at DESC")->fetchAll();
-    $trs = '';
-    foreach ($rows as $r) {
-        $active = subscription_active($r);
-        $trs .= '<tr><td><strong>' . e($r['business']) . '</strong><br><span class="muted small">' . e($r['name']) . ' · ' . e($r['email']) . '</span></td>'
-            . '<td>' . ($r['plan'] === 'plus' ? 'Plus Remote Rp15.000' : 'Standar Rp10.000') . '</td>'
-            . '<td>' . e($r['sub_until']) . ' <span class="badge ' . ($active ? 'good' : 'bad') . '">' . ($active ? 'Aktif' : 'Kedaluwarsa') . '</span></td>'
-            . '<td><form method="post" class="row">' . csrf_field()
-            . '<input type="hidden" name="account_id" value="' . (int)$r['id'] . '">'
-            . '<button class="btn small" name="action" value="perpanjang">Perpanjang 30 hari</button>'
-            . '<button class="btn ghost small" name="action" value="kedaluwarsa">Tandai kedaluwarsa</button>'
-            . '<select name="plan" style="width:auto"><option value="standar"' . ($r['plan'] === 'standar' ? ' selected' : '') . '>Standar</option>'
-            . '<option value="plus"' . ($r['plan'] === 'plus' ? ' selected' : '') . '>Plus Remote</option></select>'
-            . '<button class="btn ghost small" name="action" value="paket">Simpan paket</button></form></td></tr>';
+    if ($path === '/admin/pelanggan') {
+        $customer = customer_by_id((int)($_GET['id'] ?? 0));
+        if (!$customer) { http_response_code(404); exit('Pelanggan tidak ditemukan.'); }
+        layout('Detail Pelanggan', admin_customer_detail_section($customer), $acc);
+        exit;
     }
-    if (!$trs) $trs = '<tr><td colspan="4" class="muted">Belum ada pelanggan terdaftar.</td></tr>';
     $payments = central_db()->query("SELECT p.*, a.business, a.email FROM payment_orders p JOIN accounts a ON a.id=p.account_id ORDER BY p.id DESC LIMIT 50")->fetchAll();
     $payRows = '';
     expire_payment_orders();
@@ -575,7 +568,7 @@ if ($path === '/admin') {
     }
     if (!$vpnRows) $vpnRows = '<tr><td colspan="3" class="muted">Belum ada VPN tenant.</td></tr>';
     $body = '<h1>Panel Admin Vandiza</h1><p class="muted">Kelola pelanggan, pembayaran, dan VPN tenant Mikhmon Online.</p>'
-        . '<div class="card"><h2>Pelanggan</h2><table><tr><th>Usaha</th><th>Paket</th><th>Masa aktif</th><th>Aksi</th></tr>' . $trs . '</table></div>'
+        . admin_customers_section($_GET)
         . '<div class="card"><h2>Order pembayaran</h2><table><tr><th>Referensi</th><th>Paket</th><th>Status</th><th>Aksi</th></tr>' . $payRows . '</table></div>'
         . '<div class="card"><h2>God VPN Vandiza</h2><p class="muted">God hanya Bagus, alamat 10.77.0.2, hanya Winbox dan API tiap router. Private key god tidak pernah masuk aplikasi. Status agent: ' . e($agentState['status'] ?? 'unknown') . ', versi terpasang ' . (int)($agentState['applied_version'] ?? 0) . '.</p>'
         . '<form method="post" class="row">' . csrf_field() . '<input name="god_public_key" placeholder="Kunci publik WireGuard god" value="' . e($godPeer['public_key'] ?? '') . '" style="min-width:320px"><button class="btn" name="action" value="vpn_god">Aktifkan god</button></form></div>'

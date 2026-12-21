@@ -333,3 +333,13 @@ td strong{font-weight:760}
 .menu-grid .nav-icon{color:var(--accent)}
 @media(max-width:760px){.split .table-wrap{overflow-x:auto}.split .table-wrap table{min-width:620px}}
 @media(min-width:761px){.split>.card:first-child th:last-child,.split>.card:first-child td:last-child{display:none}}
+
+/* Manajemen Pelanggan v0.13.0 */
+.summary-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin:14px 0 18px}
+.summary-card{display:flex;flex-direction:column;gap:1px;padding:14px;border:1px solid var(--border);border-radius:13px;background:var(--bg);color:var(--text)}
+.summary-card:hover{text-decoration:none;border-color:color-mix(in srgb,var(--accent) 45%,var(--border))}
+.summary-card.active-filter{border-color:var(--accent);background:var(--accent-soft);box-shadow:inset 0 0 0 1px var(--accent)}
+.summary-num{font-size:27px;font-weight:850;line-height:1.05;letter-spacing:-.02em}
+.summary-label{font-weight:750;font-size:14px}
+.summary-sub{color:var(--muted);font-size:12px;line-height:1.35}
+@media(max-width:760px){.summary-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.summary-num{font-size:23px}}

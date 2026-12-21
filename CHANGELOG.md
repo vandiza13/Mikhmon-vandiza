@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.13.0, 21 Desember 2026
+
+- Panel admin mempunyai Manajemen Pelanggan dengan kartu ringkasan yang bisa diklik jadi filter, Total, Trial, Berbayar aktif, Berakhir 7 hari, Kedaluwarsa, Menunggu verifikasi, dan Suspend.
+- Trial dibedakan dari berbayar berdasarkan order lunas. Tabel pelanggan bisa dicari, difilter status dan paket, dipaginasi, dan urut masa aktif berakhir terdekat dengan tanggal daftar, mulai, berakhir, sisa hari, dan login terakhir.
+- Halaman detail pelanggan memuat riwayat order pembayaran, riwayat perpanjangan dan perubahan langganan, router, VPN tenant, dan audit terakhir.
+- Aksi admin baru, perpanjang hari bebas dengan catatan wajib, suspend dan aktifkan akun, ganti paket teraudit, kirim tautan reset kata sandi, dan tandai kedaluwarsa.
+- Suspend menolak login, memutus sesi berjalan, dan membekukan VPN lewat rekonsiliasi. Pembayaran lunas tidak membuka suspend, admin harus mengaktifkan kembali.
+
 ## 0.12.2, 21 Desember 2026
 
 - Halaman Langganan pelanggan kini menyatakan kode pembayaran sedang disiapkan sebelum admin mengunggah QR, form bukti bayar hanya tampil sesudah kode pembayaran muncul.

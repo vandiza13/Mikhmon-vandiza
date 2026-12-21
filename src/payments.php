@@ -61,7 +61,7 @@ function mark_payment_paid(string $reference, string $provider, string $provider
         if (!$account) { $db->rollBack(); return ['ok' => false, 'message' => 'Akun tidak ditemukan.']; }
         $base = max(strtotime((string)$account['sub_until']), strtotime(date('Y-m-d')));
         $until = date('Y-m-d', strtotime('+' . (30 * (int)$order['months']) . ' days', $base));
-        $db->prepare("UPDATE accounts SET plan=?, sub_until=?, status='active' WHERE id=?")
+        $db->prepare("UPDATE accounts SET plan=?, sub_until=? WHERE id=?")
             ->execute([$order['plan'], $until, (int)$account['id']]);
         $db->prepare("UPDATE payment_orders SET status='paid', provider=?, provider_reference=?, paid_at=?, updated_at=? WHERE id=?")
             ->execute([$provider, $providerReference !== '' ? $providerReference : $order['provider_reference'], date('c'), date('c'), (int)$order['id']]);

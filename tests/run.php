@@ -18,6 +18,7 @@ require dirname(__DIR__) . '/src/sync.php';
 require dirname(__DIR__) . '/src/vpn.php';
 if (file_exists(dirname(__DIR__) . '/src/qrcode.php')) require dirname(__DIR__) . '/src/qrcode.php';
 require dirname(__DIR__) . '/src/operator.php';
+require dirname(__DIR__) . '/src/admin_customers.php';
 
 $pass = 0; $fail = 0;
 function check(string $name, bool $ok): void {
@@ -249,6 +250,54 @@ if (function_exists('qr_svg')) {
     $qr = qr_svg('http://hotspot.local/login?username=VC123&password=VC123', 150);
     check('QR login menghasilkan SVG', str_contains($qr, '<svg') && str_contains($qr, '</svg>'));
 }
+
+// Manajemen Pelanggan admin.
+$trialId = buat_tenant($db, 'trial@test.local', date('Y-m-d', strtotime('+5 days')));
+$paidId = buat_tenant($db, 'paid@test.local', date('Y-m-d', strtotime('+40 days')));
+$soonId = buat_tenant($db, 'soon@test.local', date('Y-m-d', strtotime('+3 days')));
+$expiredId = buat_tenant($db, 'expired@test.local', date('Y-m-d', strtotime('-2 days')));
+foreach ([$paidId, $soonId] as $pid) {
+    $db->prepare("INSERT INTO payment_orders(account_id,reference,plan,amount,months,provider,status,paid_at,created_at,updated_at) VALUES(?,?,?,?,1,'manual_qris_shopeepay','paid',?,?,?)")
+        ->execute([$pid, 'MIK-TEST-' . $pid, 'standar', 10000, date('c'), date('c'), date('c')]);
+}
+$db->prepare("INSERT INTO payment_orders(account_id,reference,plan,amount,months,provider,status,created_at,updated_at) VALUES(?,?,?,?,1,'manual_qris_shopeepay','awaiting_verification',?,?)")
+    ->execute([$trialId, 'MIK-TEST-WAIT', 'standar', 10000, date('c'), date('c')]);
+check('status trial dibedakan dari berbayar', customer_status(customer_by_id($trialId))['key'] === 'trial'
+    && customer_status(customer_by_id($paidId))['key'] === 'aktif');
+check('status berakhir segera dan kedaluwarsa', customer_status(customer_by_id($soonId))['key'] === 'berakhir_segera'
+    && customer_status(customer_by_id($expiredId))['key'] === 'kedaluwarsa');
+$summary = customer_summary();
+check('ringkasan pelanggan menghitung trial berbayar menunggu', $summary['trial'] >= 1
+    && $summary['berbayar_aktif'] >= 2 && $summary['menunggu_verifikasi'] >= 1 && $summary['berakhir_7'] >= 2);
+$listTrial = customer_list('trial@test', 'trial', '', 1);
+check('pencarian dan filter trial bekerja', $listTrial['total'] === 1 && (int)$listTrial['rows'][0]['id'] === $trialId);
+$listSoon = customer_list('', 'berakhir_segera', '', 1, 50);
+$soonIds = array_map(static fn($r) => (int)$r['id'], $listSoon['rows']);
+check('filter berakhir 7 hari memuat trial dan berbayar', in_array($trialId, $soonIds, true) && in_array($soonId, $soonIds, true));
+check('urutan pelanggan berakhir terdekat dulu', strtotime($listSoon['rows'][0]['sub_until']) <= strtotime($listSoon['rows'][count($listSoon['rows']) - 1]['sub_until']));
+$ext = admin_extend_customer($trialId, 10, 'Kompensasi gangguan uji.', (int)$admin['id']);
+check('perpanjang hari bebas dengan catatan', $ext['ok']
+    && customer_by_id($trialId)['sub_until'] === date('Y-m-d', strtotime('+15 days')));
+check('perpanjang tanpa catatan ditolak', admin_extend_customer($trialId, 5, '  ', (int)$admin['id'])['ok'] === false);
+$event = $db->query("SELECT * FROM subscription_events WHERE account_id=$trialId AND kind='perpanjang' ORDER BY id DESC LIMIT 1")->fetch();
+check('riwayat perpanjangan tercatat', $event && (int)$event['days'] === 10 && str_contains($event['note'], 'Kompensasi'));
+$planChange = admin_change_customer_plan($trialId, 'plus', (int)$admin['id']);
+$auditPlan = $db->query("SELECT COUNT(*) c FROM audit_log WHERE account_id=$trialId AND action='admin_ganti_paket'")->fetch()['c'];
+check('ganti paket teraudit', $planChange['ok'] && customer_by_id($trialId)['plan'] === 'plus' && (int)$auditPlan === 1);
+$susp = admin_set_customer_suspend($paidId, true, (int)$admin['id']);
+check('suspend pelanggan', $susp['ok'] && customer_status(customer_by_id($paidId))['key'] === 'suspend');
+$orderSusp = create_payment_order(customer_by_id($paidId), 'standar', 1);
+mark_payment_paid($orderSusp['reference'], 'manual', 'admin:test');
+check('pembayaran lunas tidak membuka suspend', customer_by_id($paidId)['status'] === 'suspended');
+$unsusp = admin_set_customer_suspend($paidId, false, (int)$admin['id']);
+check('aktifkan kembali pelanggan', $unsusp['ok'] && customer_by_id($paidId)['status'] === 'active');
+$resetSend = admin_send_customer_reset($paidId, (int)$admin['id']);
+$resetRow = $db->query("SELECT COUNT(*) c FROM password_resets WHERE account_id=$paidId AND used_at IS NULL")->fetch()['c'];
+$resetMail = $db->query("SELECT COUNT(*) c FROM email_outbox WHERE recipient='paid@test.local' AND subject LIKE 'Reset kata sandi%'")->fetch()['c'];
+check('admin kirim tautan reset kata sandi', $resetSend['ok'] && (int)$resetRow === 1 && (int)$resetMail >= 1);
+$expire = admin_expire_customer($soonId, (int)$admin['id']);
+check('tandai kedaluwarsa dari detail', $expire['ok'] && customer_status(customer_by_id($soonId))['key'] === 'kedaluwarsa');
+
 
 echo "\nHasil: $pass lulus, $fail gagal\n";
 exit($fail === 0 ? 0 : 1);

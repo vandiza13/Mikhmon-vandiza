@@ -95,6 +95,11 @@ function central_db(): PDO {
         endpoint TEXT, assigned_address TEXT, public_key TEXT, script TEXT,
         note TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, activated_at TEXT)");
     $pdo->exec("CREATE INDEX IF NOT EXISTS idx_remote_requests_account ON remote_requests(account_id, status)");
+    $pdo->exec("CREATE TABLE IF NOT EXISTS subscription_events(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL,
+        kind TEXT NOT NULL, days INTEGER, until_date TEXT, note TEXT,
+        actor_id INTEGER, at TEXT NOT NULL)");
+    $pdo->exec("CREATE INDEX IF NOT EXISTS idx_subscription_events_account ON subscription_events(account_id, id)");
     $pdo->exec("CREATE TABLE IF NOT EXISTS schema_migrations(
         version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)");
     $pdo->prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(?,?)")
