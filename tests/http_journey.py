@@ -95,7 +95,10 @@ status, _, html = request('/app/langganan')
 status, url, html = request('/app/langganan', {
     'csrf': csrf(html), 'plan': 'plus', 'months': '1'
 })
-check('order pembayaran tercatat', 'MIK-' in html and 'Rp15.000' in html and 'pending' in html)
+check('order QRIS ShopeePay tercatat', 'MIK-' in html and 'Rp15.000' in html and 'QRIS dinamis ShopeePay Merchant' in html and 'Menunggu QR atau pembayaran' in html)
+ref = re.search(r'MIK-[A-Z0-9-]+', html).group(0)
+status, url, html = request('/app/langganan', {'csrf': csrf(html), 'plan': 'plus', 'months': '1'})
+check('anti order QRIS ganda di HTTP', html.count(ref) >= 1 and 'Menunggu QR atau pembayaran' in html)
 status, _, html = request('/lupa-kata-sandi')
 status, url, html = request('/lupa-kata-sandi', {'csrf': csrf(html), 'email': email})
 check('reset kata sandi respons netral', 'Bila email terdaftar' in html)

@@ -72,6 +72,18 @@ function central_db(): PDO {
         paid_at TEXT, expires_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)");
     $pdo->exec("CREATE INDEX IF NOT EXISTS idx_payment_orders_account ON payment_orders(account_id, created_at)");
     $pdo->exec("CREATE INDEX IF NOT EXISTS idx_payment_orders_status ON payment_orders(status, created_at)");
+    ensure_column($pdo, 'payment_orders', 'qr_file', 'TEXT');
+    ensure_column($pdo, 'payment_orders', 'qr_mime', 'TEXT');
+    ensure_column($pdo, 'payment_orders', 'qr_issued_at', 'TEXT');
+    ensure_column($pdo, 'payment_orders', 'qr_expires_at', 'TEXT');
+    ensure_column($pdo, 'payment_orders', 'proof_file', 'TEXT');
+    ensure_column($pdo, 'payment_orders', 'proof_mime', 'TEXT');
+    ensure_column($pdo, 'payment_orders', 'proof_uploaded_at', 'TEXT');
+    ensure_column($pdo, 'payment_orders', 'review_note', 'TEXT');
+    ensure_column($pdo, 'payment_orders', 'reviewed_by', 'INTEGER');
+    ensure_column($pdo, 'payment_orders', 'reviewed_at', 'TEXT');
+    $pdo->exec("UPDATE payment_orders SET status='expired', updated_at=datetime('now') WHERE status IN ('pending','awaiting_verification') AND id NOT IN (SELECT MAX(id) FROM payment_orders WHERE status IN ('pending','awaiting_verification') GROUP BY account_id, plan, months)");
+    $pdo->exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_one_pending ON payment_orders(account_id, plan, months) WHERE status IN ('pending','awaiting_verification')");
     $pdo->exec("CREATE TABLE IF NOT EXISTS payment_events(
         id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL,
         event_key TEXT NOT NULL UNIQUE, reference TEXT, payload_hash TEXT NOT NULL,

@@ -123,6 +123,28 @@ $paid2 = mark_payment_paid($order['reference'], 'manual', 'test');
 $until2 = $db->query("SELECT sub_until FROM accounts WHERE id=$a")->fetch()['sub_until'];
 check('pembayaran lunas memperpanjang sekali saja', $paid1['ok'] && $paid2['ok'] && $until1 === $until2);
 check('paket berubah menjadi Plus Remote sesudah lunas', $db->query("SELECT plan FROM accounts WHERE id=$a")->fetch()['plan'] === 'plus');
+$orderQris = create_payment_order($accForPay, 'standar', 1);
+$orderQris2 = create_payment_order($accForPay, 'standar', 1);
+check('anti order QRIS ganda memakai order pending yang sama', $orderQris['reference'] === $orderQris2['reference']
+    && $orderQris['provider'] === 'manual_qris_shopeepay');
+check('approve QRIS tanpa bukti ditolak', approve_manual_qris($orderQris['reference'], (int)$admin['id'])['ok'] === false);
+$db->prepare("UPDATE payment_orders SET status='awaiting_verification', proof_file='bukti-uji.png', qr_issued_at=?, qr_expires_at=? WHERE reference=?")
+    ->execute([date('c'), date('c', time() + 1200), $orderQris['reference']]);
+$approveQris = approve_manual_qris($orderQris['reference'], (int)$admin['id']);
+$approveQris2 = approve_manual_qris($orderQris['reference'], (int)$admin['id']);
+check('approve QRIS ShopeePay idempotent', $approveQris['ok'] && $approveQris2['ok']
+    && payment_order_by_reference($orderQris['reference'])['status'] === 'paid');
+$orderReject = create_payment_order($accForPay, 'standar', 3);
+$reject = reject_payment($orderReject['reference'], (int)$admin['id'], 'Nominal tidak cocok.');
+check('penolakan QRIS tercatat dengan alasan', $reject['ok']
+    && payment_order_by_reference($orderReject['reference'])['status'] === 'rejected');
+$orderExpire = create_payment_order($accForPay, 'plus', 3);
+$db->prepare("UPDATE payment_orders SET expires_at=? WHERE reference=?")
+    ->execute([date('c', time() - 60), $orderExpire['reference']]);
+expire_payment_orders();
+check('order QRIS kedaluwarsa ditutup', payment_order_by_reference($orderExpire['reference'])['status'] === 'expired');
+check('Duitku diarahkan QRIS SQ bukan channel ShopeePay SP',
+    str_contains(file_get_contents(dirname(__DIR__) . '/src/payments.php'), "envv('MIKHMON_DUITKU_METHOD', 'SQ')"));
 
 // Token reset hanya hash yang disimpan.
 $token = bin2hex(random_bytes(32));

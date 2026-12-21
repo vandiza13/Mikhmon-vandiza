@@ -36,11 +36,13 @@ foreach ($manifest['files'] as $name => $meta) {
         fwrite(STDERR, "Checksum tidak cocok: $name\n");
         exit(1);
     }
-    $pdo = new PDO('sqlite:' . $file);
-    $check = $pdo->query('PRAGMA integrity_check')->fetchColumn();
-    if ($check !== 'ok') {
-        fwrite(STDERR, "Integrity check gagal: $name\n");
-        exit(1);
+    if (str_ends_with($name, '.sqlite')) {
+        $pdo = new PDO('sqlite:' . $file);
+        $check = $pdo->query('PRAGMA integrity_check')->fetchColumn();
+        if ($check !== 'ok') {
+            fwrite(STDERR, "Integrity check gagal: $name\n");
+            exit(1);
+        }
     }
 }
 echo 'Backup valid: ' . count($manifest['files']) . " berkas, checksum dan integrity check lulus.\n";

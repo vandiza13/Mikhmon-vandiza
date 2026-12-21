@@ -29,6 +29,17 @@ foreach ($files as $f) {
         'bytes' => filesize($target),
     ];
 }
+foreach (['payment_qr','payment_proofs'] as $folder) {
+    foreach (glob($src . '/' . $folder . '/*') ?: [] as $f) {
+        if (!is_file($f)) continue;
+        $name = $folder . '/' . basename($f);
+        $target = $dest . '/' . $name;
+        if (!is_dir(dirname($target))) mkdir(dirname($target), 0770, true);
+        copy($f, $target);
+        @chmod($target, 0660);
+        $manifest['files'][$name] = ['sha256' => hash_file('sha256', $target), 'bytes' => filesize($target)];
+    }
+}
 file_put_contents($dest . '/manifest.json', json_encode($manifest, JSON_PRETTY_PRINT));
 @chmod($dest . '/manifest.json', 0660);
 echo 'Backup selesai: ' . count($manifest['files']) . " berkas ke $dest\n";

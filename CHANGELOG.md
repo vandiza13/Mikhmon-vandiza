@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.0, 21 Desember 2026
+
+- Pembayaran manual memakai QRIS dinamis ShopeePay Merchant nomor Vandiza Tech, QR dibuat admin dan berlaku 20 menit.
+- Satu order pending per akun paket durasi, upload bukti aman di luar folder publik, antrean verifikasi admin, approve idempotent, reject beralasan, kedaluwarsa, audit, dan notifikasi email.
+- Duitku diarahkan ke QRIS SQ, bukan channel ShopeePay SP. AirPay dan Midtrans belum diaktifkan tanpa dokumentasi sandbox dan webhook resmi yang terverifikasi.
+
 ## 0.11.1, 21 Desember 2026
 
 - Antarmuka operator dirapikan tanpa mengubah alur atau menghapus fitur, ikon menu, hierarki sidebar, kartu statistik, tabel, form, tombol, status, dan empty state lebih konsisten.
