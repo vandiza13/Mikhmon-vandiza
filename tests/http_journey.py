@@ -35,7 +35,16 @@ status, url, html = request('/daftar', {
     'csrf': csrf(html), 'name': 'Penguji', 'business': 'Hotspot Uji',
     'email': email, 'password': 'kata-sandi-uji-123', 'plan': 'plus'
 })
-check('daftar trial Plus Remote', status == 200 and url.endswith('/app') and 'Dashboard' in html)
+check('daftar trial Plus Remote', status == 200 and url.endswith('/app') and 'Dashboard Hotspot' in html)
+for path, label in [
+    ('/app/active', 'Hotspot Active'), ('/app/host', 'Host'), ('/app/traffic', 'Traffic'),
+    ('/app/batch', 'Batch Voucher'), ('/app/log-hotspot', 'Log Hotspot'),
+    ('/app/log-aktivitas', 'Log Aktivitas'), ('/app/dhcp', 'DHCP Leases'),
+    ('/app/ip-binding', 'IP Binding'), ('/app/backup-router', 'Backup Router'),
+    ('/app/bantuan', 'Bantuan'),
+]:
+    status, _, html = request(path)
+    check('menu operator ' + label, status == 200 and label in html)
 status, _, html = request('/app/router')
 status, url, html = request('/app/router', {
     'csrf': csrf(html), 'action': 'tambah', 'name': 'Router Simulasi',
@@ -46,14 +55,29 @@ check('tambah router simulasi', 'Router Simulasi' in html)
 status, _, html = request('/app/profil')
 status, url, html = request('/app/profil', {
     'csrf': csrf(html), 'action': 'tambah', 'name': 'Harian', 'rate_limit': '2M/2M',
-    'validity_minutes': '1440', 'price': '5000', 'shared_users': '1'
+    'validity_minutes': '1440', 'validity_custom': '0', 'price': '4000', 'selling_price': '5000',
+    'shared_users': '1', 'expired_mode': 'remove_record', 'burst_limit': '4M/4M',
+    'burst_threshold': '1M/1M', 'burst_time': '10s/10s', 'quota_mb': '0',
+    'quota_minutes': '0', 'lock_server': '', 'address_pool': '', 'mac_cookie_timeout': ''
 })
 check('tambah profil', 'Harian' in html)
 status, _, html = request('/app/voucher')
 status, url, html = request('/app/voucher', {
-    'csrf': csrf(html), 'action': 'buat', 'profile': 'Harian', 'qty': '100'
+    'csrf': csrf(html), 'action': 'buat', 'profile': 'Harian', 'qty': '100',
+    'prefix': 'VC', 'code_length': '6', 'user_mode': 'sama', 'charset': 'campur',
+    'server': 'hotspot', 'comment': 'Batch Uji HTTP'
 })
-check('buat dan cetak 100 voucher', status == 200 and '100 voucher siap cetak' in html)
+check('buat dan cetak 100 voucher', status == 200 and '100 voucher' in html and '<svg' in html)
+batch = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)['batch'][0]
+for mode, label in [('qr', 'QR'), ('small', 'Small'), ('thermal', 'Thermal')]:
+    status, _, html = request('/app/voucher/cetak?batch=' + urllib.parse.quote(batch) + '&mode=' + mode)
+    check('cetak voucher ' + label, status == 200 and '<svg' in html)
+status, _, html = request('/app/laporan')
+check('laporan penjualan filter export', status == 200 and 'Export XLSX' in html)
+status, _, html = request('/app/laporan/export?format=csv')
+check('export laporan CSV', status == 200 and 'Username' in html)
+status, _, html = request('/app/tema-voucher')
+check('template editor voucher', status == 200 and 'Template editor' in html and 'Upload logo' in html)
 status, _, html = request('/app/tema-login/unduh?tema=terang-bersih')
 check('unduh login.html variabel MikroTik', status == 200 and '$(link-login-only)' in html and '$(chap-id)' in html)
 status, _, html = request('/app/remote')

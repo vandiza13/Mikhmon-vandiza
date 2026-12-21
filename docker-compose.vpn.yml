@@ -2,7 +2,7 @@ services:
   vpn-agent:
     build:
       context: ./agent
-    image: mikhmon-vpn-agent:${MIKHMON_IMAGE_TAG:-0.10.0}
+    image: mikhmon-vpn-agent:${MIKHMON_IMAGE_TAG:-0.11.0}
     restart: unless-stopped
     environment:
       VPN_AGENT_TOKEN: ${MIKHMON_VPN_AGENT_TOKEN:?isi token agent VPN minimal 32 karakter}

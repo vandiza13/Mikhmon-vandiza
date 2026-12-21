@@ -6,6 +6,8 @@ require dirname(__DIR__) . '/src/mailer.php';
 require dirname(__DIR__) . '/src/payments.php';
 require dirname(__DIR__) . '/src/sync.php';
 require dirname(__DIR__) . '/src/vpn.php';
+if (file_exists(dirname(__DIR__) . '/src/qrcode.php')) require dirname(__DIR__) . '/src/qrcode.php';
+require dirname(__DIR__) . '/src/operator.php';
 if (file_exists(dirname(__DIR__) . '/src/voucher_themes.php')) require dirname(__DIR__) . '/src/voucher_themes.php';
 if (file_exists(dirname(__DIR__) . '/src/hotspot_themes.php')) require dirname(__DIR__) . '/src/hotspot_themes.php';
 
@@ -54,15 +56,35 @@ function layout(string $title, string $body, ?array $acc = null, string $active 
     }
     $nav = '';
     if ($acc && $acc['role'] === 'tenant') {
-        $items = ['/app' => 'Dashboard', '/app/router' => 'Router', '/app/profil' => 'Profil User',
-            '/app/user' => 'User Hotspot', '/app/voucher' => 'Voucher', '/app/laporan' => 'Laporan',
-            '/app/tema-voucher' => 'Tema Voucher', '/app/tema-login' => 'Tema Login Hotspot',
-            '/app/remote' => 'VPN Remote', '/app/langganan' => 'Langganan', '/app/akun' => 'Akun'];
+        $groups = [
+            'Operasional' => ['/app' => 'Dashboard', '/app/active' => 'Hotspot Active',
+                '/app/host' => 'Host', '/app/traffic' => 'Traffic'],
+            'Hotspot' => ['/app/user' => 'User Hotspot', '/app/profil' => 'Profil User',
+                '/app/voucher' => 'Generate Voucher', '/app/batch' => 'Batch Voucher',
+                '/app/tema-voucher' => 'Tema Voucher', '/app/tema-login' => 'Tema Login Hotspot'],
+            'Laporan' => ['/app/laporan' => 'Laporan Penjualan', '/app/log-hotspot' => 'Log Hotspot',
+                '/app/log-aktivitas' => 'Log Aktivitas'],
+            'Router' => ['/app/router' => 'Router Saya', '/app/remote' => 'VPN Remote',
+                '/app/dhcp' => 'DHCP Leases', '/app/ip-binding' => 'IP Binding',
+                '/app/backup-router' => 'Backup Router'],
+            'Akun' => ['/app/langganan' => 'Langganan', '/app/akun' => 'Akun', '/app/bantuan' => 'Bantuan'],
+        ];
         $nav = '<aside class="side">';
-        foreach ($items as $href => $label) {
-            $nav .= '<a href="' . $href . '"' . ($active === $href ? ' class="active"' : '') . '>' . e($label) . '</a>';
+        foreach ($groups as $group => $items) {
+            $nav .= '<div class="side-group">' . e($group) . '</div>';
+            foreach ($items as $href => $label) {
+                $isActive = $active === $href
+                    || ($href === '/app/batch' && $active === '/app/voucher/cetak')
+                    || ($href === '/app/voucher' && $active === '/app/generate');
+                $nav .= '<a href="' . $href . '"' . ($isActive ? ' class="active"' : '') . '>' . e($label) . '</a>';
+            }
         }
-        $nav .= '</aside>';
+        $nav .= '</aside><nav class="bottom-nav" aria-label="Menu utama">'
+            . '<a href="/app"' . ($active === '/app' ? ' class="active"' : '') . '>Dashboard</a>'
+            . '<a href="/app/active"' . ($active === '/app/active' ? ' class="active"' : '') . '>Active</a>'
+            . '<a href="/app/voucher"' . (in_array($active, ['/app/voucher','/app/batch'], true) ? ' class="active"' : '') . '>Voucher</a>'
+            . '<a href="/app/laporan"' . ($active === '/app/laporan' ? ' class="active"' : '') . '>Laporan</a>'
+            . '<a href="/app/lainnya"' . ($active === '/app/lainnya' ? ' class="active"' : '') . '>Lainnya</a></nav>';
     }
     $authLinks = $acc
         ? '<span class="small muted">' . e($acc['business']) . '</span> <form method="post" action="/keluar" style="display:inline">' . csrf_field() . '<button class="btn ghost small">Keluar</button></form>'
@@ -482,9 +504,10 @@ if ($path === '/admin') {
 
 // ---------- Area pelanggan ----------
 if (str_starts_with($path, '/app')) {
-    $allowExpired = in_array($path, ['/app/langganan', '/app/akun', '/app/remote'], true);
+    $allowExpired = in_array($path, ['/app/langganan', '/app/akun', '/app/remote', '/app/bantuan'], true);
     $acc = require_tenant($allowExpired);
     $db = tenant_db((int)$acc['id']);
+    if (operator_route($path, $acc, $db)) exit;
 
     if ($path === '/app') {
         $routers = $db->query("SELECT * FROM routers ORDER BY id")->fetchAll();

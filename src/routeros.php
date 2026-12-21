@@ -166,11 +166,14 @@ final class RouterOsClient {
         }
         return $info;
     }
-    public function addHotspotUser(string $username, string $password, string $profile, string $comment = '', ?int $validityMinutes = null): array {
+    public function addHotspotUser(string $username, string $password, string $profile, string $comment = '', ?int $validityMinutes = null, array $extra = []): array {
         $words = ['/ip/hotspot/user/add', '=name=' . $username, '=password=' . $password,
             '=profile=' . $profile, '=comment=' . $comment];
         if ($validityMinutes !== null && $validityMinutes > 0) {
             $words[] = '=limit-uptime=' . routeros_duration($validityMinutes);
+        }
+        foreach (['server','disabled','limit-bytes-total','mac-address'] as $key) {
+            if (isset($extra[$key]) && $extra[$key] !== '' && $extra[$key] !== null) $words[] = '=' . $key . '=' . $extra[$key];
         }
         $r = $this->result($this->talk($words), 'User dibuat di router.');
         if (!$r['ok'] && str_contains(strtolower($r['message']), 'already have user')) {
@@ -184,7 +187,8 @@ final class RouterOsClient {
             try {
                 $r = $this->addHotspotUser(
                     (string)$u['username'], (string)$u['password'], (string)$u['profile'],
-                    (string)($u['comment'] ?? ''), isset($u['validity_minutes']) ? (int)$u['validity_minutes'] : null
+                    (string)($u['comment'] ?? ''), isset($u['validity_minutes']) ? (int)$u['validity_minutes'] : null,
+                    is_array($u['extra'] ?? null) ? $u['extra'] : []
                 );
             } catch (Throwable $ex) {
                 $failed[(string)$u['username']] = $ex->getMessage();
@@ -196,11 +200,20 @@ final class RouterOsClient {
         return ['ok' => $failed === [], 'created' => $ok, 'failed' => $failed,
             'message' => $failed === [] ? "$ok user tersinkron ke router." : "$ok user tersinkron, " . count($failed) . ' gagal.'];
     }
-    public function addProfile(string $name, string $rateLimit, int $sharedUsers, ?int $validityMinutes = null): array {
-        $words = ['/ip/hotspot/user/profile/add', '=name=' . $name, '=rate-limit=' . $rateLimit,
+    public function addProfile(string $name, string $rateLimit, int $sharedUsers, ?int $validityMinutes = null, array $extra = []): array {
+        $rate = $rateLimit;
+        if (!empty($extra['burst_limit'])) {
+            $rate .= ' ' . $extra['burst_limit'];
+            if (!empty($extra['burst_threshold'])) $rate .= ' ' . $extra['burst_threshold'];
+            if (!empty($extra['burst_time'])) $rate .= ' ' . $extra['burst_time'];
+        }
+        $words = ['/ip/hotspot/user/profile/add', '=name=' . $name, '=rate-limit=' . $rate,
             '=shared-users=' . $sharedUsers];
         if ($validityMinutes !== null && $validityMinutes > 0) {
             $words[] = '=session-timeout=' . routeros_duration($validityMinutes);
+        }
+        foreach (['address-pool','mac-cookie-timeout','on-login'] as $key) {
+            if (!empty($extra[$key])) $words[] = '=' . $key . '=' . $extra[$key];
         }
         $r = $this->result($this->talk($words), 'Profile dibuat di router.');
         if (!$r['ok'] && str_contains(strtolower($r['message']), 'already have')) {
@@ -227,6 +240,40 @@ final class RouterOsClient {
         $r = $this->talk(['/ip/hotspot/active/print', '=count-only=']);
         foreach ($r as $row) if (isset($row['ret'])) return (int)$row['ret'];
         return null;
+    }
+    public function command(array $words): array {
+        $rows = $this->talk($words);
+        $result = $this->result($rows, 'Perintah router berhasil.');
+        $data = [];
+        foreach ($rows as $row) {
+            if (isset($row['!re'])) {
+                unset($row['!re']);
+                $data[] = $row;
+            } elseif (isset($row['!done']) && isset($row['ret'])) {
+                $result['ret'] = $row['ret'];
+            }
+        }
+        $result['rows'] = $data;
+        return $result;
+    }
+    public function printRows(string $path, array $query = [], string $proplist = ''): array {
+        $words = [$path . '/print'];
+        foreach ($query as $k => $v) $words[] = '?' . $k . '=' . $v;
+        if ($proplist !== '') $words[] = '=.proplist=' . $proplist;
+        return $this->command($words);
+    }
+    public function setById(string $path, string $id, array $values): array {
+        $words = [$path . '/set', '=.id=' . $id];
+        foreach ($values as $k => $v) $words[] = '=' . $k . '=' . $v;
+        return $this->command($words);
+    }
+    public function removeById(string $path, string $id): array {
+        return $this->command([$path . '/remove', '=.id=' . $id]);
+    }
+    public function addRow(string $path, array $values): array {
+        $words = [$path . '/add'];
+        foreach ($values as $k => $v) if ($v !== '' && $v !== null) $words[] = '=' . $k . '=' . $v;
+        return $this->command($words);
     }
     public function close(): void {
         if ($this->sock) fclose($this->sock);
@@ -255,9 +302,10 @@ function router_action(array $router, string $action, array $args): array {
     try {
         $r = match ($action) {
             'test' => ['ok' => true, 'message' => 'Koneksi API router berhasil.', 'info' => $client->systemInfo()],
-            'add_user' => $client->addHotspotUser($args['username'], $args['password'], $args['profile'], $args['comment'] ?? '', $args['validity_minutes'] ?? null),
+            'add_user' => $client->addHotspotUser($args['username'], $args['password'], $args['profile'], $args['comment'] ?? '', $args['validity_minutes'] ?? null, is_array($args['extra'] ?? null) ? $args['extra'] : []),
             'add_users' => $client->addHotspotUsers($args['users'] ?? []),
-            'add_profile' => $client->addProfile($args['name'], $args['rate_limit'], (int)$args['shared_users'], $args['validity_minutes'] ?? null),
+            'add_profile' => $client->addProfile($args['name'], $args['rate_limit'], (int)$args['shared_users'], $args['validity_minutes'] ?? null, is_array($args['extra'] ?? null) ? $args['extra'] : []),
+            'command' => $client->command(is_array($args['words'] ?? null) ? $args['words'] : []),
             'remove_user' => $client->removeHotspotUser($args['username']),
             'remove_profile' => $client->removeProfile($args['name']),
             default => ['ok' => false, 'message' => 'Aksi tidak dikenal.'],

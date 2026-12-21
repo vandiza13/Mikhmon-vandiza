@@ -30,7 +30,9 @@ function sync_voucher_batch(PDO $db, string $batch): array {
     foreach ($vouchers as $v) {
         $users[] = [
             'username' => $v['username'], 'password' => str_starts_with((string)$v['password'], 'gcm:') ? decrypt_secret((string)$v['password']) : $v['password'], 'profile' => $v['profile'],
-            'comment' => 'voucher ' . $batch, 'validity_minutes' => (int)($v['validity_minutes'] ?? 1440),
+            'comment' => trim((string)($v['comment'] ?? '')) !== '' ? (string)$v['comment'] : 'voucher ' . $batch,
+            'validity_minutes' => (int)($v['validity_minutes'] ?? 1440),
+            'extra' => array_filter(['server' => (string)($v['server'] ?? 'all'), 'disabled' => !empty($v['disabled']) ? 'yes' : 'no', 'limit-bytes-total' => !empty($v['limit_bytes']) ? (string)(int)$v['limit_bytes'] : '']),
         ];
     }
     $result = router_action($router, 'add_users', ['users' => $users]);

@@ -16,6 +16,8 @@ require dirname(__DIR__) . '/src/mailer.php';
 require dirname(__DIR__) . '/src/payments.php';
 require dirname(__DIR__) . '/src/sync.php';
 require dirname(__DIR__) . '/src/vpn.php';
+if (file_exists(dirname(__DIR__) . '/src/qrcode.php')) require dirname(__DIR__) . '/src/qrcode.php';
+require dirname(__DIR__) . '/src/operator.php';
 
 $pass = 0; $fail = 0;
 function check(string $name, bool $ok): void {
@@ -194,6 +196,37 @@ audit($a, 'vpn_test', 'router wireguard generasi 1');
 $auditDetail = $db->query("SELECT detail FROM audit_log WHERE account_id=$a AND action='vpn_test' ORDER BY id DESC LIMIT 1")->fetch()['detail'];
 check('audit VPN tidak memuat secret', !str_contains($auditDetail, 'private-a'));
 
+
+// Area operator setara Mikhmon asli.
+$profileCols = array_column($dba->query("PRAGMA table_info(profiles)")->fetchAll(), 'name');
+check('profil punya selling price expired burst quota lock server',
+    count(array_intersect(['selling_price','expired_mode','burst_limit','quota_bytes','lock_server'], $profileCols)) === 5);
+$userCols = array_column($dba->query("PRAGMA table_info(hotspot_users)")->fetchAll(), 'name');
+check('user punya server disable limit MAC batch',
+    count(array_intersect(['server','disabled','limit_bytes','mac_address','batch'], $userCols)) === 5);
+$snapshot = op_sim_snapshot($dba, $dba->query("SELECT * FROM routers LIMIT 1")->fetch());
+check('snapshot simulasi punya active host traffic log dhcp binding',
+    count($snapshot['active']) > 0 && count($snapshot['hosts']) > 0 && count($snapshot['interfaces']) >= 3
+    && count($snapshot['logs']) > 0 && count($snapshot['leases']) > 0 && count($snapshot['bindings']) > 0);
+check('generate code prefix charset panjang bisa diatur',
+    strlen(op_generate_code(6, 'angka')) === 6 && ctype_digit(op_generate_code(6, 'angka')));
+$dba->prepare("INSERT INTO vouchers(code,username,password,profile,price,selling_price,validity,batch,comment,server,status,created_at,sold_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")
+    ->execute(['LAPORAN1', 'LAPORAN1', encrypt_secret('LAPORAN1'), 'Harian', 5000, 7000, '1 hari',
+        'batch-a', 'Batch Uji', 'hotspot', 'terjual', date('c'), date('c')]);
+$report = op_report_rows($dba, ['from' => date('Y-m-d'), 'to' => date('Y-m-d'), 'profile' => 'Harian',
+    'batch' => 'batch-a', 'server' => 'hotspot']);
+check('laporan filter tanggal profil batch server', count($report) === 1 && (int)$report[0]['selling_price'] === 7000);
+$xlsx = op_xlsx([[date('Y-m-d'), date('c'), 'VC123', 'Harian', 'batch-a', 'hotspot', 5000, 7000]]);
+check('export XLSX berupa zip valid', str_starts_with($xlsx, "PK\x03\x04") && str_contains($xlsx, 'xl/worksheets/sheet1.xml'));
+$template = op_template_settings($dba, $accA);
+check('template editor punya QR password logo accent',
+    array_key_exists('show_qr', $template) && array_key_exists('show_password', $template)
+    && array_key_exists('logo', $template) && array_key_exists('accent', $template));
+if (function_exists('qr_svg')) {
+    $qr = qr_svg('http://hotspot.local/login?username=VC123&password=VC123', 150);
+    check('QR login menghasilkan SVG', str_contains($qr, '<svg') && str_contains($qr, '</svg>'));
+}
 
 echo "\nHasil: $pass lulus, $fail gagal\n";
 exit($fail === 0 ? 0 : 1);

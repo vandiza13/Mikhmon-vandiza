@@ -115,6 +115,9 @@ function tenant_db(int $tenantId): PDO {
     ensure_column($pdo, 'routers', 'identity', 'TEXT');
     ensure_column($pdo, 'routers', 'last_seen_at', 'TEXT');
     ensure_column($pdo, 'routers', 'tls_verify', 'INTEGER NOT NULL DEFAULT 1');
+    ensure_column($pdo, 'routers', 'hotspot_name', "TEXT NOT NULL DEFAULT 'hotspot'");
+    ensure_column($pdo, 'routers', 'dns_name', "TEXT NOT NULL DEFAULT 'hotspot.local'");
+    ensure_column($pdo, 'routers', 'auto_refresh', 'INTEGER NOT NULL DEFAULT 30');
     $pdo->exec("CREATE TABLE IF NOT EXISTS profiles(
         id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, rate_limit TEXT NOT NULL,
         validity TEXT NOT NULL, price INTEGER NOT NULL DEFAULT 0, shared_users INTEGER NOT NULL DEFAULT 1,
@@ -123,12 +126,31 @@ function tenant_db(int $tenantId): PDO {
     ensure_column($pdo, 'profiles', 'sync_status', "TEXT NOT NULL DEFAULT 'pending'");
     ensure_column($pdo, 'profiles', 'sync_error', 'TEXT');
     ensure_column($pdo, 'profiles', 'synced_at', 'TEXT');
+    ensure_column($pdo, 'profiles', 'selling_price', 'INTEGER NOT NULL DEFAULT 0');
+    ensure_column($pdo, 'profiles', 'expired_mode', "TEXT NOT NULL DEFAULT 'remove_record'");
+    ensure_column($pdo, 'profiles', 'burst_limit', "TEXT NOT NULL DEFAULT ''");
+    ensure_column($pdo, 'profiles', 'burst_threshold', "TEXT NOT NULL DEFAULT ''");
+    ensure_column($pdo, 'profiles', 'burst_time', "TEXT NOT NULL DEFAULT ''");
+    ensure_column($pdo, 'profiles', 'quota_bytes', 'INTEGER NOT NULL DEFAULT 0');
+    ensure_column($pdo, 'profiles', 'quota_minutes', 'INTEGER NOT NULL DEFAULT 0');
+    ensure_column($pdo, 'profiles', 'lock_server', "TEXT NOT NULL DEFAULT ''");
+    ensure_column($pdo, 'profiles', 'address_pool', "TEXT NOT NULL DEFAULT ''");
+    ensure_column($pdo, 'profiles', 'mac_cookie_timeout', "TEXT NOT NULL DEFAULT ''");
     $pdo->exec("CREATE TABLE IF NOT EXISTS hotspot_users(
         id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE, password TEXT NOT NULL,
         profile TEXT NOT NULL, comment TEXT, created_at TEXT NOT NULL)");
     ensure_column($pdo, 'hotspot_users', 'sync_status', "TEXT NOT NULL DEFAULT 'pending'");
     ensure_column($pdo, 'hotspot_users', 'sync_error', 'TEXT');
     ensure_column($pdo, 'hotspot_users', 'synced_at', 'TEXT');
+    ensure_column($pdo, 'hotspot_users', 'server', "TEXT NOT NULL DEFAULT 'all'");
+    ensure_column($pdo, 'hotspot_users', 'disabled', 'INTEGER NOT NULL DEFAULT 0');
+    ensure_column($pdo, 'hotspot_users', 'limit_uptime_minutes', 'INTEGER NOT NULL DEFAULT 0');
+    ensure_column($pdo, 'hotspot_users', 'limit_bytes', 'INTEGER NOT NULL DEFAULT 0');
+    ensure_column($pdo, 'hotspot_users', 'mac_address', "TEXT NOT NULL DEFAULT ''");
+    ensure_column($pdo, 'hotspot_users', 'batch', "TEXT NOT NULL DEFAULT ''");
+    ensure_column($pdo, 'hotspot_users', 'price', 'INTEGER NOT NULL DEFAULT 0');
+    ensure_column($pdo, 'hotspot_users', 'first_login_at', 'TEXT');
+    ensure_column($pdo, 'hotspot_users', 'expired_at', 'TEXT');
     $pdo->exec("CREATE TABLE IF NOT EXISTS vouchers(
         id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL UNIQUE, username TEXT NOT NULL,
         password TEXT NOT NULL, profile TEXT NOT NULL, price INTEGER NOT NULL, validity TEXT NOT NULL,
@@ -137,6 +159,14 @@ function tenant_db(int $tenantId): PDO {
     ensure_column($pdo, 'vouchers', 'sync_status', "TEXT NOT NULL DEFAULT 'pending'");
     ensure_column($pdo, 'vouchers', 'sync_error', 'TEXT');
     ensure_column($pdo, 'vouchers', 'synced_at', 'TEXT');
+    ensure_column($pdo, 'vouchers', 'server', "TEXT NOT NULL DEFAULT 'all'");
+    ensure_column($pdo, 'vouchers', 'comment', "TEXT NOT NULL DEFAULT ''");
+    ensure_column($pdo, 'vouchers', 'selling_price', 'INTEGER NOT NULL DEFAULT 0');
+    ensure_column($pdo, 'vouchers', 'disabled', 'INTEGER NOT NULL DEFAULT 0');
+    ensure_column($pdo, 'vouchers', 'first_login_at', 'TEXT');
+    ensure_column($pdo, 'vouchers', 'expired_at', 'TEXT');
+    ensure_column($pdo, 'vouchers', 'used_at', 'TEXT');
+    ensure_column($pdo, 'vouchers', 'limit_bytes', 'INTEGER NOT NULL DEFAULT 0');
     $pdo->exec("CREATE INDEX IF NOT EXISTS idx_vouchers_batch ON vouchers(batch, id)");
     $pdo->exec("CREATE INDEX IF NOT EXISTS idx_vouchers_status_sold ON vouchers(status, sold_at)");
     $pdo->exec("CREATE INDEX IF NOT EXISTS idx_vouchers_sync ON vouchers(sync_status, id)");
@@ -147,6 +177,22 @@ function tenant_db(int $tenantId): PDO {
         last_error TEXT, available_at INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT)");
     $pdo->exec("CREATE INDEX IF NOT EXISTS idx_sync_jobs_status ON sync_jobs(status, available_at, id)");
+    $pdo->exec("CREATE TABLE IF NOT EXISTS activity_log(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
+        at TEXT NOT NULL)");
+    $pdo->exec("CREATE INDEX IF NOT EXISTS idx_activity_log_at ON activity_log(at DESC, id DESC)");
+    $pdo->exec("CREATE TABLE IF NOT EXISTS sim_bindings(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, mac_address TEXT NOT NULL, address TEXT NOT NULL DEFAULT '',
+        server TEXT NOT NULL DEFAULT 'all', type TEXT NOT NULL DEFAULT 'regular',
+        comment TEXT NOT NULL DEFAULT '', disabled INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)");
+    $pdo->exec("CREATE TABLE IF NOT EXISTS sim_sessions(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE, address TEXT NOT NULL,
+        mac_address TEXT NOT NULL, server TEXT NOT NULL DEFAULT 'hotspot', uptime_seconds INTEGER NOT NULL DEFAULT 0,
+        bytes_in INTEGER NOT NULL DEFAULT 0, bytes_out INTEGER NOT NULL DEFAULT 0,
+        login_at TEXT NOT NULL, disconnected_at TEXT)");
+    $pdo->exec("CREATE TABLE IF NOT EXISTS router_backups(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, status TEXT NOT NULL,
+        detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)");
     $pdo->exec("CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT NOT NULL)");
     return $pdo;
 }

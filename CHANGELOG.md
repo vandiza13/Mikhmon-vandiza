@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.11.0, 21 Desember 2026
+
+- Arah operator dibetulkan setara Mikhmon asli lalu disempurnakan, menu Operasional, Hotspot, Laporan, Router, Akun.
+- Dashboard live router, Hotspot Active disconnect, Host authorized bypass, Traffic interface dan user aktif.
+- User Hotspot cari filter profil batch status pagination edit disable enable hapus massal.
+- Profil User edit expired mode harga modal harga jual burst kuota lock server address pool MAC cookie.
+- Generate voucher prefix panjang kode mode username password charset server comment batch, Batch Voucher cetak ulang sync ulang.
+- Cetak QR asli, small, thermal 58mm, upload logo, template editor judul footer warna QR password reset preview.
+- Laporan filter tanggal profil batch server export CSV XLSX, Log Hotspot dan Log Aktivitas.
+- Router Saya edit identity RouterOS resource hotspot name DNS auto refresh, DHCP Leases, IP Binding, Backup Router.
+- Database per pelanggan, VPN tenant, generate 5.000 satu koneksi, keamanan, dan backup dipertahankan.
+
 ## 0.10.0, 21 Desember 2026
 
 - VPN tenant kaya Velonix, blok /29 per pelanggan di 10.77.0.0/16, hub .1, god .2, app .3.
