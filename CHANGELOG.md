@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.2, 21 Desember 2026
+
+- Halaman Langganan pelanggan kini menyatakan kode pembayaran sedang disiapkan sebelum admin mengunggah QR, form bukti bayar hanya tampil sesudah kode pembayaran muncul.
+
 ## 0.12.1, 21 Desember 2026
 
 - Copy pembayaran pelanggan disederhanakan, pembayaran berlaku 20 menit dan wajib kirim bukti bayar untuk verifikasi, tanpa menyebut merchant.

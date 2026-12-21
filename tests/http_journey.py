@@ -95,7 +95,7 @@ status, _, html = request('/app/langganan')
 status, url, html = request('/app/langganan', {
     'csrf': csrf(html), 'plan': 'plus', 'months': '1'
 })
-check('order pembayaran tercatat tanpa nama merchant', 'MIK-' in html and 'Rp15.000' in html and 'Pembayaran berlaku 20 menit dan wajib kirim bukti bayar untuk verifikasi.' in html and 'ShopeePay Merchant' not in html and 'nomor Vandiza Tech' not in html and 'Menunggu QR atau pembayaran' in html)
+check('order pembayaran tercatat tanpa nama merchant', 'MIK-' in html and 'Rp15.000' in html and 'Pembayaran berlaku 20 menit dan wajib kirim bukti bayar untuk verifikasi.' in html and 'ShopeePay Merchant' not in html and 'nomor Vandiza Tech' not in html and 'Menunggu QR atau pembayaran' in html and 'Kode pembayaran sedang disiapkan' in html)
 ref = re.search(r'MIK-[A-Z0-9-]+', html).group(0)
 status, url, html = request('/app/langganan', {'csrf': csrf(html), 'plan': 'plus', 'months': '1'})
 check('anti order QRIS ganda di HTTP', html.count(ref) >= 1 and 'Menunggu QR atau pembayaran' in html)

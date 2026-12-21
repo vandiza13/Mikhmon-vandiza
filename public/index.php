@@ -1158,7 +1158,7 @@ if (str_starts_with($path, '/app')) {
             $months = max(1, min(12, (int)($_POST['months'] ?? 1)));
             $order = create_payment_order($acc, $plan, $months);
             if (!empty($order['checkout_url'])) redirect($order['checkout_url']);
-            flash('Order ' . $order['reference'] . ' sebesar ' . rupiah((int)$order['amount']) . '. Pembayaran berlaku 20 menit dan wajib kirim bukti bayar untuk verifikasi.');
+            flash('Order ' . $order['reference'] . ' sebesar ' . rupiah((int)$order['amount']) . ' diterima. Kode pembayaran sedang disiapkan dan muncul di halaman ini. Pembayaran berlaku 20 menit dan wajib kirim bukti bayar untuk verifikasi.');
             redirect('/app/langganan');
         }
         expire_payment_orders();
@@ -1178,15 +1178,17 @@ if (str_starts_with($path, '/app')) {
                 } elseif (!empty($o['qr_file'])) {
                     $detail .= '<p class="muted">Pembayaran sudah kedaluwarsa. Buat order baru.</p>';
                 } else {
-                    $detail .= '<p class="muted">Pembayaran berlaku 20 menit dan wajib kirim bukti bayar untuk verifikasi.</p>';
+                    $detail .= '<p><strong>Kode pembayaran sedang disiapkan.</strong><br><span class="muted small">Order sudah diterima. Kode pembayaran muncul di halaman ini, muat ulang beberapa saat lagi. Pembayaran berlaku 20 menit dan wajib kirim bukti bayar untuk verifikasi.</span></p>';
                 }
                 if (!empty($o['proof_file'])) {
                     $detail .= '<p><a target="_blank" href="/app/langganan/file?kind=proof&reference=' . e(urlencode($o['reference'])) . '">Lihat bukti yang diunggah</a></p>';
                 }
-                $detail .= '<form method="post" enctype="multipart/form-data">' . csrf_field()
-                    . '<input type="hidden" name="action" value="upload_proof"><input type="hidden" name="reference" value="' . e($o['reference']) . '">'
-                    . '<label>Wajib kirim bukti bayar untuk verifikasi, JPG PNG WebP atau PDF maksimal 5 MB</label><input type="file" name="proof" accept="image/jpeg,image/png,image/webp,application/pdf" required>'
-                    . '<button class="btn small">Kirim bukti bayar</button></form>';
+                if ((!empty($o['qr_file']) && strtotime((string)$o['qr_expires_at']) >= time()) || !empty($o['proof_file'])) {
+                    $detail .= '<form method="post" enctype="multipart/form-data">' . csrf_field()
+                        . '<input type="hidden" name="action" value="upload_proof"><input type="hidden" name="reference" value="' . e($o['reference']) . '">'
+                        . '<label>Wajib kirim bukti bayar untuk verifikasi, JPG PNG WebP atau PDF maksimal 5 MB</label><input type="file" name="proof" accept="image/jpeg,image/png,image/webp,application/pdf" required>'
+                        . '<button class="btn small">Kirim bukti bayar</button></form>';
+                }
             } elseif ($o['status'] === 'rejected') {
                 $detail = e($o['review_note'] ?? 'Pembayaran ditolak.');
             } else {
