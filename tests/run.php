@@ -1,0 +1,113 @@
+<?php
+declare(strict_types=1);
+/** Test otomatis inti. Jalankan: php tests/run.php */
+$tmp = sys_get_temp_dir() . '/mikhmon_test_' . bin2hex(random_bytes(4));
+mkdir($tmp . '/tenants', 0775, true);
+putenv('MIKHMON_STORAGE=' . $tmp);
+putenv('MIKHMON_ADMIN_EMAIL=admin@test.local');
+putenv('MIKHMON_ADMIN_PASSWORD=kata-sandi-admin-uji');
+require dirname(__DIR__) . '/src/bootstrap.php';
+require dirname(__DIR__) . '/src/routeros.php';
+require dirname(__DIR__) . '/src/voucher_themes.php';
+require dirname(__DIR__) . '/src/hotspot_themes.php';
+
+$pass = 0; $fail = 0;
+function check(string $name, bool $ok): void {
+    global $pass, $fail;
+    echo ($ok ? "LULUS " : "GAGAL ") . $name . "\n";
+    $ok ? $pass++ : $fail++;
+}
+$db = central_db();
+$admin = $db->query("SELECT * FROM accounts WHERE role='admin'")->fetch();
+check('admin awal dibuat dari environment', (bool)$admin);
+check('password admin terhash bukan teks polos', $admin && $admin['pass_hash'] !== 'kata-sandi-admin-uji'
+    && password_verify('kata-sandi-admin-uji', $admin['pass_hash']));
+
+function buat_tenant(PDO $db, string $email, string $until): int {
+    $db->prepare("INSERT INTO accounts(name,business,email,pass_hash,role,plan,sub_until,created_at) VALUES(?,?,?,?,?,?,?,?)")
+        ->execute(['Uji', 'Usaha ' . $email, $email, password_hash('kata-sandi-uji', PASSWORD_DEFAULT),
+            'tenant', 'standar', $until, date('c')]);
+    return (int)$db->lastInsertId();
+}
+$a = buat_tenant($db, 'a@test.local', date('Y-m-d', strtotime('+30 days')));
+$b = buat_tenant($db, 'b@test.local', date('Y-m-d', strtotime('-1 day')));
+$dba = tenant_db($a); $dbb = tenant_db($b);
+check('database tenant terpisah berkas', file_exists($tmp . "/tenants/tenant_$a.sqlite")
+    && file_exists($tmp . "/tenants/tenant_$b.sqlite"));
+
+$dba->prepare("INSERT INTO vouchers(code,username,password,profile,price,validity,batch,created_at) VALUES(?,?,?,?,?,?,?,?)")
+    ->execute(['KODEAAAA', 'KODEAAAA', 'KODEAAAA', 'Harian', 5000, '1 hari', 'batch-a', date('c')]);
+$seenByB = $dbb->query("SELECT COUNT(*) c FROM vouchers WHERE batch='batch-a'")->fetch()['c'];
+check('isolasi tenant: batch voucher A tidak terlihat B (IDOR)', (int)$seenByB === 0);
+$dba->prepare("INSERT INTO routers(name,host,api_port,username,pass_enc,mode,created_at) VALUES(?,?,?,?,?,?,?)")
+    ->execute(['Router A', '192.168.88.1', 8728, 'api', encrypt_secret('rahasia-router'), 'simulasi', date('c')]);
+check('isolasi tenant: router A tidak terlihat B',
+    (int)$dbb->query("SELECT COUNT(*) c FROM routers")->fetch()['c'] === 0);
+$enc = $dba->query("SELECT pass_enc FROM routers")->fetch()['pass_enc'];
+check('kata sandi router terenkripsi dan bisa dibuka kembali',
+    $enc !== 'rahasia-router' && decrypt_secret($enc) === 'rahasia-router');
+
+$accA = $db->query("SELECT * FROM accounts WHERE id=$a")->fetch();
+$accB = $db->query("SELECT * FROM accounts WHERE id=$b")->fetch();
+$aktif = fn($acc) => $acc['role'] === 'admin' || strtotime($acc['sub_until']) >= strtotime(date('Y-m-d'));
+check('langganan aktif dikenali', $aktif($accA) === true);
+check('langganan kedaluwarsa dikenali untuk penguncian', $aktif($accB) === false);
+
+$codes = [];
+for ($i = 0; $i < 200; $i++) $codes[] = voucher_code(8);
+check('kode voucher acak cukup unik', count(array_unique($codes)) > 195);
+
+$vt = voucher_themes();
+check('tema voucher minimal 6', count($vt) >= 6);
+$brand = ['name' => 'Usaha <script>alert(1)</script>', 'phone' => '0812', 'tagline' => 'Tagline'];
+$sample = ['code' => 'AB3K9XYZ', 'username' => 'AB3K9XYZ', 'password' => 'AB3K9XYZ',
+    'profile' => 'Harian', 'price' => 5000, 'validity' => '1 hari'];
+$allRender = true; $xssSafe = true;
+foreach ($vt as $t) {
+    $html = render_voucher($t['slug'], $sample, $brand);
+    if (!str_contains($html, 'AB3K9XYZ')) $allRender = false;
+    if (str_contains($html, '<script>alert(1)</script>')) $xssSafe = false;
+}
+check('semua tema voucher merender kode', $allRender);
+check('tema voucher aman dari XSS nama usaha', $xssSafe);
+
+$ht = hotspot_themes();
+check('tema login hotspot minimal 6', count($ht) >= 6);
+$varsOk = true;
+foreach ($ht as $t) {
+    $html = render_hotspot_login($t['slug'], $brand);
+    foreach (['$(link-login-only)', 'name="username"', 'name="password"', '$(link-orig)'] as $need) {
+        if (!str_contains($html, $need)) $varsOk = false;
+    }
+    if (str_contains($html, '<script>alert(1)</script>')) $varsOk = false;
+}
+check('semua tema login memuat variabel MikroTik dan aman XSS', $varsOk);
+
+$sim = router_action(['mode' => 'simulasi', 'host' => 'x', 'api_port' => 8728, 'username' => 'u', 'pass_enc' => ''],
+    'add_user', ['username' => 'u1', 'password' => 'p', 'profile' => 'Harian']);
+check('mode simulasi router berhasil tanpa jaringan', $sim['ok'] === true && $sim['simulasi'] === true);
+$nyata = router_action(['mode' => 'nyata', 'host' => '127.0.0.1', 'api_port' => 9, 'username' => 'u',
+    'pass_enc' => encrypt_secret('x')], 'test', []);
+check('router nyata alamat lokal ditolak demi keamanan SSRF', $nyata['ok'] === false && str_contains($nyata['message'], 'alamat publik'));
+check('host privat dikenali bukan publik', host_is_public('192.168.88.1') === false && host_is_public('10.0.0.1') === false);
+$chap = render_hotspot_login('terang-bersih', $brand);
+check('tema login mendukung HTTP CHAP', str_contains($chap, '$(chap-id)') && str_contains($chap, '$(chap-challenge)') && str_contains($chap, 'hexMD5'));
+
+// Backup dan restore
+$backupDir = $tmp . '/backup';
+mkdir($backupDir, 0775, true);
+copy($tmp . '/central.sqlite', $backupDir . '/central.sqlite');
+copy($tmp . "/tenants/tenant_$a.sqlite", $backupDir . "/tenant_$a.sqlite");
+$manifest = [];
+foreach (glob($backupDir . '/*.sqlite') as $f) $manifest[basename($f)] = hash_file('sha256', $f);
+file_put_contents($backupDir . '/manifest.json', json_encode($manifest));
+$dba->exec("DELETE FROM vouchers");
+check('data dihapus sebelum restore uji', (int)$dba->query("SELECT COUNT(*) c FROM vouchers")->fetch()['c'] === 0);
+copy($backupDir . "/tenant_$a.sqlite", $tmp . "/tenants/tenant_$a.sqlite");
+$dba2 = tenant_db($a);
+check('restore mengembalikan voucher tenant', (int)$dba2->query("SELECT COUNT(*) c FROM vouchers")->fetch()['c'] === 1);
+check('checksum manifest backup cocok',
+    hash_file('sha256', $backupDir . "/tenant_$a.sqlite") === $manifest["tenant_$a.sqlite"]);
+
+echo "\nHasil: $pass lulus, $fail gagal\n";
+exit($fail === 0 ? 0 : 1);

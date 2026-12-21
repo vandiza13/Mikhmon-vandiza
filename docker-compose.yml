@@ -1,0 +1,13 @@
+services:
+  mikhmon:
+    build: .
+    ports:
+      - "127.0.0.1:8323:80"
+    environment:
+      MIKHMON_ADMIN_EMAIL: ${MIKHMON_ADMIN_EMAIL:?isi email admin}
+      MIKHMON_ADMIN_PASSWORD: ${MIKHMON_ADMIN_PASSWORD:?isi kata sandi admin}
+      MIKHMON_APP_KEY: ${MIKHMON_APP_KEY:?isi kunci acak panjang}
+    volumes:
+      - mikhmon_storage:/var/www/html/storage
+volumes:
+  mikhmon_storage:

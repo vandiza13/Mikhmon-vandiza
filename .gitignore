@@ -1,0 +1,5 @@
+.env
+storage/*.sqlite
+storage/tenants/*.sqlite
+storage/app_key.txt
+storage/backup-*/
