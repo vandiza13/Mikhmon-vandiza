@@ -2,8 +2,13 @@ services:
   vpn-agent:
     build:
       context: ./agent
-    image: mikhmon-vpn-agent:${MIKHMON_IMAGE_TAG:-0.11.1}
+    image: mikhmon-vpn-agent:${MIKHMON_IMAGE_TAG:-0.13.0}
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       VPN_AGENT_TOKEN: ${MIKHMON_VPN_AGENT_TOKEN:?isi token agent VPN minimal 32 karakter}
       VPN_AGENT_LISTEN: 127.0.0.1:8797

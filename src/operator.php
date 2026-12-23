@@ -1783,12 +1783,13 @@ function op_page_help(array $acc, PDO $db): void {
         . '<section class="card"><h2>Mulai cepat</h2><ol><li>Tambah router di Router Saya.</li>'
         . '<li>Buat profil harga dan masa aktif.</li><li>Generate voucher dan cetak QR atau thermal.</li>'
         . '<li>Pantau user di Hotspot Active dan penjualan di Laporan.</li></ol></section>'
-        . '<section class="card"><h2>Router di belakang NAT</h2><p class="muted">Pakai VPN Remote. RouterOS 7 memakai WireGuard, RouterOS 6 memakai OpenVPN. Port API custom Anda dipertahankan.</p>'
+        . '<section class="card"><h2>Router di belakang NAT</h2><p class="muted">Pakai VPN Remote. Port API custom Anda dipertahankan. Uji koneksi router Anda selama masa coba sebelum mengandalkannya untuk operasional.</p>'
         . '<a class="btn ghost" href="/app/remote">Buka VPN Remote</a></section>'
         . '<section class="card"><h2>Login hotspot</h2><p class="muted">Pilih tema, unduh login.html, lalu unggah ke folder hotspot router. QR voucher membuka alamat DNS login yang diatur di Router Saya.</p>'
         . '<a class="btn ghost" href="/app/tema-login">Tema Login Hotspot</a></section>'
-        . '<section class="card"><h2>Hubungi Vandiza</h2><p class="muted">Sertakan nama usaha, versi RouterOS, dan pesan error yang tampil. Jangan kirim kata sandi API atau private key VPN.</p>'
-        . '<p><a href="mailto:support@vandiza.com">support@vandiza.com</a></p></section></div>';
+        . '<section class="card"><h2>Hubungi Vandiza</h2><p class="muted">Verifikasi pembayaran dan bantuan tersedia pukul 08.00 sampai 21.00 WIB. Sertakan nama usaha, versi RouterOS, dan pesan galat yang tampil. Jangan kirim kata sandi API atau kunci privat VPN.</p>'
+        . '<p><a href="mailto:support@vandiza.com">support@vandiza.com</a></p>'
+        . '<p class="row"><a href="/panduan">Panduan mulai</a> <a href="/kontak">Kontak</a> <a href="/refund">Pengembalian dana</a></p></section></div>';
     layout('Bantuan', $body, $acc, '/app/bantuan');
 }
 

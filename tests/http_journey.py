@@ -29,6 +29,17 @@ def check(name, condition):
 
 status, _, html = request('/')
 check('halaman utama dan harga', status == 200 and 'Rp10.000' in html and 'Rp15.000' in html)
+for path, label in [
+    ('/panduan', 'Panduan mulai Mikhmon'),
+    ('/syarat-layanan', 'Syarat layanan Mikhmon'),
+    ('/privasi', 'Kebijakan privasi Mikhmon'),
+    ('/refund', 'Pengembalian dana'),
+    ('/kontak', 'Kontak dan bantuan'),
+]:
+    status, _, html = request(path)
+    check('halaman publik ' + path, status == 200 and label in html
+        and '08.00 sampai 21.00 WIB' in html and 'RouterOS 6' not in html
+        and 'ShopeePay' not in html)
 status, _, html = request('/daftar')
 email = f"uji-{int(time.time())}@example.test"
 status, url, html = request('/daftar', {

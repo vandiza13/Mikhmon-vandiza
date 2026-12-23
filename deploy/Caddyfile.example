@@ -1,0 +1,33 @@
+# Contoh Caddy untuk Mikhmon produksi.
+# Salin ke /etc/caddy/Caddyfile pada host khusus Mikhmon, lalu jalankan:
+#   sudo caddy validate --config /etc/caddy/Caddyfile
+#   sudo systemctl reload caddy
+#
+# Syarat sebelum reload:
+# 1. DNS A mikhmon.vandiza.com menunjuk IP publik host ini dan berstatus DNS only.
+# 2. Firewall membuka TCP 80 dan TCP 443 ke host ini.
+# 3. Aplikasi sudah sehat di http://127.0.0.1:8323/readyz.
+# Caddy mengambil dan memperbarui sertifikat HTTPS secara otomatis.
+# Alamat vpn.mikhmon.vandiza.com sengaja tidak ditulis di sini karena alamat
+# itu untuk VPN, bukan HTTP, dan wajib DNS only tanpa proxy.
+
+{
+	email support@vandiza.com
+}
+
+mikhmon.vandiza.com {
+	encode zstd gzip
+
+	# Bukti pembayaran dibatasi aplikasi dan PHP maksimal 5 MB.
+
+	reverse_proxy 127.0.0.1:8323
+
+	log {
+		output file /var/log/caddy/mikhmon-access.log {
+			roll_size 10MiB
+			roll_keep 5
+			roll_keep_for 720h
+		}
+		format json
+	}
+}

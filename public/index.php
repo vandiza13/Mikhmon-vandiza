@@ -9,6 +9,7 @@ require dirname(__DIR__) . '/src/vpn.php';
 if (file_exists(dirname(__DIR__) . '/src/qrcode.php')) require dirname(__DIR__) . '/src/qrcode.php';
 require dirname(__DIR__) . '/src/operator.php';
 require dirname(__DIR__) . '/src/admin_customers.php';
+require dirname(__DIR__) . '/src/public_pages.php';
 if (file_exists(dirname(__DIR__) . '/src/voucher_themes.php')) require dirname(__DIR__) . '/src/voucher_themes.php';
 if (file_exists(dirname(__DIR__) . '/src/hotspot_themes.php')) require dirname(__DIR__) . '/src/hotspot_themes.php';
 
@@ -130,6 +131,11 @@ function layout(string $title, string $body, ?array $acc = null, string $active 
         : '<a class="top-link" href="/masuk">Masuk</a> <a class="btn small" href="/daftar">Daftar</a>';
     $main = $nav ? '<div class="layout">' . $nav . '<main class="main">' . $flash . $body . '</main></div>'
                  : '<main class="wrap">' . $flash . $body . '</main>';
+    $footer = $nav ? '' : '<footer class="site-footer"><div class="wrap footer-inner">'
+        . '<span>Mikhmon oleh Vandiza Tech. Bantuan dan verifikasi pembayaran pukul 08.00 sampai 21.00 WIB.</span>'
+        . '<nav aria-label="Halaman publik"><a href="/panduan">Panduan</a> <a href="/syarat-layanan">Syarat layanan</a> '
+        . '<a href="/privasi">Privasi</a> <a href="/refund">Pengembalian dana</a> <a href="/kontak">Kontak</a></nav>'
+        . '</div></footer>';
     echo '<!doctype html><html lang="id"><head><meta charset="utf-8">'
         . '<meta name="viewport" content="width=device-width,initial-scale=1">'
         . '<title>' . e($title) . ' | Mikhmon</title>'
@@ -138,7 +144,7 @@ function layout(string $title, string $body, ?array $acc = null, string $active 
         . '<header class="topbar"><a class="brand" href="/"><span class="brand-mark" aria-hidden="true">M</span>'
         . '<span class="brand-text">MIKHMON<small>Online untuk operator hotspot</small></span></a>'
         . '<div class="spacer"></div>' . $authLinks . '</header>'
-        . $main . '</body></html>';
+        . $main . $footer . '</body></html>';
 }
 function require_login(): array {
     $acc = account();
@@ -183,16 +189,25 @@ if ($path === '/' && in_array($method, ['GET','HEAD'], true)) {
     $body = '<section class="hero"><h1>Kelola voucher hotspot dari mana saja</h1>'
         . '<p>Mikhmon online untuk operator RT RW Net dan usaha hotspot. Setiap pelanggan punya akses dan data sendiri, '
         . 'tema voucher dan halaman login bisa dipilih, tampilan terang dan gelap tersedia.</p>'
-        . '<p class="row"><a class="btn" href="/daftar">Coba gratis 7 hari</a> <a class="btn ghost" href="/masuk">Sudah punya akun</a></p></section>'
+        . '<p class="row"><a class="btn" href="/daftar">Coba gratis 7 hari</a> <a class="btn ghost" href="/panduan">Baca panduan mulai</a></p>'
+        . '<p class="small muted">Masa coba mencakup satu router. Uji router nyata Anda selama masa coba sebelum membayar.</p></section>'
         . '<div class="grid">'
         . '<div class="card"><h2>Standar</h2><div class="price">Rp10.000<span class="small muted"> per bulan</span></div>'
-        . '<p class="muted">Satu router, voucher dan user hotspot, laporan penjualan, tema voucher dan login hotspot.</p></div>'
+        . '<p class="muted">Satu router, voucher dan user hotspot, laporan penjualan, tema voucher dan login hotspot, VPN router untuk API.</p></div>'
         . '<div class="card"><h2>Plus Remote</h2><div class="price">Rp15.000<span class="small muted"> per bulan</span></div>'
-        . '<p class="muted">Semua fitur Standar, VPN router dan remote Winbox terisolasi per pelanggan.</p></div>'
-        . '<div class="card"><h2>Data terpisah</h2><p class="muted">Data tiap pelanggan disimpan pada database tersendiri. '
-        . 'Pelanggan lain tidak bisa melihat router, voucher, dan laporan Anda.</p></div>'
-        . '</div>';
+        . '<p class="muted">Semua fitur Standar, ditambah akses owner untuk membuka Winbox router Anda sendiri melalui VPN Remote.</p></div>'
+        . '<div class="card"><h2>Pembayaran jelas</h2><p class="muted">Kode QRIS diterbitkan admin dan berlaku 20 menit. Wajib unggah bukti bayar, lalu masa aktif bertambah sesudah pembayaran terverifikasi.</p></div>'
+        . '<div class="card"><h2>Bantuan pada jam layanan</h2><p class="muted">Verifikasi pembayaran dan bantuan tersedia pukul 08.00 sampai 21.00 WIB melalui support@vandiza.com.</p></div>'
+        . '</div>'
+        . '<div class="card"><h2>Data terpisah per pelanggan</h2><p class="muted">Data tiap pelanggan disimpan pada database tersendiri. '
+        . 'Pelanggan lain tidak bisa melihat router, voucher, dan laporan Anda. Hasil koneksi router bergantung pada konfigurasi jaringan Anda, jadi masa coba memang untuk membuktikannya di tempat Anda.</p>'
+        . '<p class="row"><a href="/syarat-layanan">Syarat layanan</a> <a href="/privasi">Privasi</a> <a href="/refund">Pengembalian dana</a> <a href="/kontak">Kontak</a></p></div>';
     layout('Mikhmon Online', $body, account());
+    exit;
+}
+
+if (in_array($method, ['GET','HEAD'], true) && ($publicPage = public_page($path)) !== null) {
+    layout($publicPage[0], $publicPage[1], account());
     exit;
 }
 
@@ -232,7 +247,7 @@ if ($path === '/daftar') {
         redirect('/app');
     }
     $body = '<div class="card form-narrow"><h1>Daftar Mikhmon Online</h1>'
-        . '<p class="muted">Gratis 7 hari, tanpa kartu kredit. Setelah masa coba, Standar Rp10.000 per bulan dan Plus Remote Rp15.000 per bulan.</p>'
+        . '<p class="muted">Gratis 7 hari untuk satu router, tanpa kartu kredit. Setelah masa coba, Standar Rp10.000 per bulan dan Plus Remote Rp15.000 per bulan.</p>'
         . '<form method="post">' . csrf_field()
         . '<label>Nama Anda</label><input name="name" required maxlength="80" autocomplete="name">'
         . '<label>Nama usaha atau jaringan</label><input name="business" required maxlength="80">'
@@ -241,6 +256,7 @@ if ($path === '/daftar') {
         . '<label>Paket</label><select name="plan"><option value="standar">Standar, Rp10.000 per bulan</option>'
         . '<option value="plus">Plus Remote, Rp15.000 per bulan</option></select>'
         . '<p><button class="btn" type="submit">Buat akun saya</button></p></form>'
+        . '<p class="small muted">Dengan membuat akun, Anda menyetujui <a href="/syarat-layanan">syarat layanan</a> dan <a href="/privasi">kebijakan privasi</a> Mikhmon.</p>'
         . '<p class="small muted">Sudah punya akun? <a href="/masuk">Masuk di sini</a></p></div>';
     layout('Daftar', $body, account());
     exit;
@@ -1081,7 +1097,7 @@ if (str_starts_with($path, '/app')) {
         $apiPort = (int)($allocation['api_port'] ?? $routerRow['api_port'] ?? 8728);
         $statusLabel = !$allocation ? 'Belum dibuat' : ($allocation['status'] === 'active' ? 'Aktif' : ($allocation['status'] === 'frozen' ? 'Dibekukan' : 'Dicabut'));
         $body = '<h1>VPN Remote</h1><p class="muted">RouterOS 7 memakai WireGuard, RouterOS 6 memakai OpenVPN. '
-            . 'Akses tiap pelanggan dipisah, aplikasi hanya boleh ke port API router Anda, dan VPN dibekukan saat langganan berakhir.</p>'
+            . 'Akses tiap pelanggan dipisah, aplikasi hanya boleh ke port API router Anda, dan VPN dibekukan saat langganan berakhir. Uji pada router Anda selama masa coba sebelum mengandalkannya untuk operasional.</p>'
             . '<div class="card"><h2>Status VPN</h2><table><tr><th>Bagian</th><th>Status</th><th>Alamat</th><th>Handshake terakhir</th></tr>'
             . '<tr><td>Router</td><td><span class="badge">' . e($statusLabel) . '</span></td><td>' . e($allocation['router_ip'] ?? '-') . '</td><td>' . e($routerPeer['last_handshake_at'] ?? 'Belum terlihat') . '</td></tr>'
             . '<tr><td>Owner Plus Remote</td><td><span class="badge">' . e($ownerPeer ? $ownerPeer['status'] : 'Belum dibuat') . '</span></td><td>' . e($allocation['owner_ip'] ?? '-') . '</td><td>' . e($ownerPeer['last_handshake_at'] ?? 'Belum terlihat') . '</td></tr>'

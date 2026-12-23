@@ -15,6 +15,8 @@ jobs:
         run: find public src scripts tests -name '*.php' -print0 | xargs -0 -n1 php -l
       - name: Test
         run: php tests/run.php
+      - name: Test deploy pack
+        run: python3 tests/deploy_pack_test.py
       - name: Benchmark voucher
         run: php scripts/benchmark.php 5000
       - name: Build image

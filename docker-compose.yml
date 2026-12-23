@@ -1,8 +1,15 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   mikhmon:
     build: .
-    image: mikhmon-vandiza:${MIKHMON_IMAGE_TAG:-0.11.1}
+    image: mikhmon-vandiza:${MIKHMON_IMAGE_TAG:-0.13.0}
     restart: unless-stopped
+    logging: *default-logging
     ports:
       - "127.0.0.1:${MIKHMON_PORT:-8323}:8080"
     environment:
@@ -19,14 +26,16 @@ services:
       MIKHMON_TRIPAY_CHANNEL: ${MIKHMON_TRIPAY_CHANNEL:-QRIS}
       MIKHMON_DUITKU_MERCHANT_CODE: ${MIKHMON_DUITKU_MERCHANT_CODE:-}
       MIKHMON_DUITKU_API_KEY: ${MIKHMON_DUITKU_API_KEY:-}
-      MIKHMON_DUITKU_METHOD: ${MIKHMON_DUITKU_METHOD:-SP}
+      MIKHMON_DUITKU_METHOD: ${MIKHMON_DUITKU_METHOD:-SQ}
       MIKHMON_SMTP_HOST: ${MIKHMON_SMTP_HOST:-}
       MIKHMON_SMTP_PORT: ${MIKHMON_SMTP_PORT:-587}
       MIKHMON_SMTP_USER: ${MIKHMON_SMTP_USER:-}
       MIKHMON_SMTP_PASSWORD: ${MIKHMON_SMTP_PASSWORD:-}
       MIKHMON_SMTP_SECURE: ${MIKHMON_SMTP_SECURE:-tls}
       MIKHMON_MAIL_FROM: ${MIKHMON_MAIL_FROM:-support@vandiza.com}
-      MIKHMON_VPN_ENDPOINT: ${MIKHMON_VPN_ENDPOINT:-vpn.mikhmon.invalid}
+      MIKHMON_MAIL_FROM_NAME: ${MIKHMON_MAIL_FROM_NAME:-Vandiza Tech}
+      MIKHMON_MAIL_HELO: ${MIKHMON_MAIL_HELO:-vandiza.com}
+      MIKHMON_VPN_ENDPOINT: ${MIKHMON_VPN_ENDPOINT:-vpn.mikhmon.vandiza.com}
       MIKHMON_VPN_WIREGUARD_PORT: ${MIKHMON_VPN_WIREGUARD_PORT:-51820}
       MIKHMON_VPN_OPENVPN_PORT: ${MIKHMON_VPN_OPENVPN_PORT:-1195}
       MIKHMON_VPN_WINBOX_PORT: ${MIKHMON_VPN_WINBOX_PORT:-8291}
@@ -49,8 +58,9 @@ services:
     cpus: 1.0
   worker:
     build: .
-    image: mikhmon-vandiza:${MIKHMON_IMAGE_TAG:-0.11.1}
+    image: mikhmon-vandiza:${MIKHMON_IMAGE_TAG:-0.13.0}
     restart: unless-stopped
+    logging: *default-logging
     command: ["php", "/var/www/html/scripts/worker.php"]
     environment:
       MIKHMON_ENV: ${MIKHMON_ENV:-production}
@@ -64,7 +74,9 @@ services:
       MIKHMON_SMTP_PASSWORD: ${MIKHMON_SMTP_PASSWORD:-}
       MIKHMON_SMTP_SECURE: ${MIKHMON_SMTP_SECURE:-tls}
       MIKHMON_MAIL_FROM: ${MIKHMON_MAIL_FROM:-support@vandiza.com}
-      MIKHMON_VPN_ENDPOINT: ${MIKHMON_VPN_ENDPOINT:-vpn.mikhmon.invalid}
+      MIKHMON_MAIL_FROM_NAME: ${MIKHMON_MAIL_FROM_NAME:-Vandiza Tech}
+      MIKHMON_MAIL_HELO: ${MIKHMON_MAIL_HELO:-vandiza.com}
+      MIKHMON_VPN_ENDPOINT: ${MIKHMON_VPN_ENDPOINT:-vpn.mikhmon.vandiza.com}
       MIKHMON_VPN_WIREGUARD_PORT: ${MIKHMON_VPN_WIREGUARD_PORT:-51820}
       MIKHMON_VPN_OPENVPN_PORT: ${MIKHMON_VPN_OPENVPN_PORT:-1195}
       MIKHMON_VPN_WINBOX_PORT: ${MIKHMON_VPN_WINBOX_PORT:-8291}

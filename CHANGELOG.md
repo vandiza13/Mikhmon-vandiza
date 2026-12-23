@@ -7,6 +7,8 @@
 - Halaman detail pelanggan memuat riwayat order pembayaran, riwayat perpanjangan dan perubahan langganan, router, VPN tenant, dan audit terakhir.
 - Aksi admin baru, perpanjang hari bebas dengan catatan wajib, suspend dan aktifkan akun, ganti paket teraudit, kirim tautan reset kata sandi, dan tandai kedaluwarsa.
 - Suspend menolak login, memutus sesi berjalan, dan membekukan VPN lewat rekonsiliasi. Pembayaran lunas tidak membuka suspend, admin harus mengaktifkan kembali.
+- Deploy pack produksi disiapkan untuk mikhmon.vandiza.com dan vpn.mikhmon.vandiza.com. Contoh env dan compose memakai image tag 0.13.0, Caddyfile contoh HTTPS tersedia, dan runbook memuat DNS persis, firewall, urutan host kosong, checklist SMTP, backup keluar server, restore drill, serta monitoring dan alert.
+- Halaman publik panduan mulai, syarat layanan, privasi, pengembalian dana, dan kontak ditambahkan. Landing dan daftar menulis masa coba 7 hari satu router, pembayaran QRIS 20 menit wajib bukti, serta verifikasi dan bantuan pukul 08.00 sampai 21.00 WIB tanpa menjanjikan jalur router yang belum terbukti fisik.
 
 ## 0.12.2, 21 Desember 2026
 

@@ -28,8 +28,10 @@ ditulis sesudah agent mengonfirmasi peer, route, dan firewall terpasang.
 Staging memakai docker-compose.vpn.yml. Aplikasi dan worker berbagi
 namespace jaringan agent supaya koneksi API berasal dari 10.77.0.3.
 Port web, WireGuard, dan OpenVPN staging terikat localhost secara
-bawaan. Produksi wajib mengatur MIKHMON_VPN_BIND, endpoint publik, DNS,
-firewall host, dan port UDP 51820 serta TCP 1195.
+bawaan. Produksi Mikhmon memakai endpoint vpn.mikhmon.vandiza.com dengan
+DNS only, MIKHMON_VPN_BIND 0.0.0.0 sesudah firewall aktif, dan UDP 51820
+terbuka. TCP 1195 hanya dibuka bila jalur OpenVPN sudah lulus uji fisik dan
+Bagus mengizinkan menjualnya. Lihat docs/production-runbook.md.
 
 ## Deploy staging
 
