@@ -281,7 +281,7 @@ function layout(string $title, string $body, ?array $acc = null, string $active 
         $nav .= '</nav>';
     }
     $authLinks = $acc
-        ? '<span class="account-chip" title="' . e($acc['business']) . '">' . e($acc['business']) . '</span>'
+        ? '<a class="account-chip" href="/app/akun" title="Nama usaha Anda. Ubah di halaman Akun.">' . e($acc['business']) . '</a>'
             . '<form method="post" action="/keluar" class="logout-form">' . csrf_field() . '<button class="btn ghost small">Keluar</button></form>'
         : '<a class="top-link" href="/masuk">Masuk</a> <a class="btn small" href="/daftar">Daftar</a>';
     $main = $nav ? '<div class="layout">' . $nav . '<main class="main">' . $flash . $body . '</main></div>'
@@ -1898,6 +1898,21 @@ if (str_starts_with($path, '/app')) {
     }
 
     if ($path === '/app/akun') {
+        if ($method === 'POST' && ($_POST['action'] ?? '') === 'nama_usaha') {
+            check_csrf();
+            $business = trim((string)($_POST['business'] ?? ''));
+            $name = trim((string)($_POST['name'] ?? ''));
+            if (mb_strlen($business) < 2 || mb_strlen($business) > 80
+                || mb_strlen($name) < 2 || mb_strlen($name) > 80) {
+                flash('Nama usaha dan nama operator minimal 2 karakter, maksimal 80 karakter.', 'err');
+                redirect('/app/akun');
+            }
+            central_db()->prepare("UPDATE accounts SET business=?, name=? WHERE id=?")
+                ->execute([$business, $name, (int)$acc['id']]);
+            audit((int)$acc['id'], 'nama_usaha_diubah', $business);
+            flash('Nama usaha sudah diubah menjadi ' . $business . '. Header dan halaman akun memakai nama ini.');
+            redirect('/app/akun');
+        }
         if ($method === 'POST') {
             check_csrf();
             if (!expensive_rate_allow('ganti-kata-sandi', (int)$acc['id'], 10, 3600, 30, 3600)) {
@@ -1926,6 +1941,14 @@ if (str_starts_with($path, '/app')) {
                 : '. Email belum terverifikasi, masa coba belum mulai.')
             . '</p>'
             . ($verified ? '' : '<p><a class="btn" href="/verifikasi-email">Verifikasi email saya</a></p>')
+            . '<form method="post" class="auth-form" style="margin-top:18px">' . csrf_field()
+            . '<input type="hidden" name="action" value="nama_usaha">'
+            . '<div class="field"><label for="akun-business">Nama usaha atau jaringan</label>'
+            . '<input id="akun-business" name="business" required maxlength="80" value="' . e($acc['business']) . '">'
+            . '<p class="small muted">Nama ini tampil di header. Saat daftar Google, nama awal diambil dari nama akun Google Anda dan bisa diganti di sini.</p></div>'
+            . '<div class="field"><label for="akun-name">Nama operator</label>'
+            . '<input id="akun-name" name="name" required maxlength="80" autocomplete="name" value="' . e($acc['name']) . '"></div>'
+            . '<p><button class="btn">Simpan nama usaha</button></p></form>'
             . '</div>'
             . google_link_section($acc)
             . '<div class="card form-narrow"><h2>Ganti kata sandi</h2>'
