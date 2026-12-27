@@ -351,6 +351,10 @@ $scriptA = vpn_router_script($accVpnA);
 check('script VPN tenant memuat alamat dan port sendiri', str_contains($scriptA, $allocA['router_ip'])
     && str_contains($scriptA, 'dst-port=1011'));
 check('script VPN tenant tidak memuat alamat tenant lain', !str_contains($scriptA, $allocC['router_ip']));
+check('script firewall VPN memakai address-list bukan src-address daftar koma',
+    str_contains($scriptA, 'src-address-list="vandiza-mikhmon-api"')
+    && str_contains($scriptA, 'list="vandiza-mikhmon-api" address="10.77.0.3"')
+    && !str_contains($scriptA, 'src-address="10.77.0.2,'));
 $storedSecret = $db->query("SELECT secret_enc FROM vpn_peers WHERE account_id=$a AND kind='router'")->fetch()['secret_enc'];
 check('secret VPN tenant tersimpan terenkripsi', !str_contains($storedSecret, 'private-a'));
 $snapshot = vpn_desired_snapshot(99);
