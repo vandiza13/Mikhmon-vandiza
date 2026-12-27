@@ -101,6 +101,9 @@ for needle in [
     "pemeriksaan manual",
     "08.00 sampai 21.00 WIB",
     "support@vandiza.com",
+    "Versi legal 2026.12.27.1",
+    "mikhmon@vandiza.com",
+    "nama penerima yang tampil pada order Anda",
 ]:
     check("copy publik memuat " + needle, needle in public)
 check("copy publik tanpa klaim RouterOS 6", "RouterOS 6" not in public)
@@ -312,10 +315,10 @@ for needle in [
     "Permintaan hapus akun dan data",
     "Belum ada tombol hapus akun mandiri",
     "daftar akun terhapus",
-    "Keputusan Bagus yang masih dibutuhkan",
-    "identitas penyedia layanan",
-    "Perlakuan pajak",
-    "Hukum yang berlaku",
+    "Keputusan legal terkunci",
+    "versi legal 2026.12.27.1",
+    "docs/legal-terkunci-2026-12-27.md",
+    "tidak membuka publik",
     "tidak menjanjikan bantuan 24 jam atau tim",
 ]:
     check("runbook legal memuat " + needle, needle in " ".join(runbook.split()))

@@ -48,7 +48,7 @@ function public_page(string $path): ?array {
 </div>
 <div class="card">
 <h2>Cara perpanjang</h2>
-<p>Buat order di menu Langganan. Total order adalah harga paket ditambah kode unik Rp1 sampai Rp999, contohnya Standar satu bulan menjadi Rp10.001 sampai Rp10.999. Pindai kode QRIS pada order Anda, periksa nama penerima Vandiza Tech, lalu transfer persis total itu. Jangan dibulatkan, tiga digit terakhir adalah penanda order Anda. Order berlaku 24 jam. Sesudah membayar, wajib isi nama pembayar persis seperti pada aplikasi pembayaran Anda dan unggah bukti bayar di menu Langganan. Masa aktif bertambah sesudah pembayaran cocok dan disetujui admin.</p>
+<p>Buat order di menu Langganan. Total order adalah harga paket ditambah kode unik Rp1 sampai Rp999, contohnya Standar satu bulan menjadi Rp10.001 sampai Rp10.999. Pindai kode QRIS pada order Anda, periksa nama penerima yang tampil pada order Anda, lalu transfer persis total itu. Jangan dibulatkan, tiga digit terakhir adalah penanda order Anda. Order berlaku 24 jam. Sesudah membayar, wajib isi nama pembayar persis seperti pada aplikasi pembayaran Anda dan unggah bukti bayar di menu Langganan. Masa aktif bertambah sesudah pembayaran cocok dan disetujui admin.</p>
 <p>Bila nominal yang Anda transfer tidak sama dengan total order, pembayaran masuk pemeriksaan manual dan masa aktif belum bertambah. Jangan menambah kekurangan, jangan membayar lagi, dan jangan membuat pembayaran pengganti sebelum kami kabari hasil pemeriksaannya. Hal yang sama berlaku bila Anda terlanjur membayar dua kali atau membayar order yang sudah kedaluwarsa. Kirim nama pembayar, total persis tiap pembayaran, tanggal dan jam bayar, serta bukti tiap pembayaran melalui kontak bantuan agar riwayat penerimaan bisa diperiksa.</p>
 <p>Verifikasi pembayaran dan bantuan tersedia pukul 08.00 sampai 21.00 WIB. Order atau bukti yang masuk di luar jam itu diperiksa pada jam layanan berikutnya.</p>
 <p class="row"><a class="btn" href="/daftar">Coba gratis 7 hari</a> <a class="btn ghost" href="/kontak">Hubungi bantuan</a></p>
@@ -58,7 +58,7 @@ HTML],
         '/syarat-layanan' => ['Syarat Layanan', <<<'HTML'
 <section class="public-page">
 <h1>Syarat layanan Mikhmon</h1>
-<p class="muted">Terakhir diperbarui 27 Desember 2026. Layanan ini disediakan oleh Vandiza Tech melalui mikhmon.vandiza.com.</p>
+<p class="muted">Versi legal 2026.12.27.1, terakhir diperbarui 27 Desember 2026. Layanan ini disediakan oleh Vandiza Tech melalui mikhmon.vandiza.com.</p>
 <div class="card">
 <h2>Layanan dan akun</h2>
 <p>Mikhmon membantu operator hotspot mengelola satu router, profil user, voucher, user hotspot, tema voucher, tema login hotspot, dan laporan penjualan. Plus Remote menambah akses owner untuk membuka Winbox router Anda sendiri melalui VPN Remote.</p>
@@ -76,7 +76,7 @@ HTML],
 </div>
 <div class="card">
 <h2>Pembayaran</h2>
-<p>Pembayaran memakai kode QRIS yang tampil pada order Anda di menu Langganan. Total order adalah harga paket ditambah kode unik Rp1 sampai Rp999. Transfer persis total itu, jangan dibulatkan, karena tiga digit terakhir adalah penanda order Anda. Periksa nama penerima Vandiza Tech sebelum membayar. Order berlaku 24 jam. Sesudah membayar, wajib isi nama pembayar persis seperti pada aplikasi pembayaran Anda dan unggah bukti bayar di menu Langganan.</p>
+<p>Pembayaran memakai kode QRIS yang tampil pada order Anda di menu Langganan. Total order adalah harga paket ditambah kode unik Rp1 sampai Rp999. Transfer persis total itu, jangan dibulatkan, karena tiga digit terakhir adalah penanda order Anda. Periksa nama penerima yang tampil pada order Anda sebelum membayar. Order berlaku 24 jam. Sesudah membayar, wajib isi nama pembayar persis seperti pada aplikasi pembayaran Anda dan unggah bukti bayar di menu Langganan.</p>
 <p>Pembayaran dianggap lunas sesudah kami mencocokkan nominal persis, nama pembayar, waktu, dan bukti dengan riwayat penerimaan lalu menyetujui order. Bukti bayar saja belum berarti masa aktif sudah bertambah. Satu bukti dan satu transaksi hanya berlaku untuk satu order. Bila nominal tidak sama dengan total order, pembayaran masuk pemeriksaan manual dan masa aktif belum bertambah. Jangan membayar order yang sudah kedaluwarsa dan jangan membayar lagi untuk order yang sedang diperiksa. Buat order baru atau hubungi kami.</p>
 <p>Verifikasi pembayaran tersedia pukul 08.00 sampai 21.00 WIB. Order atau bukti yang masuk di luar jam itu diperiksa pada jam layanan berikutnya.</p>
 <p>Bila Anda salah nominal, membayar dua kali, atau membayar order yang sudah kedaluwarsa, jangan menambah kekurangan dan jangan membayar lagi. Hubungi kami dengan bukti tiap pembayaran agar riwayat penerimaan diperiksa. Hasilnya dapat berupa aktivasi masa aktif atau pengembalian dana sesuai halaman <a href="/refund">pengembalian dana</a>, bergantung pada dana yang terbukti masuk dan apakah dana itu sudah pernah dipakai.</p>
@@ -104,7 +104,7 @@ HTML],
         '/privasi' => ['Kebijakan Privasi', <<<'HTML'
 <section class="public-page">
 <h1>Kebijakan privasi Mikhmon</h1>
-<p class="muted">Terakhir diperbarui 27 Desember 2026. Kebijakan ini menjelaskan data yang diproses Vandiza Tech saat Anda memakai Mikhmon di mikhmon.vandiza.com.</p>
+<p class="muted">Versi legal 2026.12.27.1, terakhir diperbarui 27 Desember 2026. Kebijakan ini menjelaskan data yang diproses Vandiza Tech saat Anda memakai Mikhmon di mikhmon.vandiza.com.</p>
 <div class="card">
 <h2>Data yang kami proses</h2>
 <ul>
@@ -125,7 +125,7 @@ HTML],
 </div>
 <div class="card">
 <h2>Pihak yang membantu layanan</h2>
-<p>Data dapat diproses oleh penyedia server tempat Mikhmon berjalan, penyedia email untuk mengirim pesan akun, dan penyedia pembayaran QRIS untuk menerima pembayaran. Tiap pihak hanya menerima data yang dibutuhkan untuk tugasnya. Data juga dapat dibuka bila diwajibkan hukum atau untuk melindungi keamanan layanan dan penggunanya.</p>
+<p>Data dapat diproses oleh penyedia server tempat Mikhmon berjalan, Resend untuk mengirim email akun dari mikhmon@vandiza.com, dan penyedia pembayaran QRIS untuk menerima pembayaran. Tiap pihak hanya menerima data yang dibutuhkan untuk tugasnya. Data juga dapat dibuka bila diwajibkan hukum atau untuk melindungi keamanan layanan dan penggunanya.</p>
 </div>
 <div class="card">
 <h2>Keamanan dan salinan cadangan</h2>
@@ -149,7 +149,7 @@ HTML],
         '/refund' => ['Pengembalian Dana', <<<'HTML'
 <section class="public-page">
 <h1>Pengembalian dana</h1>
-<p class="muted">Terakhir diperbarui 27 Desember 2026.</p>
+<p class="muted">Versi legal 2026.12.27.1, terakhir diperbarui 27 Desember 2026.</p>
 <div class="card">
 <h2>Uji dulu pada masa coba</h2>
 <p>Setiap akun baru mendapat masa coba gratis 7 hari yang mulai sesudah email terverifikasi. Gunakan masa itu untuk menguji router, voucher, cetak, dan halaman login di jaringan Anda sebelum membayar. Karena masa coba tersedia, pembayaran yang sudah terverifikasi dan masa aktifnya sudah berjalan pada dasarnya tidak dapat dikembalikan.</p>
@@ -181,7 +181,7 @@ HTML],
 <div class="card">
 <h2>Email bantuan</h2>
 <p><a href="mailto:support@vandiza.com">support@vandiza.com</a></p>
-<p class="muted">Tulis dari email yang sama dengan email akun Anda agar pemeriksaan lebih cepat.</p>
+<p class="muted">Tulis dari email yang sama dengan email akun Anda agar pemeriksaan lebih cepat. Email verifikasi dan reset kata sandi dikirim dari mikhmon@vandiza.com, alamat itu untuk pengiriman pesan akun dan bukan kanal bantuan.</p>
 </div>
 <div class="card">
 <h2>Agar cepat terbantu</h2>

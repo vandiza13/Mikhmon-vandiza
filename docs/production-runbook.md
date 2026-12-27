@@ -77,13 +77,12 @@ Semua butir ini wajib terbukti atau dikunci Bagus sebelum pengumuman publik.
    lingkungan terisolasi.
 10. Monitoring dan kanal alert dipilih, lalu alert uji benar benar diterima.
 11. Isi panduan, syarat layanan, privasi, pengembalian dana, dan kontak
-    dikunci Bagus, termasuk identitas penyedia layanan yang wajib tampil,
-    alamat atau kanal resmi, perlakuan pajak dan bukti pembayaran,
-    batas waktu pengajuan refund, biaya refund bila ada, masa simpan
-    akhir bukti pembayaran, audit log, metadata outbox, akun tidak
-    aktif, dan backup luar server. Copy pelanggan tidak menyebut
-    merchant di balik QR dan tidak menjanjikan bantuan 24 jam atau tim
-    besar, jam layanan tetap 08.00 sampai 21.00 WIB.
+    dikunci Bagus pada 27 Desember 2026 pukul 15.44 WIB sebagai versi
+    legal 2026.12.27.1, dicatat di docs/legal-terkunci-2026-12-27.md.
+    Copy pelanggan tidak menyebut merchant di balik QR dan tidak
+    menjanjikan bantuan 24 jam atau tim besar, jam layanan tetap
+    08.00 sampai 21.00 WIB. Mailbox support@vandiza.com tetap wajib
+    dibuktikan bisa menerima dan dipantau sebelum tayang.
 12. CI hijau pada commit yang sama dengan commit yang dideploy.
 13. IP klien terbukti benar di belakang Caddy. Dari jaringan luar, buat
     percobaan masuk gagal dan periksa audit serta batas laju memakai IP
@@ -617,13 +616,13 @@ menambah kekurangan dan jangan membayar lagi sebelum pemeriksaan.
    atau akun tidak aktif. Jadwal hapus akun tidak aktif belum dikunci
    Bagus, jangan menjanjikan penghapusan otomatis ke pelanggan.
 
-Keputusan Bagus yang masih dibutuhkan sebelum tayang: masa simpan akhir
+Versi legal 2026.12.27.1 mengunci halaman privasi pada tujuan dan
+kategori retensi tanpa angka retensi akhir. Angka masa simpan akhir
 bukti pembayaran, hash bukti dan ID transaksi, audit log, metadata
 outbox dan isi email non sensitif, akun tidak aktif, serta backup luar
-server. Sesudah dikunci, pembersihan otomatis dan testnya dibuat lebih
-dulu, baru angka retensi ditulis ke halaman privasi. Selama belum
-dikunci, halaman privasi hanya menulis tujuan dan kategori retensi
-seperti sekarang.
+server belum dijanjikan ke pelanggan. Bila kelak angka itu dipilih,
+pembersihan otomatis dan testnya dibuat lebih dulu, lalu versi legal
+dinaikkan sebelum angka ditulis ke halaman privasi.
 
 ### Permintaan hapus akun dan data
 
@@ -671,11 +670,9 @@ pada jam layanan, kecuali penutupan akses darurat karena penyalahgunaan:
    penanda minimum untuk mencegah akun hidup lagi dan disimpan
    terpisah dari backup aplikasi.
 
-Keputusan Bagus yang masih dibutuhkan: batas waktu penyelesaian hapus
-akun yang dijanjikan, apakah email yang sama boleh daftar lagi dan
-mendapat trial lagi, masa simpan catatan pembayaran dan audit sesudah
-hapus akun, serta apakah fitur hapus mandiri atau panel admin dibuat
-sebelum tayang atau SOP manual ini diterima untuk peluncuran awal.
+Versi legal 2026.12.27.1 menerima SOP manual ini dan tidak
+menjanjikan batas hari penyelesaian, trial ulang untuk email yang
+sama, atau angka masa simpan sesudah hapus akun.
 
 ### Salah nominal, bayar dua kali, dan refund
 
@@ -717,31 +714,21 @@ sebelum tayang atau SOP manual ini diterima untuk peluncuran awal.
    dan dasar hitungan. Ambang gangguan dan rumus ganti rugi belum
    dikunci Bagus.
 
-Keputusan Bagus yang masih dibutuhkan sebelum tayang: batas waktu
-pengajuan refund, target waktu pemeriksaan dan pengiriman refund,
-apakah biaya transfer refund dipotong atau ditanggung Vandiza, nominal
-minimum refund, pilihan baku salah nominal dan order kedaluwarsa,
-serta ambang dan rumus ganti rugi gangguan. Selama belum dikunci,
-halaman refund tidak menulis angka itu dan admin tidak menjanjikannya
-di chat atau email.
+Versi legal 2026.12.27.1 mengunci keputusan refund di
+docs/legal-terkunci-2026-12-27.md. Halaman refund tidak menulis batas
+hari pengajuan, target hari penyelesaian, potongan biaya, nominal
+minimum, atau rumus ganti rugi gangguan, dan admin tidak
+menjanjikannya di chat atau email.
 
-### Keputusan legal lain yang belum dikunci
+### Keputusan legal terkunci
 
-1. Identitas penyedia layanan yang wajib tampil di syarat dan kontak,
-   termasuk nama usaha atau badan hukum, alamat, dan kanal resmi selain
-   email support@vandiza.com. Mailbox itu sendiri wajib dibuktikan bisa
-   menerima dan dipantau pada jam layanan sebelum tayang.
-2. Perlakuan pajak, apakah harga sudah termasuk pajak, dan bukti
-   pembayaran atau invoice yang diberikan ke pelanggan.
-3. Hukum yang berlaku dan cara penyelesaian sengketa yang akan ditulis
-   ke syarat layanan.
-4. Nama penyedia server, email, dan pembayaran yang wajib disebut di
-   privasi, serta lokasi pemrosesan data server-02 yang wajib
-   diungkapkan. Copy pelanggan tetap tidak menyebut merchant di balik
-   QR untuk pembayaran, pengungkapan privasi mengikuti keputusan ini.
-5. Isi akhir panduan, syarat, privasi, refund, dan kontak dikunci
-   Bagus sesudah keputusan di atas. Tanggal terakhir diperbarui pada
-   halaman publik diganti hanya bila isi benar benar berubah.
+Bagus mengunci teks panduan, syarat layanan, privasi, refund, dan
+kontak pada 27 Desember 2026 pukul 15.44 WIB sebagai versi legal
+2026.12.27.1. Ringkasan keputusan refund dan batas layanan ada di
+docs/legal-terkunci-2026-12-27.md. Penguncian ini tidak menyatakan uji
+router fisik atau uji uang nyata lulus dan tidak membuka publik.
+Mailbox support@vandiza.com tetap wajib dibuktikan bisa menerima dan
+dipantau pada jam layanan sebelum tayang.
 
 ## Backup keluar server
 
