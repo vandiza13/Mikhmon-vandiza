@@ -1504,7 +1504,9 @@ function op_router_form(?array $router = null): string {
     return '<form method="post" class="form-grid">' . csrf_field()
         . (isset($router['id']) ? '<input type="hidden" name="id" value="' . (int)$router['id'] . '">' : '')
         . '<div><label>Nama router</label><input name="name" required maxlength="60" value="' . e($router['name']) . '"></div>'
-        . '<div><label>Alamat IP atau domain</label><input name="host" required maxlength="120" value="' . e($router['host']) . '"></div>'
+        . '<div><label>Alamat IP atau domain</label><input name="host" maxlength="120" value="' . e($router['host']) . '">'
+        . '<span class="small muted">Router lewat VPN Vandiza: kosongkan atau isi alamat VPN router Anda, '
+        . 'alamatnya diambil otomatis dari alokasi Anda. Tanpa VPN: alamat publik router.</span></div>'
         . '<div><label>Port API</label><input name="api_port" type="number" min="1" max="65535" value="' . (int)$router['api_port'] . '"></div>'
         . '<div><label>Username API</label><input name="username" required maxlength="60" value="' . e($router['username']) . '"></div>'
         . '<div><label>Kata sandi API' . (isset($router['id']) ? ', kosongkan bila tetap' : '') . '</label>'
@@ -1558,19 +1560,19 @@ function op_page_router(array $acc, PDO $db): void {
         $username = trim((string)($_POST['username'] ?? ''));
         $password = (string)($_POST['password'] ?? '');
         $mode = in_array($_POST['mode'] ?? '', ['nyata','nyata-ssl','vpn','simulasi'], true) ? $_POST['mode'] : 'simulasi';
-        if ($mode !== 'simulasi' && !account_email_verified($acc)) {
-            flash('Verifikasi email Anda dulu sebelum menambah router nyata atau VPN.', 'err');
-            redirect('/verifikasi-email');
-        }
         $hotspotName = trim((string)($_POST['hotspot_name'] ?? 'hotspot')) ?: 'hotspot';
         $dnsName = trim((string)($_POST['dns_name'] ?? 'hotspot.local')) ?: 'hotspot.local';
         $autoRefresh = max(0, min(3600, (int)($_POST['auto_refresh'] ?? 30)));
-        if ($mode === 'vpn') {
-            $allocation = vpn_allocation((int)$acc['id']);
-            if (!$allocation || $allocation['status'] !== 'active') {
-                flash('Buat VPN router dulu di menu VPN Remote.', 'err'); redirect('/app/remote');
-            }
-            $host = $allocation['router_ip']; $port = (int)$allocation['api_port'];
+        $decision = vpn_router_host_decision(vpn_allocation((int)$acc['id']), $host, $mode);
+        if (!$decision['ok']) {
+            flash($decision['message'], 'err');
+            redirect(str_contains($decision['message'], 'VPN Remote') ? '/app/remote' : '/app/router');
+        }
+        $mode = $decision['mode']; $host = $decision['host'];
+        if ($decision['api_port'] !== null) $port = $decision['api_port'];
+        if ($mode !== 'simulasi' && !account_email_verified($acc)) {
+            flash('Verifikasi email Anda dulu sebelum menambah router nyata atau VPN.', 'err');
+            redirect('/verifikasi-email');
         }
         if ($name === '' || $host === '' || $username === ''
             || !preg_match('/^[A-Za-z0-9_.\-]+$/', $hotspotName)
@@ -1579,7 +1581,8 @@ function op_page_router(array $acc, PDO $db): void {
         }
         if (!in_array($mode, ['simulasi','vpn'], true)
             && (!preg_match('/^[A-Za-z0-9.\-]+$/', $host) || !host_is_public($host))) {
-            flash('Alamat router harus alamat publik yang valid.', 'err'); redirect('/app/router');
+            flash('Alamat router tanpa VPN harus alamat publik yang valid. '
+                . 'Router di belakang NAT pakai mode Router lewat VPN Vandiza.', 'err'); redirect('/app/router');
         }
         if ($action === 'edit') {
             $id = (int)($_POST['id'] ?? 0);

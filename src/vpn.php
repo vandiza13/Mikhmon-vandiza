@@ -102,6 +102,39 @@ function vpn_allocation(int $accountId): ?array {
     return $st->fetch() ?: null;
 }
 
+/**
+ * Keputusan alamat router saat operator menyimpan router.
+ * Alamat di jaringan VPN Vandiza (10.77.0.0/16) hanya boleh alamat router
+ * alokasi tenant itu sendiri, dan otomatis menjadi mode VPN. Alamat VPN
+ * tenant lain, hub, god, app, dan owner ditolak demi isolasi. Mode VPN
+ * memakai alamat alokasi sendiri apa pun isian alamatnya. Alamat publik
+ * hanya untuk router tanpa VPN.
+ */
+function vpn_router_host_decision(?array $allocation, string $host, string $mode): array {
+    $host = trim($host);
+    $isVpnRange = filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false
+        && str_starts_with($host, '10.77.');
+    if ($isVpnRange) {
+        if (!$allocation || $host !== (string)$allocation['router_ip']) {
+            return ['ok' => false, 'message' => 'Alamat VPN itu bukan alamat router Anda. '
+                . 'Pakai alamat router VPN Anda sendiri dari menu VPN Remote.'];
+        }
+        $mode = 'vpn';
+    }
+    if ($mode === 'vpn') {
+        if (!$allocation) {
+            return ['ok' => false, 'message' => 'Buat VPN router dulu di menu VPN Remote.'];
+        }
+        if (($allocation['status'] ?? '') !== 'active') {
+            return ['ok' => false, 'message' => 'VPN router Anda belum aktif. '
+                . 'Aktifkan dulu di menu VPN Remote, lalu simpan router ini.'];
+        }
+        return ['ok' => true, 'mode' => 'vpn', 'host' => (string)$allocation['router_ip'],
+            'api_port' => (int)$allocation['api_port']];
+    }
+    return ['ok' => true, 'mode' => $mode, 'host' => $host, 'api_port' => null];
+}
+
 function vpn_peer(int $accountId, string $kind): ?array {
     $db = vpn_schema();
     $st = $db->prepare("SELECT * FROM vpn_peers WHERE account_id=? AND kind=? AND status!='revoked' ORDER BY generation DESC LIMIT 1");

@@ -361,6 +361,26 @@ check('snapshot VPN memakai hub god app tetap', $snapshot['hub_ip'] === '10.77.0
 audit($a, 'vpn_test', 'router wireguard generasi 1');
 $auditDetail = $db->query("SELECT detail FROM audit_log WHERE account_id=$a AND action='vpn_test' ORDER BY id DESC LIMIT 1")->fetch()['detail'];
 check('audit VPN tidak memuat secret', !str_contains($auditDetail, 'private-a'));
+$allocAActive = vpn_allocation($a);
+$keputusanSendiri = vpn_router_host_decision($allocAActive, $allocA['router_ip'], 'nyata');
+check('IP VPN router sendiri diterima dan otomatis mode VPN',
+    $keputusanSendiri['ok'] && $keputusanSendiri['mode'] === 'vpn'
+    && $keputusanSendiri['host'] === $allocA['router_ip'] && $keputusanSendiri['api_port'] === 1011);
+$keputusanKosong = vpn_router_host_decision($allocAActive, '', 'vpn');
+check('mode VPN alamat kosong memakai alokasi sendiri',
+    $keputusanKosong['ok'] && $keputusanKosong['host'] === $allocA['router_ip']);
+$keputusanTenantLain = vpn_router_host_decision($allocAActive, $allocC['router_ip'], 'vpn');
+check('IP VPN tenant lain ditolak demi isolasi',
+    !$keputusanTenantLain['ok'] && str_contains($keputusanTenantLain['message'], 'bukan alamat router Anda'));
+foreach (['10.77.0.1', '10.77.0.2', '10.77.0.3', $allocA['owner_ip']] as $alamatTerlarang) {
+    $keputusanTerlarang = vpn_router_host_decision($allocAActive, $alamatTerlarang, 'nyata');
+    check("alamat VPN terlarang $alamatTerlarang ditolak", !$keputusanTerlarang['ok']);
+}
+$keputusanTanpaAlokasi = vpn_router_host_decision(null, $allocA['router_ip'], 'nyata');
+check('IP VPN tanpa alokasi sendiri ditolak', !$keputusanTanpaAlokasi['ok']);
+$keputusanPublik = vpn_router_host_decision($allocAActive, '203.0.113.10', 'nyata');
+check('alamat publik tanpa VPN tetap mode nyata',
+    $keputusanPublik['ok'] && $keputusanPublik['mode'] === 'nyata' && $keputusanPublik['host'] === '203.0.113.10');
 
 
 // Area operator setara Mikhmon asli.
