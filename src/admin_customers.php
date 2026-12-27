@@ -27,6 +27,9 @@ function customer_status(array $r): array {
     if (($r['status'] ?? 'active') !== 'active') {
         return ['key' => 'suspend', 'label' => 'Suspend', 'badge' => 'bad', 'days_left' => $days, 'paid' => $paid];
     }
+    if (empty($r['email_verified_at'])) {
+        return ['key' => 'belum_verifikasi', 'label' => 'Belum verifikasi email', 'badge' => 'warn', 'days_left' => $days, 'paid' => $paid];
+    }
     if ($days < 0) {
         return ['key' => 'kedaluwarsa', 'label' => 'Kedaluwarsa', 'badge' => 'bad', 'days_left' => $days, 'paid' => $paid];
     }
@@ -50,15 +53,16 @@ function customer_summary(): array {
     $paid = customer_paid_exists_sql();
     $row = $db->query("SELECT
         COUNT(*) AS total,
-        SUM(CASE WHEN status='active' AND sub_until >= '$today' AND NOT $paid THEN 1 ELSE 0 END) AS trial,
-        SUM(CASE WHEN status='active' AND sub_until >= '$today' AND $paid THEN 1 ELSE 0 END) AS berbayar_aktif,
-        SUM(CASE WHEN status='active' AND sub_until >= '$today' AND sub_until <= '$in7' THEN 1 ELSE 0 END) AS berakhir_7,
-        SUM(CASE WHEN status='active' AND sub_until < '$today' THEN 1 ELSE 0 END) AS kedaluwarsa,
+        SUM(CASE WHEN status='active' AND email_verified_at IS NOT NULL AND sub_until >= '$today' AND NOT $paid THEN 1 ELSE 0 END) AS trial,
+        SUM(CASE WHEN status='active' AND email_verified_at IS NOT NULL AND sub_until >= '$today' AND $paid THEN 1 ELSE 0 END) AS berbayar_aktif,
+        SUM(CASE WHEN status='active' AND email_verified_at IS NOT NULL AND sub_until >= '$today' AND sub_until <= '$in7' THEN 1 ELSE 0 END) AS berakhir_7,
+        SUM(CASE WHEN status='active' AND email_verified_at IS NOT NULL AND sub_until < '$today' THEN 1 ELSE 0 END) AS kedaluwarsa,
+        SUM(CASE WHEN status='active' AND email_verified_at IS NULL THEN 1 ELSE 0 END) AS belum_verifikasi,
         SUM(CASE WHEN status <> 'active' THEN 1 ELSE 0 END) AS suspend,
-        SUM(CASE WHEN EXISTS (SELECT 1 FROM payment_orders p WHERE p.account_id = accounts.id AND p.status = 'awaiting_verification') THEN 1 ELSE 0 END) AS menunggu_verifikasi
+        SUM(CASE WHEN EXISTS (SELECT 1 FROM payment_orders p WHERE p.account_id = accounts.id AND p.status IN ('awaiting_verification','manual_review')) THEN 1 ELSE 0 END) AS menunggu_verifikasi
         FROM accounts WHERE role = 'tenant'")->fetch();
     $out = [];
-    foreach (['total','trial','berbayar_aktif','berakhir_7','kedaluwarsa','suspend','menunggu_verifikasi'] as $k) {
+    foreach (['total','trial','berbayar_aktif','berakhir_7','kedaluwarsa','belum_verifikasi','suspend','menunggu_verifikasi'] as $k) {
         $out[$k] = (int)($row[$k] ?? 0);
     }
     return $out;
@@ -82,23 +86,26 @@ function customer_list(string $q, string $status, string $plan, int $page, int $
         $params[] = $plan;
     }
     switch ($status) {
+        case 'belum_verifikasi':
+            $where[] = "status = 'active' AND email_verified_at IS NULL";
+            break;
         case 'trial':
-            $where[] = "status = 'active' AND sub_until >= '$today' AND NOT $paid";
+            $where[] = "status = 'active' AND email_verified_at IS NOT NULL AND sub_until >= '$today' AND NOT $paid";
             break;
         case 'aktif':
-            $where[] = "status = 'active' AND sub_until >= '$today' AND $paid";
+            $where[] = "status = 'active' AND email_verified_at IS NOT NULL AND sub_until >= '$today' AND $paid";
             break;
         case 'berakhir_segera':
-            $where[] = "status = 'active' AND sub_until >= '$today' AND sub_until <= '$in7'";
+            $where[] = "status = 'active' AND email_verified_at IS NOT NULL AND sub_until >= '$today' AND sub_until <= '$in7'";
             break;
         case 'kedaluwarsa':
-            $where[] = "status = 'active' AND sub_until < '$today'";
+            $where[] = "status = 'active' AND email_verified_at IS NOT NULL AND sub_until < '$today'";
             break;
         case 'suspend':
             $where[] = "status <> 'active'";
             break;
         case 'menunggu_verifikasi':
-            $where[] = "EXISTS (SELECT 1 FROM payment_orders p WHERE p.account_id = accounts.id AND p.status = 'awaiting_verification')";
+            $where[] = "EXISTS (SELECT 1 FROM payment_orders p WHERE p.account_id = accounts.id AND p.status IN ('awaiting_verification','manual_review'))";
             break;
     }
     $whereSql = implode(' AND ', $where);
@@ -110,7 +117,7 @@ function customer_list(string $q, string $status, string $plan, int $page, int $
     $offset = ($page - 1) * $perPage;
     $st = $db->prepare("SELECT accounts.*,
         (SELECT COUNT(*) FROM payment_orders p WHERE p.account_id = accounts.id AND p.status = 'paid') AS paid_count,
-        (SELECT COUNT(*) FROM payment_orders p WHERE p.account_id = accounts.id AND p.status = 'awaiting_verification') AS awaiting_count,
+        (SELECT COUNT(*) FROM payment_orders p WHERE p.account_id = accounts.id AND p.status IN ('awaiting_verification','manual_review')) AS awaiting_count,
         (SELECT MAX(p.paid_at) FROM payment_orders p WHERE p.account_id = accounts.id AND p.status = 'paid') AS last_paid_at
         FROM accounts WHERE $whereSql ORDER BY sub_until ASC, id ASC LIMIT $perPage OFFSET $offset");
     $st->execute($params);
@@ -121,7 +128,7 @@ function customer_by_id(int $id): ?array {
     $db = customer_schema();
     $st = $db->prepare("SELECT accounts.*,
         (SELECT COUNT(*) FROM payment_orders p WHERE p.account_id = accounts.id AND p.status = 'paid') AS paid_count,
-        (SELECT COUNT(*) FROM payment_orders p WHERE p.account_id = accounts.id AND p.status = 'awaiting_verification') AS awaiting_count,
+        (SELECT COUNT(*) FROM payment_orders p WHERE p.account_id = accounts.id AND p.status IN ('awaiting_verification','manual_review')) AS awaiting_count,
         (SELECT MAX(p.paid_at) FROM payment_orders p WHERE p.account_id = accounts.id AND p.status = 'paid') AS last_paid_at
         FROM accounts WHERE id = ? AND role = 'tenant'");
     $st->execute([$id]);
@@ -161,12 +168,25 @@ function admin_set_customer_suspend(int $id, bool $suspend, int $actorId): array
     $target = customer_by_id($id);
     if (!$target) return ['ok' => false, 'message' => 'Pelanggan tidak ditemukan.'];
     $status = $suspend ? 'suspended' : 'active';
-    central_db()->prepare("UPDATE accounts SET status = ? WHERE id = ?")->execute([$status, $id]);
+    if ($suspend) {
+        // Suspend mencabut sesi yang sedang berjalan dengan menaikkan
+        // versi sesi, dan menggugurkan token reset serta verifikasi
+        // yang belum dipakai. Mengaktifkan kembali tidak menghidupkan
+        // sesi lama, pelanggan masuk lagi dengan kata sandinya.
+        central_db()->prepare("UPDATE accounts SET status = ?, session_version = session_version + 1 WHERE id = ?")
+            ->execute([$status, $id]);
+        central_db()->prepare("UPDATE password_resets SET used_at = ? WHERE account_id = ? AND used_at IS NULL")
+            ->execute([time(), $id]);
+        central_db()->prepare("UPDATE email_verifications SET used_at = ? WHERE account_id = ? AND used_at IS NULL")
+            ->execute([time(), $id]);
+    } else {
+        central_db()->prepare("UPDATE accounts SET status = ? WHERE id = ?")->execute([$status, $id]);
+    }
     customer_record_event($id, $suspend ? 'suspend' : 'aktifkan', null, (string)$target['sub_until'],
-        $suspend ? 'Akun disuspend admin, login ditolak dan VPN dibekukan.' : 'Akun diaktifkan kembali oleh admin.', $actorId);
+        $suspend ? 'Akun disuspend admin, sesi dicabut, login ditolak, dan VPN dibekukan.' : 'Akun diaktifkan kembali oleh admin.', $actorId);
     audit($id, $suspend ? 'admin_suspend' : 'admin_aktifkan', "admin $actorId");
     return ['ok' => true, 'message' => $suspend
-        ? 'Akun ' . $target['business'] . ' disuspend. Login ditolak, VPN dibekukan.'
+        ? 'Akun ' . $target['business'] . ' disuspend. Sesi dicabut, login ditolak, VPN dibekukan.'
         : 'Akun ' . $target['business'] . ' aktif kembali.'];
 }
 
@@ -184,17 +204,24 @@ function admin_change_customer_plan(int $id, string $plan, int $actorId): array 
 function admin_send_customer_reset(int $id, int $actorId): array {
     $target = customer_by_id($id);
     if (!$target) return ['ok' => false, 'message' => 'Pelanggan tidak ditemukan.'];
-    $db = central_db();
-    $db->prepare("UPDATE password_resets SET used_at = ? WHERE account_id = ? AND used_at IS NULL")
-        ->execute([time(), $id]);
-    $token = bin2hex(random_bytes(32));
-    $db->prepare("INSERT INTO password_resets(account_id,token_hash,expires_at,created_at) VALUES(?,?,?,?)")
-        ->execute([$id, hash('sha256', $token), time() + 1800, date('c')]);
-    $link = public_base_url() . '/reset-kata-sandi?token=' . $token;
-    queue_email((string)$target['email'], 'Reset kata sandi Mikhmon',
-        "Halo {$target['name']},\n\nAdmin Vandiza Tech mengirim tautan ini untuk membuat kata sandi baru. Tautan berlaku 30 menit dan hanya bisa dipakai sekali.\n\n$link\n\nBila Anda tidak memintanya, abaikan email ini.\n\nVandiza Tech");
+    if (!issue_password_reset($target, true)) {
+        return ['ok' => false, 'message' => 'Tautan reset belum bisa dikirim untuk akun ini.'];
+    }
     audit($id, 'admin_kirim_reset', "admin $actorId mengirim tautan reset");
     return ['ok' => true, 'message' => 'Tautan reset kata sandi dikirim ke ' . $target['email'] . ', berlaku 30 menit.'];
+}
+
+function admin_send_customer_verification(int $id, int $actorId): array {
+    $target = customer_by_id($id);
+    if (!$target) return ['ok' => false, 'message' => 'Pelanggan tidak ditemukan.'];
+    if (!empty($target['email_verified_at'])) {
+        return ['ok' => false, 'message' => 'Email pelanggan ini sudah terverifikasi.'];
+    }
+    if (!issue_email_verification($target, 'admin')) {
+        return ['ok' => false, 'message' => 'Tautan verifikasi belum bisa dikirim untuk akun ini.'];
+    }
+    audit($id, 'admin_kirim_verifikasi', "admin $actorId mengirim tautan verifikasi email");
+    return ['ok' => true, 'message' => 'Tautan verifikasi email dikirim ke ' . $target['email'] . ', berlaku 24 jam.'];
 }
 
 function customer_fmt_date(?string $value): string {
@@ -227,7 +254,7 @@ function customer_admin_url(array $params): string {
 function admin_customers_section(array $get): string {
     $q = trim((string)($get['q'] ?? ''));
     $status = (string)($get['status'] ?? '');
-    if (!in_array($status, ['trial','aktif','berakhir_segera','kedaluwarsa','suspend','menunggu_verifikasi'], true)) $status = '';
+    if (!in_array($status, ['trial','aktif','berakhir_segera','kedaluwarsa','belum_verifikasi','suspend','menunggu_verifikasi'], true)) $status = '';
     $plan = (string)($get['plan'] ?? '');
     if (!in_array($plan, ['standar','plus'], true)) $plan = '';
     $page = max(1, (int)($get['page'] ?? 1));
@@ -240,6 +267,7 @@ function admin_customers_section(array $get): string {
         ['aktif', 'Berbayar aktif', $summary['berbayar_aktif'], 'Order lunas, masa aktif jalan'],
         ['berakhir_segera', 'Berakhir 7 hari', $summary['berakhir_7'], 'Perlu ditagih atau diingatkan'],
         ['kedaluwarsa', 'Kedaluwarsa', $summary['kedaluwarsa'], 'Akses operasional terkunci'],
+        ['belum_verifikasi', 'Belum verifikasi email', $summary['belum_verifikasi'], 'Trial belum mulai'],
         ['menunggu_verifikasi', 'Menunggu verifikasi', $summary['menunggu_verifikasi'], 'Bukti bayar menunggu dicek'],
         ['suspend', 'Suspend', $summary['suspend'], 'Login ditolak admin'],
     ];
@@ -257,6 +285,7 @@ function admin_customers_section(array $get): string {
 
     $statusOptions = ['' => 'Semua status', 'trial' => 'Trial', 'aktif' => 'Aktif berbayar',
         'berakhir_segera' => 'Berakhir segera', 'kedaluwarsa' => 'Kedaluwarsa',
+        'belum_verifikasi' => 'Belum verifikasi email',
         'suspend' => 'Suspend', 'menunggu_verifikasi' => 'Menunggu verifikasi'];
     $html .= '<form method="get" action="/admin" class="filter-grid">'
         . '<div><label>Cari usaha, nama, atau email</label><input name="q" value="' . e($q) . '" placeholder="Cari pelanggan"></div>'
@@ -339,6 +368,9 @@ function admin_customer_detail_section(array $r): string {
         . '<div><span>Login terakhir</span><strong>' . e(customer_fmt_datetime($r['last_login_at'] ?? null)) . '</strong></div>'
         . '<div><span>Bayar terakhir</span><strong>' . e(customer_fmt_datetime($r['last_paid_at'] ?? null)) . '</strong></div>'
         . '<div><span>Status akun</span><strong>' . ($suspended ? 'Suspend, login ditolak' : 'Aktif') . '</strong></div>'
+        . '<div><span>Email</span><strong>' . (!empty($r['email_verified_at'])
+            ? 'Terverifikasi ' . e(customer_fmt_datetime((string)$r['email_verified_at']))
+            : 'Belum terverifikasi, trial dan pembayaran terkunci') . '</strong></div>'
         . '</div>';
 
     $hidden = csrf_field() . '<input type="hidden" name="account_id" value="' . $id . '">'
@@ -355,11 +387,13 @@ function admin_customer_detail_section(array $r): string {
         . '<button class="btn ghost" name="action" value="paket">Simpan paket</button></form>'
         . '<form method="post" class="row" style="margin-top:12px">' . $hidden
         . '<button class="btn ghost" name="action" value="kirim_reset">Kirim tautan reset kata sandi</button>'
+        . (empty($r['email_verified_at'])
+            ? '<button class="btn ghost" name="action" value="kirim_verifikasi">Kirim tautan verifikasi email</button>' : '')
         . '<button class="btn ghost" name="action" value="kedaluwarsa">Tandai kedaluwarsa</button>'
         . ($suspended
             ? '<button class="btn" name="action" value="aktifkan">Aktifkan akun</button>'
             : '<button class="btn danger" name="action" value="suspend">Suspend akun</button>')
-        . '</form><p class="muted small">Suspend menolak login dan membekukan VPN. Data pelanggan tetap aman.</p></div>'
+        . '</form><p class="muted small">Suspend mencabut sesi berjalan, menolak login, dan membekukan VPN. Data pelanggan tetap aman.</p></div>'
         . '</div></div>';
 
     $stOrders = $db->prepare("SELECT * FROM payment_orders WHERE account_id = ? ORDER BY id DESC LIMIT 50");
@@ -369,11 +403,16 @@ function admin_customer_detail_section(array $r): string {
         . '<tr><th>Referensi</th><th>Paket dan nominal</th><th>Status</th><th>Waktu</th><th>Bukti</th></tr>';
     if (!$orders) $html .= '<tr><td colspan="5" class="muted">Belum ada order pembayaran. Pelanggan ini masih trial.</td></tr>';
     foreach ($orders as $pay) {
-        $html .= '<tr><td><strong>' . e($pay['reference']) . '</strong><br><span class="muted small">' . e(payment_provider_label((string)$pay['provider'])) . '</span></td>'
-            . '<td>' . e(plan_label((string)$pay['plan'])) . ' ' . (int)$pay['months'] . ' bulan<br>' . rupiah((int)$pay['amount']) . '</td>'
+        $html .= '<tr><td><strong>' . e($pay['reference']) . '</strong><br><span class="muted small">' . e(payment_provider_label((string)$pay['provider'])) . '</span>'
+            . (!empty($pay['payer_name']) ? '<br><span class="muted small">Nama pembayar: ' . e($pay['payer_name']) . '</span>' : '')
+            . (!empty($pay['merchant_txn_id']) ? '<br><span class="muted small">ID merchant: ' . e($pay['merchant_txn_id']) . '</span>' : '') . '</td>'
+            . '<td>' . e(plan_label((string)$pay['plan'])) . ' ' . (int)$pay['months'] . ' bulan<br><strong>' . rupiah((int)$pay['amount']) . '</strong>'
+            . (!empty($pay['unique_code']) ? '<br><span class="muted small">' . rupiah((int)($pay['base_amount'] ?? 0)) . ' + kode unik ' . rupiah((int)$pay['unique_code']) . '</span>' : '') . '</td>'
             . '<td><span class="badge">' . e(payment_status_label((string)$pay['status'])) . '</span>'
             . (!empty($pay['review_note']) ? '<br><span class="muted small">' . e($pay['review_note']) . '</span>' : '') . '</td>'
             . '<td>Dibuat ' . e(customer_fmt_datetime((string)$pay['created_at']))
+            . (!empty($pay['proof_uploaded_at']) ? '<br>Bukti ' . e(customer_fmt_datetime((string)$pay['proof_uploaded_at'])) : '')
+            . (!empty($pay['matched_paid_at']) ? '<br>Transaksi ' . e(customer_fmt_datetime((string)$pay['matched_paid_at'])) : '')
             . (!empty($pay['paid_at']) ? '<br>Lunas ' . e(customer_fmt_datetime((string)$pay['paid_at'])) : '') . '</td>'
             . '<td>' . (!empty($pay['proof_file'])
                 ? '<a class="btn ghost small" target="_blank" href="/admin/payment-file?kind=proof&reference=' . e(urlencode((string)$pay['reference'])) . '">Lihat bukti</a>'

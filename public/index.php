@@ -3,6 +3,7 @@ declare(strict_types=1);
 require dirname(__DIR__) . '/src/bootstrap.php';
 require dirname(__DIR__) . '/src/routeros.php';
 require dirname(__DIR__) . '/src/mailer.php';
+require dirname(__DIR__) . '/src/auth.php';
 require dirname(__DIR__) . '/src/payments.php';
 require dirname(__DIR__) . '/src/sync.php';
 require dirname(__DIR__) . '/src/vpn.php';
@@ -13,8 +14,7 @@ require dirname(__DIR__) . '/src/public_pages.php';
 if (file_exists(dirname(__DIR__) . '/src/voucher_themes.php')) require dirname(__DIR__) . '/src/voucher_themes.php';
 if (file_exists(dirname(__DIR__) . '/src/hotspot_themes.php')) require dirname(__DIR__) . '/src/hotspot_themes.php';
 
-$isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
-    || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https' && envv('MIKHMON_TRUST_PROXY') === '1');
+$isHttps = request_is_https();
 session_name('mikhmon_sesi');
 session_set_cookie_params(['httponly' => true, 'samesite' => 'Lax', 'secure' => $isHttps]);
 session_start();
@@ -41,16 +41,110 @@ function check_csrf(): void {
 }
 function flash(string $msg, string $kind = 'ok'): void { $_SESSION['flash'] = [$msg, $kind]; }
 function redirect(string $to): never { header('Location: ' . $to); exit; }
+function clear_account_session_keys(): void {
+    unset($_SESSION['account_id'], $_SESSION['session_version'],
+        $_SESSION['admin_step_up_account'], $_SESSION['admin_step_up_version'],
+        $_SESSION['admin_step_up_until'], $_SESSION['auth_at']);
+    admin_totp_clear_session_verified();
+}
 function account(): ?array {
     if (empty($_SESSION['account_id'])) return null;
     $st = central_db()->prepare("SELECT * FROM accounts WHERE id=?");
     $st->execute([(int)$_SESSION['account_id']]);
     $row = $st->fetch() ?: null;
-    if ($row && $row['role'] === 'tenant' && ($row['status'] ?? 'active') !== 'active') return null;
+    if (!$row) {
+        clear_account_session_keys();
+        return null;
+    }
+    // Sesi yang versinya tertinggal berarti kata sandi sudah diganti atau
+    // direset dari tempat lain. Sesi seperti itu dikeluarkan.
+    if (!isset($_SESSION['session_version'])
+        || (int)$_SESSION['session_version'] !== (int)($row['session_version'] ?? 1)) {
+        clear_account_session_keys();
+        $_SESSION['csrf'] = bin2hex(random_bytes(24));
+        return null;
+    }
+    // Akun suspend, tenant maupun admin, sesinya dicabut pada permintaan
+    // berikutnya. Suspend juga menaikkan versi sesi, ini lapisan kedua.
+    if (($row['status'] ?? 'active') !== 'active') {
+        clear_account_session_keys();
+        $_SESSION['csrf'] = bin2hex(random_bytes(24));
+        return null;
+    }
+    // Sesi admin maksimal 12 jam sejak masuk, sesudah itu masuk lagi.
+    // Sesi admin lama dari sebelum aturan ini tidak punya auth_at dan
+    // diminta masuk lagi satu kali.
+    if ($row['role'] === 'admin'
+        && (empty($_SESSION['auth_at']) || time() - (int)$_SESSION['auth_at'] > 43200)) {
+        clear_account_session_keys();
+        $_SESSION['csrf'] = bin2hex(random_bytes(24));
+        return null;
+    }
+    // Sesi admin penuh hanya sah bila faktor kedua terpenuhi untuk akun
+    // dan versi sesi ini. Sesi lama dari mode off yang bertemu mode totp,
+    // mode tidak valid, reset darurat, atau TOTP yang sudah dihapus
+    // dikeluarkan dan wajib masuk lagi dari kata sandi. Sesi terbatas
+    // aktivasi dan verifikasi tidak memakai account_id, jadi tidak
+    // pernah lolos dari sini sebagai sesi penuh.
+    if ($row['role'] === 'admin' && !admin_second_factor_satisfied($row)) {
+        clear_account_session_keys();
+        $_SESSION['csrf'] = bin2hex(random_bytes(24));
+        return null;
+    }
     return $row;
 }
+function start_account_session(array $acc): void {
+    session_regenerate_id(true);
+    $_SESSION['csrf'] = bin2hex(random_bytes(24));
+    $_SESSION['created_at'] = time();
+    $_SESSION['last_seen'] = time();
+    $_SESSION['account_id'] = (int)$acc['id'];
+    $_SESSION['session_version'] = (int)($acc['session_version'] ?? 1);
+    $_SESSION['auth_at'] = time();
+    unset($_SESSION['admin_step_up_account'], $_SESSION['admin_step_up_version'],
+        $_SESSION['admin_step_up_until']);
+    admin_pending_session_clear();
+    admin_totp_clear_session_verified();
+}
+function promote_admin_full_session(array $acc, ?int $totpVerifiedAt = null,
+        ?int $authAt = null): void {
+    start_account_session($acc);
+    if ($authAt !== null && $authAt > time() - 43200) {
+        $_SESSION['auth_at'] = $authAt;
+    }
+    if (admin_access_mode() === 'totp') {
+        admin_totp_mark_session_verified($acc, $totpVerifiedAt ?? time());
+    }
+    central_db()->prepare("UPDATE accounts SET last_login_at=? WHERE id=?")
+        ->execute([date('c'), (int)$acc['id']]);
+}
+function admin_no_store_headers(): void {
+    header('Referrer-Policy: no-referrer');
+    header('Cache-Control: no-store');
+}
+function require_admin_full(): array {
+    if (!admin_second_factor_ready()) {
+        http_response_code(503);
+        exit('Panel admin ditutup. MIKHMON_ADMIN_ACCESS_MODE tidak valid. '
+            . 'Isi totp untuk mode normal, atau off hanya untuk darurat '
+            . 'dari environment server, lalu deploy ulang.');
+    }
+    $acc = account();
+    if (!$acc) {
+        $pending = admin_pending_session();
+        if ($pending) redirect(admin_pending_redirect_path($pending[1]));
+        redirect('/masuk');
+    }
+    if ($acc['role'] !== 'admin') {
+        http_response_code(403);
+        exit('Halaman ini khusus admin Vandiza.');
+    }
+    return $acc;
+}
 function subscription_active(array $acc): bool {
-    return $acc['role'] === 'admin' || strtotime($acc['sub_until']) >= strtotime(date('Y-m-d'));
+    return $acc['role'] === 'admin'
+        || (account_email_verified($acc)
+            && strtotime((string)$acc['sub_until']) >= strtotime(date('Y-m-d')));
 }
 function nav_icon(string $href): string {
     $paths = [
@@ -87,7 +181,7 @@ function layout(string $title, string $body, ?array $acc = null, string $active 
         $flash = '<div class="alert ' . e($k) . '">' . e($m) . '</div>';
     }
     $nav = '';
-    if ($acc && $acc['role'] === 'tenant') {
+    if ($acc && $acc['role'] === 'tenant' && account_email_verified($acc)) {
         $groups = [
             'Operasional' => ['/app' => 'Dashboard', '/app/active' => 'Hotspot Active',
                 '/app/host' => 'Host', '/app/traffic' => 'Traffic'],
@@ -146,14 +240,40 @@ function layout(string $title, string $body, ?array $acc = null, string $active 
         . '<div class="spacer"></div>' . $authLinks . '</header>'
         . $main . $footer . '</body></html>';
 }
+function admin_step_up_section(array $acc, string $back = '', int $accountId = 0): string {
+    if (admin_step_up_fresh($acc)) {
+        return '<div class="alert ok">Konfirmasi kata sandi admin aktif sampai '
+            . e(date('H:i', (int)$_SESSION['admin_step_up_until'])) . ' WIB. '
+            . 'Aksi sensitif terbuka pada jendela ini. Rotasi god tetap meminta kata sandi segar'
+            . (admin_access_mode() === 'totp' ? ' dan kode TOTP segar' : '') . '.</div>';
+    }
+    return '<div class="card"><h2>Konfirmasi kata sandi admin</h2>'
+        . '<p class="muted">Aksi sensitif seperti menyetujui pembayaran, mengubah langganan, '
+        . 'suspend, dan mengubah VPN pelanggan hanya bisa dilakukan sesudah konfirmasi kata sandi. '
+        . 'Konfirmasi berlaku ' . (int)(admin_step_up_ttl_seconds() / 60) . ' menit untuk sesi ini.</p>'
+        . '<form method="post" class="row">' . csrf_field()
+        . ($back === 'detail' && $accountId > 0
+            ? '<input type="hidden" name="back" value="detail">'
+                . '<input type="hidden" name="account_id" value="' . $accountId . '">' : '')
+        . '<input type="password" name="admin_password" required autocomplete="current-password" '
+        . 'placeholder="Kata sandi admin" style="min-width:260px">'
+        . '<button class="btn" name="action" value="admin_step_up">Konfirmasi</button></form></div>';
+}
 function require_login(): array {
     $acc = account();
     if (!$acc) redirect('/masuk');
     return $acc;
 }
 function require_tenant(bool $allowExpired = false): array {
+    global $path;
     $acc = require_login();
     if ($acc['role'] === 'admin') redirect('/admin');
+    // Akun belum terverifikasi hanya boleh membuka halaman akun dan
+    // bantuan. Trial, router, VPN, dan pembayaran tetap terkunci.
+    if (!account_email_verified($acc)
+        && !in_array($path, ['/app/akun', '/app/bantuan'], true)) {
+        redirect('/verifikasi-email');
+    }
     if (!$allowExpired && !subscription_active($acc)) redirect('/app/langganan');
     return $acc;
 }
@@ -190,13 +310,13 @@ if ($path === '/' && in_array($method, ['GET','HEAD'], true)) {
         . '<p>Mikhmon online untuk operator RT RW Net dan usaha hotspot. Setiap pelanggan punya akses dan data sendiri, '
         . 'tema voucher dan halaman login bisa dipilih, tampilan terang dan gelap tersedia.</p>'
         . '<p class="row"><a class="btn" href="/daftar">Coba gratis 7 hari</a> <a class="btn ghost" href="/panduan">Baca panduan mulai</a></p>'
-        . '<p class="small muted">Masa coba mencakup satu router. Uji router nyata Anda selama masa coba sebelum membayar.</p></section>'
+        . '<p class="small muted">Masa coba mencakup satu router dan mulai sesudah email terverifikasi. Uji router nyata Anda selama masa coba sebelum membayar.</p></section>'
         . '<div class="grid">'
         . '<div class="card"><h2>Standar</h2><div class="price">Rp10.000<span class="small muted"> per bulan</span></div>'
         . '<p class="muted">Satu router, voucher dan user hotspot, laporan penjualan, tema voucher dan login hotspot, VPN router untuk API.</p></div>'
         . '<div class="card"><h2>Plus Remote</h2><div class="price">Rp15.000<span class="small muted"> per bulan</span></div>'
         . '<p class="muted">Semua fitur Standar, ditambah akses owner untuk membuka Winbox router Anda sendiri melalui VPN Remote.</p></div>'
-        . '<div class="card"><h2>Pembayaran jelas</h2><p class="muted">Kode QRIS diterbitkan admin dan berlaku 20 menit. Wajib unggah bukti bayar, lalu masa aktif bertambah sesudah pembayaran terverifikasi.</p></div>'
+        . '<div class="card"><h2>Pembayaran jelas</h2><p class="muted">Bayar lewat kode QRIS dengan total persis seperti pada order Anda, jangan dibulatkan karena tiga digit terakhir adalah penanda order. Wajib isi nama pembayar dan unggah bukti bayar, lalu masa aktif bertambah sesudah pembayaran terverifikasi.</p></div>'
         . '<div class="card"><h2>Bantuan pada jam layanan</h2><p class="muted">Verifikasi pembayaran dan bantuan tersedia pukul 08.00 sampai 21.00 WIB melalui support@vandiza.com.</p></div>'
         . '</div>'
         . '<div class="card"><h2>Data terpisah per pelanggan</h2><p class="muted">Data tiap pelanggan disimpan pada database tersendiri. '
@@ -214,45 +334,64 @@ if (in_array($method, ['GET','HEAD'], true) && ($publicPage = public_page($path)
 if ($path === '/daftar') {
     if ($method === 'POST') {
         check_csrf();
-        $ipKey = 'daftar:' . ($_SERVER['REMOTE_ADDR'] ?? '');
-        $stR = central_db()->prepare("SELECT COUNT(*) c FROM login_attempts WHERE email=? AND at>?");
-        $stR->execute([$ipKey, time() - 3600]);
-        if ((int)$stR->fetch()['c'] >= 5) { flash('Pendaftaran dari alamat ini sedang dibatasi. Coba lagi nanti.', 'err'); redirect('/daftar'); }
-        central_db()->prepare("INSERT INTO login_attempts(email,ip,at) VALUES(?,?,?)")->execute([$ipKey, $_SERVER['REMOTE_ADDR'] ?? '', time()]);
+        $ip = client_ip();
+        if (!rate_limit_allow([['daftar:ip:' . hash('sha256', $ip), 5, 3600]])) {
+            flash('Pendaftaran dari alamat ini sedang dibatasi. Coba lagi nanti.', 'err'); redirect('/daftar');
+        }
         $name = trim((string)($_POST['name'] ?? ''));
         $business = trim((string)($_POST['business'] ?? ''));
         $email = strtolower(trim((string)($_POST['email'] ?? '')));
         $pass = (string)($_POST['password'] ?? '');
         $plan = ($_POST['plan'] ?? 'standar') === 'plus' ? 'plus' : 'standar';
-        if (mb_strlen($name) < 2 || mb_strlen($business) < 2 || !filter_var($email, FILTER_VALIDATE_EMAIL) || mb_strlen($pass) < 8) {
-            flash('Periksa kembali isian. Kata sandi minimal 8 karakter.', 'err'); redirect('/daftar');
+        if (mb_strlen($name) < 2 || mb_strlen($business) < 2 || !filter_var($email, FILTER_VALIDATE_EMAIL) || mb_strlen($pass) < 10) {
+            flash('Periksa kembali isian. Kata sandi minimal 10 karakter.', 'err'); redirect('/daftar');
         }
         $db = central_db();
-        $st = $db->prepare("SELECT id FROM accounts WHERE email=?"); $st->execute([$email]);
-        if ($st->fetch()) { flash('Pendaftaran belum bisa diproses. Bila email ini sudah punya akun, silakan masuk atau reset kata sandi.', 'err'); redirect('/daftar'); }
-        $db->prepare("INSERT INTO accounts(name,business,email,pass_hash,role,plan,sub_until,created_at,status,trial_started_at) VALUES(?,?,?,?,?,?,?,?,?,?)")
-            ->execute([$name, $business, $email, password_hash($pass, PASSWORD_DEFAULT), 'tenant', $plan,
-                date('Y-m-d', strtotime('+7 days')), date('c'), 'active', date('c')]);
+        $existing = account_by_email($email);
+        if ($existing) {
+            // Respons sama persis dengan pendaftaran baru agar email yang
+            // sudah terdaftar tidak bisa ditebak. Pemilik email diberi
+            // tahu lewat email, tidak ada akun baru dan tidak ada sesi.
+            notify_duplicate_registration($existing, $ip);
+            flash('Periksa kotak masuk email Anda. Bila pendaftaran bisa diproses, tautan verifikasi sudah dikirim dan berlaku 24 jam.');
+            redirect('/verifikasi-email');
+        }
+        // Masa coba belum berjalan. sub_until diisi kemarin sebagai penanda
+        // belum aktif, trial_started_at kosong, dan keduanya baru diisi
+        // saat email terverifikasi.
+        try {
+            $db->prepare("INSERT INTO accounts(name,business,email,pass_hash,role,plan,sub_until,created_at,status) VALUES(?,?,?,?,?,?,?,?,?)")
+                ->execute([$name, $business, $email, password_hash($pass, PASSWORD_DEFAULT), 'tenant', $plan,
+                    date('Y-m-d', strtotime('-1 day')), date('c'), 'active']);
+        } catch (PDOException $ex) {
+            // Dua pendaftaran bersamaan dengan email sama, yang kalah
+            // menerima respons yang sama seperti pendaftaran duplikat.
+            $existing = account_by_email($email);
+            if (!$existing) throw $ex;
+            notify_duplicate_registration($existing, $ip);
+            flash('Periksa kotak masuk email Anda. Bila pendaftaran bisa diproses, tautan verifikasi sudah dikirim dan berlaku 24 jam.');
+            redirect('/verifikasi-email');
+        }
         $id = (int)$db->lastInsertId();
         $tdb = tenant_db($id);
         setting_set($tdb, 'brand_name', $business);
         setting_set($tdb, 'voucher_theme', 'klasik-rapi');
         setting_set($tdb, 'hotspot_theme', 'terang-bersih');
-        audit($id, 'daftar', $plan);
-        session_regenerate_id(true);
-        $_SESSION['csrf'] = bin2hex(random_bytes(24));
-        $_SESSION['created_at'] = time();
-        $_SESSION['account_id'] = $id;
-        flash('Selamat datang. Masa coba gratis 7 hari sudah aktif.');
-        redirect('/app');
+        audit($id, 'daftar', $plan . ' menunggu verifikasi email');
+        $account = account_by_id_auth($id);
+        issue_email_verification($account, 'daftar');
+        start_account_session($account);
+        flash('Periksa kotak masuk email Anda. Bila pendaftaran bisa diproses, tautan verifikasi sudah dikirim dan berlaku 24 jam.');
+        redirect('/verifikasi-email');
     }
     $body = '<div class="card form-narrow"><h1>Daftar Mikhmon Online</h1>'
-        . '<p class="muted">Gratis 7 hari untuk satu router, tanpa kartu kredit. Setelah masa coba, Standar Rp10.000 per bulan dan Plus Remote Rp15.000 per bulan.</p>'
+        . '<p class="muted">Gratis 7 hari untuk satu router, tanpa kartu kredit. Masa coba mulai sesudah email Anda terverifikasi. Setelah masa coba, Standar Rp10.000 per bulan dan Plus Remote Rp15.000 per bulan.</p>'
         . '<form method="post">' . csrf_field()
         . '<label>Nama Anda</label><input name="name" required maxlength="80" autocomplete="name">'
         . '<label>Nama usaha atau jaringan</label><input name="business" required maxlength="80">'
-        . '<label>Email</label><input name="email" type="email" required autocomplete="email">'
-        . '<label>Kata sandi</label><input name="password" type="password" required minlength="8" autocomplete="new-password">'
+        . '<label>Email aktif</label><input name="email" type="email" required autocomplete="email">'
+        . '<p class="small muted">Tautan verifikasi dikirim ke email ini. Trial, router nyata, VPN, dan pembayaran baru terbuka sesudah email terverifikasi.</p>'
+        . '<label>Kata sandi</label><input name="password" type="password" required minlength="10" autocomplete="new-password">'
         . '<label>Paket</label><select name="plan"><option value="standar">Standar, Rp10.000 per bulan</option>'
         . '<option value="plus">Plus Remote, Rp15.000 per bulan</option></select>'
         . '<p><button class="btn" type="submit">Buat akun saya</button></p></form>'
@@ -273,7 +412,7 @@ if ($path === '/masuk') {
         $st->execute([$email, $since]);
         $ipCount = (int)$st->fetch()['c'];
         $stIp = $db->prepare("SELECT COUNT(*) c FROM login_attempts WHERE ip=? AND at>?");
-        $stIp->execute([$_SERVER['REMOTE_ADDR'] ?? '', $since]);
+        $stIp->execute([client_ip(), $since]);
         if ($ipCount >= 5 || (int)$stIp->fetch()['c'] >= 20) {
             flash('Terlalu banyak percobaan masuk. Tunggu 15 menit lalu coba lagi.', 'err'); redirect('/masuk');
         }
@@ -282,18 +421,48 @@ if ($path === '/masuk') {
         $hash = $acc['pass_hash'] ?? '$2y$10$usesomesillystringfore7hnbRJHxXVLeakoG8K30oukPsA.ztMG';
         if (!$acc || !password_verify($pass, $hash) || ($acc['status'] ?? 'active') !== 'active') {
             $db->prepare("INSERT INTO login_attempts(email,ip,at) VALUES(?,?,?)")
-                ->execute([$email, $_SERVER['REMOTE_ADDR'] ?? '', time()]);
+                ->execute([$email, client_ip(), time()]);
             audit($acc['id'] ?? null, 'login_gagal', $email);
             flash('Email atau kata sandi salah.', 'err'); redirect('/masuk');
         }
         $db->prepare("DELETE FROM login_attempts WHERE email=?")->execute([$email]);
-        session_regenerate_id(true);
-        $_SESSION['csrf'] = bin2hex(random_bytes(24));
-        $_SESSION['created_at'] = time();
-        $_SESSION['account_id'] = (int)$acc['id'];
+        if ($acc['role'] === 'admin') {
+            $mode = admin_access_mode();
+            if ($mode === 'totp') {
+                // Kata sandi benar belum membuka panel. Admin yang TOTP
+                // nya belum aktif masuk sesi terbatas aktivasi, admin
+                // yang sudah aktif masuk sesi terbatas verifikasi 5
+                // menit. Sesi penuh baru dibuat sesudah faktor kedua
+                // terbukti.
+                audit((int)$acc['id'], 'admin_login_kata_sandi', 'ip ' . client_ip());
+                if (admin_totp_is_active((int)$acc['id'])) {
+                    admin_pending_session_start($acc, 'verify',
+                        admin_totp_verify_session_ttl_seconds());
+                    redirect('/admin/verifikasi-totp');
+                }
+                admin_pending_session_start($acc, 'setup',
+                    admin_totp_setup_session_ttl_seconds(), 'awal');
+                redirect('/admin/aktivasi-totp');
+            }
+            if ($mode !== 'off') {
+                audit((int)$acc['id'], 'admin_totp_login_gagal',
+                    'mode akses tidak valid ip ' . client_ip());
+                flash('Panel admin ditutup. Mode faktor kedua admin tidak valid pada environment server.', 'err');
+                redirect('/masuk');
+            }
+            start_account_session($acc);
+            central_db()->prepare("UPDATE accounts SET last_login_at=? WHERE id=?")->execute([date('c'), (int)$acc['id']]);
+            audit((int)$acc['id'], 'login');
+            redirect('/admin');
+        }
+        start_account_session($acc);
         central_db()->prepare("UPDATE accounts SET last_login_at=? WHERE id=?")->execute([date('c'), (int)$acc['id']]);
         audit((int)$acc['id'], 'login');
-        redirect($acc['role'] === 'admin' ? '/admin' : '/app');
+        redirect(account_email_verified($acc) ? '/app' : '/verifikasi-email');
+    }
+    $pendingMasuk = admin_pending_session();
+    if ($pendingMasuk && !account()) {
+        redirect(admin_pending_redirect_path($pendingMasuk[1]));
     }
     $body = '<div class="card form-narrow"><h1>Masuk</h1>'
         . '<form method="post">' . csrf_field()
@@ -307,36 +476,257 @@ if ($path === '/masuk') {
 }
 
 
+
+// ---------- Faktor kedua admin TOTP ----------
+if ($path === '/admin/aktivasi-totp') {
+    admin_no_store_headers();
+    $pending = admin_pending_session();
+    if (!$pending || $pending[1] !== 'setup') {
+        if (account()) redirect('/admin');
+        redirect('/masuk');
+    }
+    [$acc, , $reason] = $pending;
+    if ($method === 'POST') {
+        check_csrf();
+        $action = (string)($_POST['action'] ?? 'konfirmasi');
+        if ($action === 'secret_baru') {
+            $baru = admin_totp_begin_pending($acc, true);
+            flash($baru['ok']
+                ? 'Secret TOTP baru dibuat. Pindai QR baru ini, QR lama tidak berlaku.'
+                : $baru['message'], $baru['ok'] ? 'ok' : 'err');
+            redirect('/admin/aktivasi-totp');
+        }
+        $hasil = admin_totp_confirm_pending($acc, (string)($_POST['code'] ?? ''));
+        if (!$hasil['ok']) {
+            flash($hasil['message'], 'err');
+            redirect('/admin/aktivasi-totp');
+        }
+        // Recovery codes hanya tampil sekali pada halaman berikutnya.
+        // Selama menunggu pengakuan sudah disimpan, isinya disimpan
+        // terenkripsi pada sesi server, bukan polos, dan panel belum
+        // terbuka.
+        $authAt = (int)($_SESSION['admin_pending_auth_at'] ?? time());
+        admin_pending_session_start($acc, 'recovery_ack',
+            admin_recovery_ack_session_ttl_seconds(), 'aktivasi', $authAt, time());
+        $_SESSION['admin_recovery_codes_enc'] = encrypt_secret(
+            json_encode($hasil['recovery_codes'], JSON_UNESCAPED_SLASHES));
+        flash('TOTP admin aktif. Simpan recovery codes berikut sekarang.');
+        redirect('/admin/recovery-codes');
+    }
+    $pendingSecret = admin_totp_begin_pending($acc);
+    if (!$pendingSecret['ok']) {
+        $body = '<div class="card form-narrow"><h1>Aktivasi TOTP admin</h1>'
+            . '<p class="muted">' . e($pendingSecret['message']) . '</p>'
+            . '<form method="post" action="/keluar">' . csrf_field()
+            . '<button class="btn ghost">Keluar</button></form></div>';
+        layout('Aktivasi TOTP admin', $body, $acc);
+        exit;
+    }
+    $secretGrouped = trim(chunk_split($pendingSecret['secret_base32'], 4, ' '));
+    $intro = $reason === 'recovery'
+        ? 'Recovery code diterima. Demi keamanan, aktivasi TOTP baru wajib selesai sebelum panel dibuka. '
+            . 'Secret dan recovery codes lama digugurkan sesudah aktivasi baru ini terkonfirmasi.'
+        : 'Kata sandi benar. Sebelum panel dibuka, aktifkan TOTP untuk akun admin ini.';
+    $body = '<div class="card form-narrow"><h1>Aktivasi TOTP admin</h1>'
+        . '<p class="muted">' . e($intro) . '</p>'
+        . '<p class="muted">Pindai QR ini dengan aplikasi authenticator, lalu masukkan kode 6 digit dari aplikasi. '
+        . 'Secret berlaku sampai ' . e(date('H:i', $pendingSecret['expires_at'])) . ' WIB. '
+        . 'Jangan kirim QR atau secret ini lewat chat dan jangan simpan tangkapan layarnya di tempat umum.</p>'
+        . '<p style="text-align:center">' . qr_svg($pendingSecret['otpauth_uri'], 220) . '</p>'
+        . '<label>Secret manual bila QR tidak bisa dipindai</label>'
+        . '<input value="' . e($secretGrouped) . '" readonly autocomplete="off" spellcheck="false">'
+        . '<form method="post">' . csrf_field()
+        . '<label>Kode TOTP 6 digit</label>'
+        . '<input name="code" required inputmode="numeric" autocomplete="one-time-code" '
+        . 'pattern="[0-9]{6}" maxlength="6" placeholder="123456">'
+        . '<p><button class="btn" type="submit">Aktifkan TOTP</button></p></form>'
+        . '<form method="post">' . csrf_field()
+        . '<input type="hidden" name="action" value="secret_baru">'
+        . '<p><button class="btn ghost small" type="submit">Buat secret baru</button></p></form>'
+        . '<form method="post" action="/keluar">' . csrf_field()
+        . '<button class="btn ghost small">Keluar</button></form></div>';
+    layout('Aktivasi TOTP admin', $body, $acc);
+    exit;
+}
+
+if ($path === '/admin/verifikasi-totp') {
+    admin_no_store_headers();
+    $pending = admin_pending_session();
+    if (!$pending || $pending[1] !== 'verify') {
+        if (account()) redirect('/admin');
+        redirect('/masuk');
+    }
+    [$acc] = $pending;
+    if ($method === 'POST') {
+        check_csrf();
+        $hasil = admin_totp_login_verify($acc, (string)($_POST['code'] ?? ''));
+        if (!$hasil['ok']) {
+            flash($hasil['message'], 'err');
+            redirect('/admin/verifikasi-totp');
+        }
+        if ($hasil['kind'] === 'recovery') {
+            $authAt = (int)($_SESSION['admin_pending_auth_at'] ?? time());
+            admin_pending_session_start($acc, 'setup',
+                admin_totp_setup_session_ttl_seconds(), 'recovery', $authAt);
+            flash('Recovery code diterima dan sudah hangus. Aktifkan TOTP baru sebelum panel dibuka.');
+            redirect('/admin/aktivasi-totp');
+        }
+        $authAt = (int)($_SESSION['admin_pending_auth_at'] ?? time());
+        promote_admin_full_session($acc, time(), $authAt);
+        audit((int)$acc['id'], 'login');
+        redirect('/admin');
+    }
+    $body = '<div class="card form-narrow"><h1>Verifikasi TOTP admin</h1>'
+        . '<p class="muted">Kata sandi benar. Masukkan kode 6 digit dari aplikasi authenticator. '
+        . 'Halaman ini berlaku 5 menit sejak kata sandi dimasukkan.</p>'
+        . '<form method="post">' . csrf_field()
+        . '<label>Kode TOTP atau recovery code</label>'
+        . '<input name="code" required autocomplete="one-time-code" spellcheck="false" '
+        . 'placeholder="123456 atau XXXX-XXXX-XXXX">'
+        . '<p class="small muted">Recovery code hanya bisa dipakai sekali. Sesudah recovery code diterima, '
+        . 'aktivasi TOTP baru wajib selesai sebelum panel dibuka.</p>'
+        . '<p><button class="btn" type="submit">Verifikasi</button></p></form>'
+        . '<form method="post" action="/keluar">' . csrf_field()
+        . '<button class="btn ghost small">Keluar</button></form></div>';
+    layout('Verifikasi TOTP admin', $body, $acc);
+    exit;
+}
+
+if ($path === '/admin/recovery-codes') {
+    admin_no_store_headers();
+    $pending = admin_pending_session();
+    if (!$pending || $pending[1] !== 'recovery_ack') {
+        if (account()) redirect('/admin');
+        redirect('/masuk');
+    }
+    [$acc] = $pending;
+    $codesJson = decrypt_secret((string)($_SESSION['admin_recovery_codes_enc'] ?? ''));
+    $codes = json_decode($codesJson, true);
+    if (!is_array($codes) || count($codes) !== 10) {
+        admin_pending_session_clear();
+        flash('Recovery codes tidak bisa ditampilkan lagi. Masuk lagi, lalu regenerasi recovery codes dari panel bila perlu.', 'err');
+        redirect('/masuk');
+    }
+    if ($method === 'POST') {
+        check_csrf();
+        if (($_POST['sudah_disimpan'] ?? '') !== '1') {
+            flash('Centang pengakuan sudah menyimpan recovery codes dulu.', 'err');
+            redirect('/admin/recovery-codes');
+        }
+        $authAt = (int)($_SESSION['admin_pending_auth_at'] ?? time());
+        $verifiedAt = (int)($_SESSION['admin_pending_totp_verified_at'] ?? time());
+        promote_admin_full_session($acc, $verifiedAt, $authAt);
+        audit((int)$acc['id'], 'login');
+        flash('Recovery codes tersimpan. Panel admin terbuka.');
+        redirect('/admin');
+    }
+    $list = '';
+    foreach ($codes as $code) {
+        $list .= '<li><code>' . e($code) . '</code></li>';
+    }
+    $body = '<div class="card form-narrow"><h1>Simpan recovery codes</h1>'
+        . '<p class="muted">Sepuluh kode ini hanya ditampilkan sekali dan tidak bisa dilihat lagi. '
+        . 'Simpan di password manager atau tempat aman lain yang terpisah dari kata sandi admin. '
+        . 'Setiap kode hanya bisa dipakai sekali, dan pemakaiannya mewajibkan aktivasi TOTP baru. '
+        . 'Jangan kirim kode ini lewat chat.</p>'
+        . '<ol>' . $list . '</ol>'
+        . '<form method="post">' . csrf_field()
+        . '<label class="row"><input type="checkbox" name="sudah_disimpan" value="1" required> '
+        . 'Saya sudah menyimpan recovery codes ini di tempat aman.</label>'
+        . '<p><button class="btn" type="submit">Sudah disimpan, buka panel</button></p></form></div>';
+    layout('Recovery codes admin', $body, $acc);
+    exit;
+}
+
+
+if ($path === '/verifikasi-email') {
+    header('Referrer-Policy: no-referrer');
+    header('Cache-Control: no-store');
+    $acc = account();
+    $sessionVerified = $acc && account_email_verified($acc);
+    if ($method === 'POST') {
+        check_csrf();
+        $action = (string)($_POST['action'] ?? '');
+        $ip = client_ip();
+        if ($action === 'konfirmasi') {
+            if (!auth_rate_allow([['verif-konfirmasi-ip:' . $ip, 20, 3600]])) {
+                flash('Terlalu banyak percobaan verifikasi. Tunggu sebentar lalu coba lagi.', 'err');
+                redirect('/verifikasi-email');
+            }
+            $result = consume_email_verification((string)($_POST['token'] ?? ''));
+            if (!$result['ok']) {
+                flash($result['message'] . ' Minta tautan baru di bawah ini.', 'err');
+                redirect('/verifikasi-email');
+            }
+            flash($result['message']);
+            if ($acc && (int)$acc['id'] === (int)$result['account_id']) {
+                $fresh = account_by_id_auth((int)$acc['id']);
+                start_account_session($fresh);
+                redirect('/app');
+            }
+            if ($acc) {
+                // Token milik akun lain, sesi sekarang dikeluarkan agar
+                // tidak tercampur dengan akun yang baru terverifikasi.
+                $_SESSION = [];
+                session_regenerate_id(true);
+                $_SESSION['csrf'] = bin2hex(random_bytes(24));
+                $_SESSION['created_at'] = time();
+                flash($result['message']);
+            }
+            redirect('/masuk');
+        }
+        // Kirim ulang selalu dijawab sama, terdaftar atau tidak, sudah
+        // terverifikasi atau belum, kena batas laju atau tidak.
+        $email = $acc ? (string)$acc['email'] : strtolower(trim((string)($_POST['email'] ?? '')));
+        if (filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            request_email_verification_resend($email, $ip);
+        }
+        flash('Bila email terdaftar dan belum terverifikasi, tautan verifikasi baru sudah dikirim. Periksa kotak masuk dan folder spam.');
+        redirect('/verifikasi-email');
+    }
+    $token = (string)($_GET['token'] ?? '');
+    $body = '<div class="card form-narrow"><h1>Verifikasi email Anda</h1>'
+        . '<p class="muted">Masa coba gratis 7 hari mulai sesudah email terverifikasi. '
+        . 'Sebelum itu, trial penuh, router nyata, VPN, dan pembayaran masih terkunci agar akun tidak disalahgunakan.</p>'
+        . ($sessionVerified
+            ? '<p>Email sesi yang sedang masuk, <strong>' . e($acc['email']) . '</strong>, sudah terverifikasi. '
+                . 'Formulir di bawah hanya untuk memverifikasi akun lain dari tautan emailnya, dan sesi sekarang akan dikeluarkan sesudahnya.</p>'
+            : ($acc ? '<p>Kami mengirim tautan verifikasi ke <strong>' . e($acc['email']) . '</strong>. '
+                . 'Buka tautan itu dari email Anda, lalu tekan tombol verifikasi pada halaman yang terbuka.</p>' : ''))
+        . '<form method="post">' . csrf_field()
+        . '<input type="hidden" name="action" value="konfirmasi">'
+        . '<label>Kode verifikasi dari tautan email</label>'
+        . '<input name="token" value="' . e($token) . '" autocomplete="off" spellcheck="false" placeholder="Terisi otomatis dari tautan email">'
+        . '<p><button class="btn" type="submit">Verifikasi email saya</button></p></form>'
+        . '<h2>Belum menerima email?</h2>'
+        . '<p class="muted">Periksa folder spam. Tautan berlaku 24 jam dan hanya bisa dipakai sekali. '
+        . 'Meminta tautan baru akan menggugurkan tautan lama.</p>'
+        . ($sessionVerified ? '' : '<form method="post">' . csrf_field()
+        . '<input type="hidden" name="action" value="kirim_ulang">'
+        . ($acc ? '' : '<label>Email akun</label><input name="email" type="email" required autocomplete="email">')
+        . '<p><button class="btn ghost" type="submit">Kirim ulang tautan verifikasi</button></p></form>')
+        . '<p class="small muted">Email Anda didaftarkan orang lain atau lupa kata sandi? '
+        . '<a href="/lupa-kata-sandi">Reset kata sandi lewat email Anda</a>, reset yang berhasil juga memverifikasi email.</p>'
+        . ($acc ? '<p class="small muted"><a href="/app/bantuan">Bantuan</a> · <a href="/app/akun">Akun saya</a></p>'
+                : '<p class="small muted">Sudah terverifikasi? <a href="/masuk">Masuk di sini</a></p>')
+        . '</div>';
+    layout('Verifikasi email', $body, $acc);
+    exit;
+}
+
 if ($path === '/lupa-kata-sandi') {
     if ($method === 'POST') {
         check_csrf();
         $email = strtolower(trim((string)($_POST['email'] ?? '')));
-        $ip = $_SERVER['REMOTE_ADDR'] ?? '';
-        $key = 'reset:' . $ip;
-        $st = central_db()->prepare("SELECT COUNT(*) c FROM login_attempts WHERE email=? AND at>?");
-        $st->execute([$key, time() - 3600]);
-        if ((int)$st->fetch()['c'] < 5) {
-            central_db()->prepare("INSERT INTO login_attempts(email,ip,at) VALUES(?,?,?)")->execute([$key, $ip, time()]);
-            $st = central_db()->prepare("SELECT * FROM accounts WHERE email=? AND status='active'");
-            $st->execute([$email]);
-            $acc = $st->fetch();
-            if ($acc) {
-                central_db()->prepare("UPDATE password_resets SET used_at=? WHERE account_id=? AND used_at IS NULL")
-                    ->execute([time(), (int)$acc['id']]);
-                $token = bin2hex(random_bytes(32));
-                central_db()->prepare("INSERT INTO password_resets(account_id,token_hash,expires_at,created_at) VALUES(?,?,?,?)")
-                    ->execute([(int)$acc['id'], hash('sha256', $token), time() + 1800, date('c')]);
-                $link = public_base_url() . '/reset-kata-sandi?token=' . $token;
-                queue_email($email, 'Reset kata sandi Mikhmon',
-                    "Halo {$acc['name']},\n\nBuka tautan ini untuk membuat kata sandi baru. Tautan berlaku 30 menit dan hanya bisa dipakai sekali.\n\n$link\n\nBila Anda tidak meminta reset, abaikan email ini.\n\nVandiza Tech");
-                audit((int)$acc['id'], 'password_reset_request');
-            }
+        $ip = client_ip();
+        if (filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            request_password_reset($email, $ip);
         }
         flash('Bila email terdaftar, tautan reset sudah dikirim. Periksa kotak masuk dan folder spam.');
         redirect('/lupa-kata-sandi');
     }
     $body = '<div class="card form-narrow"><h1>Lupa kata sandi</h1>'
-        . '<p class="muted">Masukkan email akun. Bila terdaftar, kami kirim tautan reset yang berlaku 30 menit.</p>'
+        . '<p class="muted">Masukkan email akun. Bila terdaftar, kami kirim tautan reset yang berlaku 30 menit dan hanya bisa dipakai sekali.</p>'
         . '<form method="post">' . csrf_field()
         . '<label>Email</label><input name="email" type="email" required autocomplete="email">'
         . '<p><button class="btn" type="submit">Kirim tautan reset</button></p></form>'
@@ -347,38 +737,39 @@ if ($path === '/lupa-kata-sandi') {
 
 if ($path === '/reset-kata-sandi') {
     header('Referrer-Policy: no-referrer');
+    header('Cache-Control: no-store');
     $token = (string)($_GET['token'] ?? $_POST['token'] ?? '');
     if ($method === 'POST') {
         check_csrf();
+        $ip = client_ip();
+        if (!auth_rate_allow([['reset-konfirmasi-ip:' . $ip, 20, 3600]])) {
+            flash('Terlalu banyak percobaan reset. Tunggu sebentar lalu minta tautan baru.', 'err');
+            redirect('/lupa-kata-sandi');
+        }
         $pass = (string)($_POST['password'] ?? '');
         $confirm = (string)($_POST['password_confirm'] ?? '');
         if (mb_strlen($pass) < 10 || $pass !== $confirm) {
             flash('Kata sandi baru minimal 10 karakter dan harus sama pada kedua kolom.', 'err');
-            redirect('/reset-kata-sandi?token=' . urlencode($token));
+            redirect('/reset-kata-sandi' . (preg_match('/^[a-f0-9]{64}$/', $token) ? '#token=' . $token : ''));
         }
-        $db = central_db();
-        $db->beginTransaction();
-        $st = $db->prepare("SELECT * FROM password_resets WHERE token_hash=? AND used_at IS NULL AND expires_at>?");
-        $st->execute([hash('sha256', $token), time()]);
-        $reset = $st->fetch();
-        if (!$reset) {
-            $db->rollBack();
-            flash('Tautan reset tidak berlaku atau sudah dipakai. Minta tautan baru.', 'err');
+        $result = consume_password_reset($token, $pass);
+        if (!$result['ok']) {
+            flash($result['message'], 'err');
             redirect('/lupa-kata-sandi');
         }
-        $db->prepare("UPDATE accounts SET pass_hash=?, password_changed_at=? WHERE id=?")
-            ->execute([password_hash($pass, PASSWORD_DEFAULT), date('c'), (int)$reset['account_id']]);
-        $db->prepare("UPDATE password_resets SET used_at=? WHERE id=?")->execute([time(), (int)$reset['id']]);
-        $db->commit();
-        audit((int)$reset['account_id'], 'password_reset_done');
         $_SESSION = [];
         session_regenerate_id(true);
-        flash('Kata sandi sudah diganti. Silakan masuk dengan kata sandi baru.');
+        $_SESSION['csrf'] = bin2hex(random_bytes(24));
+        $_SESSION['created_at'] = time();
+        flash($result['message']);
         redirect('/masuk');
     }
     $body = '<div class="card form-narrow"><h1>Buat kata sandi baru</h1>'
+        . '<p class="muted">Sesudah kata sandi diganti, semua sesi masuk lain dikeluarkan. '
+        . 'Bila email Anda belum terverifikasi, reset yang berhasil juga memverifikasi email dan memulai masa coba.</p>'
         . '<form method="post">' . csrf_field()
-        . '<input type="hidden" name="token" value="' . e($token) . '">'
+        . '<label>Kode reset dari tautan email</label>'
+        . '<input name="token" value="' . e($token) . '" autocomplete="off" spellcheck="false" placeholder="Terisi otomatis dari tautan email">'
         . '<label>Kata sandi baru</label><input name="password" type="password" required minlength="10" autocomplete="new-password">'
         . '<label>Ulangi kata sandi baru</label><input name="password_confirm" type="password" required minlength="10" autocomplete="new-password">'
         . '<p><button class="btn" type="submit">Simpan kata sandi baru</button></p></form></div>';
@@ -443,15 +834,38 @@ if ($path === '/keluar') {
 }
 
 if (($path === '/admin/payment-file' || $path === '/app/langganan/file') && $method === 'GET') {
-    $acc = require_login();
+    // Sesi terbatas aktivasi atau verifikasi TOTP tidak punya sesi penuh,
+    // jadi berkas pembayaran admin tidak terbuka sebelum faktor kedua
+    // terbukti. Pemeriksaan admin_second_factor_satisfied adalah lapisan
+    // kedua untuk sesi lama yang bertemu perubahan mode.
+    $acc = $path === '/admin/payment-file' ? require_admin_full() : require_login();
+    if ($acc['role'] === 'admin' && !admin_second_factor_satisfied($acc)) {
+        http_response_code(403); exit('Berkas tidak ditemukan.');
+    }
     $reference = (string)($_GET['reference'] ?? '');
     $kind = (string)($_GET['kind'] ?? '');
     $order = payment_order_by_reference($reference);
-    $allowed = $order && ($acc['role'] === 'admin' || (int)$order['account_id'] === (int)$acc['id']);
+    $allowed = $order && ($acc['role'] === 'admin'
+        || ((int)$order['account_id'] === (int)$acc['id'] && account_email_verified($acc)));
     if (!$allowed || !in_array($kind, ['qr','proof'], true)) { http_response_code(404); exit('Berkas tidak ditemukan.'); }
-    $file = $kind === 'qr' ? ($order['qr_file'] ?? '') : ($order['proof_file'] ?? '');
-    $mime = $kind === 'qr' ? ($order['qr_mime'] ?? '') : ($order['proof_mime'] ?? '');
-    $full = payment_file_dir($kind) . '/' . basename((string)$file);
+    if (!expensive_rate_allow('unduh-berkas-pembayaran', (int)$acc['id'], 120, 3600, 240, 3600)) {
+        http_response_code(429); exit('Unduhan sedang dibatasi. Tunggu sebentar lalu coba lagi.');
+    }
+    if ($kind === 'qr') {
+        // Satu QR statis merchant dari konfigurasi aman di luar folder
+        // publik. Hanya pemilik order terbuka atau admin yang bisa melihat.
+        $qrConfig = qris_static_config();
+        $canSeeQr = $acc['role'] === 'admin'
+            || in_array($order['status'], payment_open_statuses(), true);
+        if (!$canSeeQr || !$qrConfig['ready']) { http_response_code(404); exit('Berkas tidak ditemukan.'); }
+        $file = basename($qrConfig['path']);
+        $mime = $qrConfig['mime'];
+        $full = $qrConfig['path'];
+    } else {
+        $file = $order['proof_file'] ?? '';
+        $mime = $order['proof_mime'] ?? '';
+        $full = payment_file_dir($kind) . '/' . basename((string)$file);
+    }
     if (!$file || !is_file($full)) { http_response_code(404); exit('Berkas tidak ditemukan.'); }
     header('Content-Type: ' . ($mime ?: 'application/octet-stream'));
     header('Content-Disposition: inline; filename="pembayaran-' . preg_replace('/[^A-Za-z0-9-]/', '', $reference) . '"');
@@ -463,32 +877,94 @@ if (($path === '/admin/payment-file' || $path === '/app/langganan/file') && $met
 
 // ---------- Panel admin Vandiza ----------
 if ($path === '/admin' || $path === '/admin/pelanggan') {
-    $acc = require_login();
-    if ($acc['role'] !== 'admin') { http_response_code(403); exit('Halaman ini khusus admin Vandiza.'); }
+    $acc = require_admin_full();
     if ($method === 'POST') {
         check_csrf();
         $id = (int)($_POST['account_id'] ?? 0);
         $action = (string)($_POST['action'] ?? '');
-        if (in_array($action, ['payment_qr','payment_approve','payment_reject'], true)) {
-            $reference = (string)($_POST['reference'] ?? '');
-            if ($action === 'payment_qr') $r = issue_manual_qris($reference, $_FILES['qr'] ?? [], (int)$acc['id']);
-            elseif ($action === 'payment_approve') $r = approve_manual_qris($reference, (int)$acc['id']);
-            else $r = reject_payment($reference, (int)$acc['id'], (string)($_POST['reason'] ?? ''));
-            flash($r['message'], $r['ok'] ? 'ok' : 'err');
-            try { vpn_reconcile_all(); } catch (Throwable $ex) { error_log('vpn reconcile: ' . $ex->getMessage()); }
-            redirect('/admin');
+        $backEarly = (($_POST['back'] ?? '') === 'detail' && $id > 0)
+            ? '/admin/pelanggan?id=' . $id : '/admin';
+        if ($action === 'admin_step_up') {
+            if (!expensive_rate_allow('admin-konfirmasi', (int)$acc['id'], 10, 900, 20, 900)) {
+                flash('Konfirmasi kata sandi admin sedang dibatasi. Tunggu 15 menit.', 'err');
+                redirect($backEarly);
+            }
+            if (admin_step_up_confirm($acc, (string)($_POST['admin_password'] ?? ''))) {
+                flash('Konfirmasi kata sandi admin aktif ' . (int)(admin_step_up_ttl_seconds() / 60) . ' menit.');
+            } else {
+                flash('Kata sandi admin salah.', 'err');
+            }
+            redirect($backEarly);
         }
-        if ($action === 'payment_paid') {
+        if ($action === 'admin_totp_regen_recovery') {
+            // Regenerasi recovery meminta kata sandi segar dan kode TOTP
+            // segar, lebih kuat dari jendela konfirmasi. Kode lama
+            // digugurkan dan kode baru hanya tampil sekali sesudah
+            // pengakuan sudah disimpan. Tidak ada tombol mematikan TOTP.
+            $hasil = admin_totp_regenerate_recovery($acc,
+                (string)($_POST['admin_password'] ?? ''),
+                (string)($_POST['totp_code'] ?? ''));
+            if (!$hasil['ok']) {
+                flash($hasil['message'], 'err');
+                redirect('/admin');
+            }
+            $authAt = (int)($_SESSION['auth_at'] ?? time());
+            admin_pending_session_start($acc, 'recovery_ack',
+                admin_recovery_ack_session_ttl_seconds(), 'regenerasi', $authAt, time());
+            $_SESSION['admin_recovery_codes_enc'] = encrypt_secret(
+                json_encode($hasil['recovery_codes'], JSON_UNESCAPED_SLASHES));
+            flash('Recovery codes baru dibuat. Simpan sekarang, kode lama sudah tidak berlaku.');
+            redirect('/admin/recovery-codes');
+        }
+        // Semua aksi admin lain adalah aksi sensitif. Tanpa konfirmasi
+        // kata sandi yang masih segar, tidak ada yang dijalankan.
+        if (!admin_step_up_fresh($acc)) {
+            flash('Konfirmasi kata sandi admin dulu pada kartu konfirmasi, lalu ulangi aksinya.', 'err');
+            redirect($backEarly);
+        }
+        if (!expensive_rate_allow('admin-aksi-sensitif', (int)$acc['id'], 120, 3600, 240, 3600)) {
+            flash('Aksi admin sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
+            redirect($backEarly);
+        }
+        if (in_array($action, ['payment_approve','payment_reject'], true)) {
             $reference = (string)($_POST['reference'] ?? '');
-            $r = mark_payment_paid($reference, 'manual', 'admin:' . (int)$acc['id']);
+            if ($action === 'payment_approve') {
+                $r = approve_manual_qris($reference, (int)$acc['id'], [
+                    'merchant_txn_id' => (string)($_POST['merchant_txn_id'] ?? ''),
+                    'matched_amount' => (string)($_POST['matched_amount'] ?? ''),
+                    'matched_payer_name' => (string)($_POST['matched_payer_name'] ?? ''),
+                    'matched_paid_at' => (string)($_POST['matched_paid_at'] ?? ''),
+                    'note' => (string)($_POST['note'] ?? ''),
+                ]);
+            } else {
+                $r = reject_payment($reference, (int)$acc['id'], (string)($_POST['reason'] ?? ''));
+            }
             flash($r['message'], $r['ok'] ? 'ok' : 'err');
             try { vpn_reconcile_all(); } catch (Throwable $ex) { error_log('vpn reconcile: ' . $ex->getMessage()); }
             redirect('/admin');
         }
         if ($action === 'vpn_god') {
+            if (!expensive_rate_allow('admin-rotasi-god', (int)$acc['id'], 5, 3600, 10, 3600)) {
+                flash('Rotasi god sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
+                redirect('/admin');
+            }
+            if (($_POST['god_confirm'] ?? '') !== '1') {
+                flash('Rotasi god belum dijalankan. Centang persetujuan pemeriksaan sidik kunci baru dulu.', 'err');
+                redirect('/admin');
+            }
+            if (!admin_password_fresh_confirm($acc, (string)($_POST['admin_password'] ?? ''),
+                    (string)($_POST['totp_code'] ?? ''))) {
+                flash(admin_access_mode() === 'totp'
+                    ? 'Kata sandi admin atau kode TOTP segar salah. Rotasi god belum dijalankan.'
+                    : 'Kata sandi admin salah. Rotasi god belum dijalankan.', 'err');
+                redirect('/admin');
+            }
             try {
-                vpn_set_god_public_key((string)($_POST['god_public_key'] ?? ''));
-                flash('Kunci publik god VPN aktif.');
+                $godResult = vpn_set_god_public_key(
+                    (string)($_POST['god_public_key'] ?? ''), (int)$acc['id']);
+                flash('Kunci publik god VPN aktif. Sidik lama '
+                    . ($godResult['old_fingerprint'] !== '' ? $godResult['old_fingerprint'] : 'belum ada')
+                    . ', sidik baru ' . $godResult['new_fingerprint'] . '.');
             } catch (Throwable $ex) {
                 flash('God VPN belum aktif: ' . $ex->getMessage(), 'err');
             }
@@ -527,6 +1003,8 @@ if ($path === '/admin' || $path === '/admin/pelanggan') {
             $r = admin_set_customer_suspend($id, false, (int)$acc['id']);
         } elseif ($action === 'kirim_reset') {
             $r = admin_send_customer_reset($id, (int)$acc['id']);
+        } elseif ($action === 'kirim_verifikasi') {
+            $r = admin_send_customer_verification($id, (int)$acc['id']);
         }
         if ($r) {
             flash($r['message'], $r['ok'] ? 'ok' : 'err');
@@ -537,37 +1015,54 @@ if ($path === '/admin' || $path === '/admin/pelanggan') {
     if ($path === '/admin/pelanggan') {
         $customer = customer_by_id((int)($_GET['id'] ?? 0));
         if (!$customer) { http_response_code(404); exit('Pelanggan tidak ditemukan.'); }
-        layout('Detail Pelanggan', admin_customer_detail_section($customer), $acc);
+        layout('Detail Pelanggan', admin_step_up_section($acc, 'detail', (int)$customer['id']) . admin_customer_detail_section($customer), $acc);
         exit;
     }
-    $payments = central_db()->query("SELECT p.*, a.business, a.email FROM payment_orders p JOIN accounts a ON a.id=p.account_id ORDER BY p.id DESC LIMIT 50")->fetchAll();
-    $payRows = '';
     expire_payment_orders();
-    $payments = central_db()->query("SELECT p.*, a.business, a.email FROM payment_orders p JOIN accounts a ON a.id=p.account_id ORDER BY CASE p.status WHEN 'awaiting_verification' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END, p.id DESC LIMIT 50")->fetchAll();
+    $payments = central_db()->query("SELECT p.*, a.business, a.email FROM payment_orders p JOIN accounts a ON a.id=p.account_id ORDER BY CASE p.status WHEN 'manual_review' THEN 0 WHEN 'awaiting_verification' THEN 1 WHEN 'pending' THEN 2 ELSE 3 END, p.id DESC LIMIT 50")->fetchAll();
+    $payRows = '';
     foreach ($payments as $pay) {
         $actions = '';
-        if (in_array($pay['status'], ['pending','awaiting_verification'], true)) {
-            $actions .= '<form method="post" enctype="multipart/form-data">' . csrf_field()
-                . '<input type="hidden" name="reference" value="' . e($pay['reference']) . '">'
-                . '<label>QRIS dinamis ShopeePay Merchant</label><input type="file" name="qr" accept="image/jpeg,image/png,image/webp" required>'
-                . '<button class="btn small" name="action" value="payment_qr">Kirim QR, aktif 20 menit</button></form>';
+        if (in_array($pay['status'], payment_open_statuses(), true)) {
             if (!empty($pay['proof_file'])) {
                 $actions .= '<p><a class="btn ghost small" target="_blank" href="/admin/payment-file?kind=proof&reference=' . e(urlencode($pay['reference'])) . '">Lihat bukti</a></p>'
                     . '<form method="post">' . csrf_field() . '<input type="hidden" name="reference" value="' . e($pay['reference']) . '">'
+                    . '<label>ID transaksi merchant dari riwayat</label><input name="merchant_txn_id" required maxlength="80" autocomplete="off">'
+                    . '<label>Nominal di riwayat merchant, ketik persis dari riwayat</label><input name="matched_amount" required inputmode="numeric" placeholder="Contoh ' . (int)$pay['amount'] . '">'
+                    . '<label>Nama pembayar di riwayat merchant, ketik persis dari riwayat</label><input name="matched_payer_name" required maxlength="80" placeholder="Nama dari pelanggan: ' . e($pay['payer_name'] ?? '') . '">'
+                    . '<label>Waktu transaksi di riwayat merchant</label><input name="matched_paid_at" type="datetime-local" required>'
+                    . '<label>Catatan pemeriksaan, wajib bila nama tidak cocok</label><input name="note" maxlength="300">'
                     . '<button class="btn small" name="action" value="payment_approve">Sudah cocok, setujui</button></form>';
+            } else {
+                $actions .= '<p class="muted small">Menunggu pelanggan membayar total persis, mengisi nama pembayar, dan mengunggah bukti.</p>';
             }
             $actions .= '<form method="post">' . csrf_field() . '<input type="hidden" name="reference" value="' . e($pay['reference']) . '">'
-                . '<input name="reason" placeholder="Alasan penolakan"><button class="btn ghost small" name="action" value="payment_reject">Tolak</button></form>';
+                . '<input name="reason" placeholder="Alasan penolakan untuk pelanggan"><button class="btn ghost small" name="action" value="payment_reject">Tolak</button></form>';
         } else {
-            $actions = e($pay['paid_at'] ?: ($pay['review_note'] ?? ''));
+            $actions = e($pay['paid_at'] ? date('d M Y H:i', strtotime($pay['paid_at'])) . ' WIB' : ($pay['review_note'] ?? ''));
+            if (!empty($pay['merchant_txn_id'])) {
+                $actions .= '<br><span class="muted small">ID merchant ' . e($pay['merchant_txn_id']) . '</span>';
+            }
         }
-        $payRows .= '<tr><td><strong>' . e($pay['reference']) . '</strong><br><span class="muted small">' . e($pay['business']) . ' · ' . e($pay['email']) . '</span></td>'
-            . '<td>' . e(plan_label($pay['plan'])) . '<br>' . rupiah((int)$pay['amount']) . '</td>'
+        $breakdown = rupiah((int)($pay['base_amount'] ?? $pay['amount']));
+        if (!empty($pay['unique_code'])) {
+            $breakdown .= ' + kode unik ' . rupiah((int)$pay['unique_code']);
+        }
+        $payRows .= '<tr><td><strong>' . e($pay['reference']) . '</strong><br><span class="muted small">' . e($pay['business']) . ' · ' . e($pay['email']) . '</span>'
+            . (!empty($pay['payer_name']) ? '<br><span class="muted small">Nama pembayar: ' . e($pay['payer_name']) . '</span>' : '') . '</td>'
+            . '<td>' . e(plan_label($pay['plan'])) . ' ' . (int)$pay['months'] . ' bulan<br><strong>' . rupiah((int)$pay['amount']) . '</strong>'
+            . '<br><span class="muted small">' . $breakdown . '</span></td>'
             . '<td>' . e(payment_provider_label($pay['provider'])) . '<br><span class="badge">' . e(payment_status_label($pay['status'])) . '</span>'
-            . (!empty($pay['qr_expires_at']) ? '<br><span class="muted small">QR sampai ' . e(date('d M Y H:i', strtotime($pay['qr_expires_at']))) . ' WIB</span>' : '') . '</td>'
+            . (!empty($pay['expires_at']) && $pay['status'] === 'pending' ? '<br><span class="muted small">Berlaku sampai ' . e(date('d M Y H:i', strtotime($pay['expires_at']))) . ' WIB</span>' : '')
+            . (!empty($pay['proof_uploaded_at']) ? '<br><span class="muted small">Bukti masuk ' . e(date('d M Y H:i', strtotime($pay['proof_uploaded_at']))) . ' WIB</span>' : '')
+            . (!empty($pay['review_note']) && in_array($pay['status'], ['manual_review','rejected'], true) ? '<br><span class="muted small">' . e($pay['review_note']) . '</span>' : '') . '</td>'
             . '<td>' . $actions . '</td></tr>';
     }
     if (!$payRows) $payRows = '<tr><td colspan="4" class="muted">Belum ada order pembayaran.</td></tr>';
+    $qrConfig = qris_static_config();
+    $qrStatus = $qrConfig['ready']
+        ? '<div class="alert ok">QRIS statis ShopeePay Merchant terpasang dari konfigurasi aman. Nama penerima yang ditampilkan ke pelanggan: ' . e($qrConfig['merchant_name']) . '. Kode unik karantina ' . qris_code_quarantine_days() . ' hari sesudah order tertutup.</div>'
+        : '<div class="alert err">Berkas QRIS statis belum terpasang pada konfigurasi server. Pelanggan belum bisa membayar. Pasang berkas QR statis merchant di luar folder publik sesuai runbook, lalu muat ulang halaman ini.</div>';
     vpn_schema();
     $godPeer = vpn_peer(0, 'god');
     $agentState = central_db()->query('SELECT * FROM vpn_agent_state WHERE id=1')->fetch();
@@ -583,11 +1078,49 @@ if ($path === '/admin' || $path === '/admin/pelanggan') {
             . '<button class="btn ghost small" name="action" value="vpn_revoke_router">Cabut router</button></form></td></tr>';
     }
     if (!$vpnRows) $vpnRows = '<tr><td colspan="3" class="muted">Belum ada VPN tenant.</td></tr>';
+    $godFingerprint = vpn_god_fingerprint();
+    if (admin_access_mode() === 'totp') {
+        $totpSection = '<div class="card"><h2>TOTP admin aktif</h2>'
+            . '<p class="muted">Faktor kedua admin aktif untuk sesi ini. Recovery codes tersisa '
+            . admin_recovery_codes_remaining((int)$acc['id']) . ' dari 10. '
+            . 'Regenerasi menggugurkan semua recovery codes lama dan menampilkan sepuluh kode baru sekali. '
+            . 'TOTP tidak bisa dimatikan dari panel.</p>'
+            . '<form method="post">' . csrf_field()
+            . '<label>Kata sandi admin, wajib segar untuk regenerasi recovery</label>'
+            . '<input type="password" name="admin_password" required autocomplete="current-password" style="min-width:260px">'
+            . '<label>Kode TOTP segar</label>'
+            . '<input name="totp_code" required inputmode="numeric" autocomplete="one-time-code" '
+            . 'pattern="[0-9]{6}" maxlength="6" placeholder="123456" style="min-width:160px">'
+            . '<p><button class="btn ghost" name="action" value="admin_totp_regen_recovery">'
+            . 'Regenerasi recovery codes</button></p></form></div>';
+    } else {
+        $totpSection = '<div class="alert err">Faktor kedua admin belum aktif, mode off darurat sedang dipakai. '
+            . 'Aktifkan MIKHMON_ADMIN_ACCESS_MODE=totp pada environment server sesudah staging tertutup lulus, '
+            . 'lalu masuk lagi untuk aktivasi TOTP. Selama mode off, jaga kata sandi admin di password manager '
+            . 'dan jangan pakai ulang di layanan lain.</div>';
+    }
     $body = '<h1>Panel Admin Vandiza</h1><p class="muted">Kelola pelanggan, pembayaran, dan VPN tenant Mikhmon Online.</p>'
+        . admin_step_up_section($acc)
+        . $totpSection
         . admin_customers_section($_GET)
-        . '<div class="card"><h2>Order pembayaran</h2><table><tr><th>Referensi</th><th>Paket</th><th>Status</th><th>Aksi</th></tr>' . $payRows . '</table></div>'
+        . '<div class="card"><h2>Order pembayaran</h2>' . $qrStatus . '<p class="muted">Satu QRIS statis untuk semua order. Cocokkan nominal persis, nama pembayar, waktu, dan bukti terhadap riwayat ShopeePay Merchant sebelum menyetujui. Nominal tidak cocok masuk pemeriksaan manual dan tidak mengaktifkan masa aktif.</p><div class="table-wrap"><table><tr><th>Referensi</th><th>Paket dan total</th><th>Status</th><th>Aksi</th></tr>' . $payRows . '</table></div></div>'
         . '<div class="card"><h2>God VPN Vandiza</h2><p class="muted">God hanya Bagus, alamat 10.77.0.2, hanya Winbox dan API tiap router. Private key god tidak pernah masuk aplikasi. Status agent: ' . e($agentState['status'] ?? 'unknown') . ', versi terpasang ' . (int)($agentState['applied_version'] ?? 0) . '.</p>'
-        . '<form method="post" class="row">' . csrf_field() . '<input name="god_public_key" placeholder="Kunci publik WireGuard god" value="' . e($godPeer['public_key'] ?? '') . '" style="min-width:320px"><button class="btn" name="action" value="vpn_god">Aktifkan god</button></form></div>'
+        . '<p>Sidik kunci god aktif: <strong>' . e($godFingerprint !== '' ? $godFingerprint : 'belum ada') . '</strong></p>'
+        . '<p class="muted">Rotasi mengganti kunci lama dan memutus god lama sesudah agent mengonfirmasi. '
+        . 'Periksa sidik kunci baru dari perangkat Bagus sendiri sebelum menyetujui. Audit mencatat sidik lama dan baru.</p>'
+        . '<form method="post">' . csrf_field()
+        . '<label>Kunci publik WireGuard god baru</label>'
+        . '<input name="god_public_key" placeholder="Kunci publik WireGuard god baru" autocomplete="off" spellcheck="false" style="min-width:320px">'
+        . '<label>Kata sandi admin, wajib segar untuk rotasi god</label>'
+        . '<input type="password" name="admin_password" required autocomplete="current-password" style="min-width:260px">'
+        . (admin_access_mode() === 'totp'
+            ? '<label>Kode TOTP segar, wajib untuk rotasi god</label>'
+                . '<input name="totp_code" required inputmode="numeric" autocomplete="one-time-code" '
+                . 'pattern="[0-9]{6}" maxlength="6" placeholder="123456" style="min-width:160px">'
+            : '')
+        . '<label class="row"><input type="checkbox" name="god_confirm" value="1" required> '
+        . 'Saya Bagus, sudah memeriksa kunci baru ini milik saya, dan setuju kunci god lama diganti.</label>'
+        . '<p><button class="btn" name="action" value="vpn_god">Rotasi god</button></p></form></div>'
         . '<div class="card"><h2>VPN tenant</h2><table><tr><th>Pelanggan</th><th>Status dan alamat</th><th>Aksi</th></tr>' . $vpnRows . '</table></div>';
     layout('Panel Admin', $body, $acc);
     exit;
@@ -669,11 +1202,9 @@ if (str_starts_with($path, '/app')) {
                     $db->prepare("DELETE FROM routers WHERE id=?")->execute([$id]);
                     flash('Router dihapus dari akun Anda.');
                 } else {
-                    $rateKey = 'router-test:' . (int)$acc['id'];
-                    $stRate = central_db()->prepare("SELECT COUNT(*) c FROM login_attempts WHERE email=? AND at>?");
-                    $stRate->execute([$rateKey, time() - 900]);
-                    if ((int)$stRate->fetch()['c'] >= 10) { flash('Uji koneksi router dibatasi. Tunggu 15 menit.', 'err'); redirect('/app/router'); }
-                    central_db()->prepare("INSERT INTO login_attempts(email,ip,at) VALUES(?,?,?)")->execute([$rateKey, $_SERVER['REMOTE_ADDR'] ?? '', time()]);
+                    if (!expensive_rate_allow('uji-router', (int)$acc['id'], 10, 900, 30, 900)) {
+                        flash('Uji koneksi router dibatasi. Tunggu 15 menit.', 'err'); redirect('/app/router');
+                    }
                     $r = router_action($router, 'test', []);
                     $info = $r['info'] ?? [];
                     $status = $r['message'] . (!empty($info['version']) ? ' RouterOS ' . $info['version'] . '.' : '');
@@ -835,6 +1366,10 @@ if (str_starts_with($path, '/app')) {
             check_csrf();
             $action = (string)($_POST['action'] ?? 'buat');
             if ($action === 'sync_retry') {
+                if (!expensive_rate_allow('sinkron-voucher', (int)$acc['id'], 30, 3600, 90, 3600)) {
+                    flash('Sinkronisasi voucher sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
+                    redirect('/app/voucher');
+                }
                 $batch = (string)($_POST['batch'] ?? '');
                 enqueue_sync_job($db, 'voucher_batch', ['batch' => $batch]);
                 $sync = sync_voucher_batch($db, $batch);
@@ -849,6 +1384,10 @@ if (str_starts_with($path, '/app')) {
             }
             $profileName = trim((string)($_POST['profile'] ?? ''));
             $qty = max(1, min(5000, (int)($_POST['qty'] ?? 10)));
+            if (!generate_voucher_rate_allow((int)$acc['id'], $qty)) {
+                flash('Generate voucher sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
+                redirect('/app/voucher');
+            }
             $st = $db->prepare("SELECT * FROM profiles WHERE name=?"); $st->execute([$profileName]);
             $profile = $st->fetch();
             if (!$profile) { flash('Pilih profil dulu. Buat profil di menu Profil User.', 'err'); redirect('/app/voucher'); }
@@ -1034,6 +1573,10 @@ if (str_starts_with($path, '/app')) {
         if (!in_array($slug, $valid, true) || !function_exists('render_hotspot_login')) {
             http_response_code(404); exit('Tema tidak ditemukan.');
         }
+        if ($path === '/app/tema-login/unduh'
+            && !expensive_rate_allow('unduh-tema-login', (int)$acc['id'], 60, 3600, 120, 3600)) {
+            http_response_code(429); exit('Unduhan sedang dibatasi. Tunggu sebentar lalu coba lagi.');
+        }
         $html = render_hotspot_login($slug, brand_for($acc, $db));
         if ($path === '/app/tema-login/unduh') {
             header('Content-Type: text/html; charset=utf-8');
@@ -1058,6 +1601,13 @@ if (str_starts_with($path, '/app')) {
         if ($method === 'POST') {
             check_csrf();
             $action = (string)($_POST['action'] ?? '');
+            $vpnRateOk = in_array($action, ['cabut_router','cabut_owner'], true)
+                ? expensive_rate_allow('vpn-cabut', (int)$acc['id'], 10, 3600, 30, 3600)
+                : expensive_rate_allow('vpn-buat-rotasi', (int)$acc['id'], 10, 3600, 30, 3600);
+            if (!$vpnRateOk) {
+                flash('Aksi VPN sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
+                redirect('/app/remote');
+            }
             try {
                 if ($action === 'buat_router' || $action === 'rotasi_router') {
                     $protocol = (($_POST['routeros'] ?? '7') === '6') ? 'openvpn' : 'wireguard';
@@ -1083,8 +1633,12 @@ if (str_starts_with($path, '/app')) {
             redirect('/app/remote');
         }
         if (($_GET['unduh'] ?? '') === 'owner') {
+            if (!expensive_rate_allow('unduh-vpn-owner', (int)$acc['id'], 20, 3600, 40, 3600)) {
+                http_response_code(429); exit('Unduhan sedang dibatasi. Tunggu sebentar lalu coba lagi.');
+            }
             $config = vpn_owner_config($acc);
             if ($config === '') { http_response_code(404); exit('Konfigurasi owner belum ada.'); }
+            audit((int)$acc['id'], 'vpn_owner_config_unduh', 'ip ' . client_ip());
             header('Content-Type: text/plain; charset=utf-8');
             header('Content-Disposition: attachment; filename="vandiza-mikhmon-owner.conf"');
             echo $config;
@@ -1130,6 +1684,10 @@ if (str_starts_with($path, '/app')) {
     if ($path === '/app/akun') {
         if ($method === 'POST') {
             check_csrf();
+            if (!expensive_rate_allow('ganti-kata-sandi', (int)$acc['id'], 10, 3600, 30, 3600)) {
+                flash('Ganti kata sandi sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
+                redirect('/app/akun');
+            }
             $current = (string)($_POST['current_password'] ?? '');
             $new = (string)($_POST['new_password'] ?? '');
             $confirm = (string)($_POST['new_password_confirm'] ?? '');
@@ -1137,16 +1695,25 @@ if (str_starts_with($path, '/app')) {
                 flash('Kata sandi sekarang salah, atau kata sandi baru kurang dari 10 karakter dan tidak sama.', 'err');
                 redirect('/app/akun');
             }
-            central_db()->prepare("UPDATE accounts SET pass_hash=?, password_changed_at=? WHERE id=?")
-                ->execute([password_hash($new, PASSWORD_DEFAULT), date('c'), (int)$acc['id']]);
+            $newVersion = change_account_password((int)$acc['id'], $new);
             session_regenerate_id(true);
-            audit((int)$acc['id'], 'password_change');
-            flash('Kata sandi akun sudah diganti.');
+            $_SESSION['csrf'] = bin2hex(random_bytes(24));
+            $_SESSION['session_version'] = $newVersion;
+            flash('Kata sandi akun sudah diganti. Semua sesi masuk lain sudah dikeluarkan.');
             redirect('/app/akun');
         }
+        $verified = account_email_verified($acc);
         $body = '<h1>Akun</h1><div class="card"><h2>' . e($acc['business']) . '</h2>'
-            . '<p class="muted">' . e($acc['name']) . ' · ' . e($acc['email']) . '<br>Paket ' . e(plan_label($acc['plan'])) . ', aktif sampai ' . e($acc['sub_until']) . '.</p></div>'
-            . '<div class="card form-narrow"><h2>Ganti kata sandi</h2><form method="post">' . csrf_field()
+            . '<p class="muted">' . e($acc['name']) . ' · ' . e($acc['email']) . '<br>Paket ' . e(plan_label($acc['plan']))
+            . ($verified
+                ? ', aktif sampai ' . e($acc['sub_until']) . '. Email sudah terverifikasi.'
+                : '. Email belum terverifikasi, masa coba belum mulai.')
+            . '</p>'
+            . ($verified ? '' : '<p><a class="btn" href="/verifikasi-email">Verifikasi email saya</a></p>')
+            . '</div>'
+            . '<div class="card form-narrow"><h2>Ganti kata sandi</h2>'
+            . '<p class="muted">Sesudah kata sandi diganti, semua sesi masuk lain akan dikeluarkan. Sesi ini tetap masuk.</p>'
+            . '<form method="post">' . csrf_field()
             . '<label>Kata sandi sekarang</label><input name="current_password" type="password" required autocomplete="current-password">'
             . '<label>Kata sandi baru</label><input name="new_password" type="password" required minlength="10" autocomplete="new-password">'
             . '<label>Ulangi kata sandi baru</label><input name="new_password_confirm" type="password" required minlength="10" autocomplete="new-password">'
@@ -1159,20 +1726,39 @@ if (str_starts_with($path, '/app')) {
         if ($method === 'POST') {
             check_csrf();
             if (($_POST['action'] ?? '') === 'upload_proof') {
-                $r = upload_payment_proof((string)($_POST['reference'] ?? ''), (int)$acc['id'], $_FILES['proof'] ?? []);
+                if (!expensive_rate_allow('unggah-bukti-bayar', (int)$acc['id'], 10, 3600, 30, 3600)) {
+                    flash('Unggah bukti sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
+                    redirect('/app/langganan');
+                }
+                $r = upload_payment_proof((string)($_POST['reference'] ?? ''), (int)$acc['id'],
+                    $_FILES['proof'] ?? [], (string)($_POST['payer_name'] ?? ''));
                 flash($r['message'], $r['ok'] ? 'ok' : 'err');
+                redirect('/app/langganan');
+            }
+            if (!expensive_rate_allow('buat-order', (int)$acc['id'], 10, 3600, 30, 3600)) {
+                flash('Pembuatan order sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
                 redirect('/app/langganan');
             }
             $plan = ($_POST['plan'] ?? 'standar') === 'plus' ? 'plus' : 'standar';
             $months = max(1, min(12, (int)($_POST['months'] ?? 1)));
             $order = create_payment_order($acc, $plan, $months);
+            if (!empty($order['error'])) {
+                flash((string)$order['error'], 'err');
+                redirect('/app/langganan');
+            }
             if (!empty($order['checkout_url'])) redirect($order['checkout_url']);
-            flash('Order ' . $order['reference'] . ' sebesar ' . rupiah((int)$order['amount']) . ' diterima. Kode pembayaran sedang disiapkan dan muncul di halaman ini. Pembayaran berlaku 20 menit dan wajib kirim bukti bayar untuk verifikasi.');
+            if (in_array($order['status'], ['awaiting_verification', 'manual_review'], true)) {
+                flash('Order ' . $order['reference'] . ' sudah ada dan buktinya sedang diperiksa. Jangan membayar lagi untuk order ini.');
+            } else {
+                flash('Order ' . $order['reference'] . ' diterima. Transfer persis ' . rupiah((int)$order['amount'])
+                    . ' lewat kode QRIS pada order Anda. Jangan dibulatkan, tiga digit terakhir adalah penanda order Anda. '
+                    . 'Sesudah membayar, wajib isi nama pembayar dan unggah bukti bayar untuk verifikasi.');
+            }
             redirect('/app/langganan');
         }
         expire_payment_orders();
         $active = subscription_active($acc);
-        $price = $acc['plan'] === 'plus' ? 15000 : 10000;
+        $qrConfig = qris_static_config();
         $st = central_db()->prepare("SELECT * FROM payment_orders WHERE account_id=? ORDER BY id DESC LIMIT 10");
         $st->execute([(int)$acc['id']]);
         $orderRows = '';
@@ -1180,35 +1766,59 @@ if (str_starts_with($path, '/app')) {
             $detail = '';
             if (!empty($o['checkout_url']) && $o['status'] === 'pending') {
                 $detail = '<a class="btn small" href="' . e($o['checkout_url']) . '">Bayar</a>';
-            } elseif (in_array($o['status'], ['pending','awaiting_verification'], true)) {
-                if (!empty($o['qr_file']) && strtotime((string)$o['qr_expires_at']) >= time()) {
-                    $detail .= '<p><strong>Pembayaran</strong><br><span class="muted small">Nominal persis ' . rupiah((int)$o['amount']) . ', berlaku sampai ' . e(date('H:i', strtotime($o['qr_expires_at']))) . ' WIB. Wajib kirim bukti bayar untuk verifikasi.</span></p>'
-                        . '<img alt="Kode pembayaran" style="width:240px;max-width:100%;background:#fff;padding:8px;border-radius:12px" src="/app/langganan/file?kind=qr&reference=' . e(urlencode($o['reference'])) . '">';
-                } elseif (!empty($o['qr_file'])) {
-                    $detail .= '<p class="muted">Pembayaran sudah kedaluwarsa. Buat order baru.</p>';
+            } elseif (in_array($o['status'], payment_open_statuses(), true)) {
+                if ($o['status'] === 'manual_review') {
+                    $detail .= '<p><strong>Pembayaran sedang diperiksa manual.</strong><br>'
+                        . '<span class="muted small">Jangan membayar lagi untuk order ini. Bila bukti atau nama pembayar perlu diperbaiki, unggah ulang di bawah ini. Bantuan pukul 08.00 sampai 21.00 WIB.</span></p>';
+                } elseif ($o['status'] === 'awaiting_verification') {
+                    $detail .= '<p><strong>Bukti sudah diterima.</strong><br>'
+                        . '<span class="muted small">Pembayaran diverifikasi pukul 08.00 sampai 21.00 WIB. Masa aktif bertambah sesudah pembayaran cocok.</span></p>';
+                }
+                if ($o['status'] !== 'pending') {
+                    $detail .= '<p class="muted small">Total order ' . rupiah((int)$o['amount'])
+                        . '. Kode QRIS disembunyikan sesudah bukti masuk agar tidak terjadi pembayaran dua kali.</p>';
+                } elseif ($qrConfig['ready']) {
+                    $detail .= '<p><strong>Pembayaran QRIS</strong><br>'
+                        . '<span class="muted small">Harga paket ' . rupiah((int)($o['base_amount'] ?? $o['amount']))
+                        . (!empty($o['unique_code']) ? ' ditambah kode unik ' . rupiah((int)$o['unique_code']) : '')
+                        . '. Transfer persis <strong>' . rupiah((int)$o['amount']) . '</strong>. Jangan dibulatkan, tiga digit terakhir adalah penanda order Anda. '
+                        . 'Periksa nama penerima ' . e($qrConfig['merchant_name']) . ' sebelum membayar'
+                        . (!empty($o['expires_at']) && $o['status'] === 'pending'
+                            ? '. Order berlaku sampai ' . e(date('d M Y H:i', strtotime($o['expires_at']))) . ' WIB' : '')
+                        . '.</span></p>'
+                        . '<img alt="Kode QRIS pembayaran" style="width:240px;max-width:100%;background:#fff;padding:8px;border-radius:12px" src="/app/langganan/file?kind=qr&reference=' . e(urlencode($o['reference'])) . '">';
                 } else {
-                    $detail .= '<p><strong>Kode pembayaran sedang disiapkan.</strong><br><span class="muted small">Order sudah diterima. Kode pembayaran muncul di halaman ini, muat ulang beberapa saat lagi. Pembayaran berlaku 20 menit dan wajib kirim bukti bayar untuk verifikasi.</span></p>';
+                    $detail .= '<p><strong>Kode pembayaran sedang disiapkan.</strong><br>'
+                        . '<span class="muted small">Order sudah diterima dengan total persis ' . rupiah((int)$o['amount'])
+                        . '. Jangan transfer sebelum kode QRIS muncul di halaman ini. Hubungi Vandiza Tech pukul 08.00 sampai 21.00 WIB bila kode belum muncul.</span></p>';
                 }
                 if (!empty($o['proof_file'])) {
-                    $detail .= '<p><a target="_blank" href="/app/langganan/file?kind=proof&reference=' . e(urlencode($o['reference'])) . '">Lihat bukti yang diunggah</a></p>';
+                    $detail .= '<p><a target="_blank" href="/app/langganan/file?kind=proof&reference=' . e(urlencode($o['reference'])) . '">Lihat bukti yang diunggah</a>'
+                        . (!empty($o['payer_name']) ? '<br><span class="muted small">Nama pembayar: ' . e($o['payer_name']) . '</span>' : '') . '</p>';
                 }
-                if ((!empty($o['qr_file']) && strtotime((string)$o['qr_expires_at']) >= time()) || !empty($o['proof_file'])) {
-                    $detail .= '<form method="post" enctype="multipart/form-data">' . csrf_field()
-                        . '<input type="hidden" name="action" value="upload_proof"><input type="hidden" name="reference" value="' . e($o['reference']) . '">'
-                        . '<label>Wajib kirim bukti bayar untuk verifikasi, JPG PNG WebP atau PDF maksimal 5 MB</label><input type="file" name="proof" accept="image/jpeg,image/png,image/webp,application/pdf" required>'
-                        . '<button class="btn small">Kirim bukti bayar</button></form>';
-                }
+                $detail .= '<form method="post" enctype="multipart/form-data">' . csrf_field()
+                    . '<input type="hidden" name="action" value="upload_proof"><input type="hidden" name="reference" value="' . e($o['reference']) . '">'
+                    . '<label>Nama pembayar persis seperti pada aplikasi pembayaran Anda</label>'
+                    . '<input name="payer_name" required maxlength="80" value="' . e($o['payer_name'] ?? '') . '" autocomplete="name">'
+                    . '<label>Wajib kirim bukti bayar untuk verifikasi, JPG PNG WebP atau PDF maksimal 5 MB</label>'
+                    . '<input type="file" name="proof" accept="image/jpeg,image/png,image/webp,application/pdf" required>'
+                    . '<button class="btn small">Kirim bukti bayar</button></form>';
             } elseif ($o['status'] === 'rejected') {
                 $detail = e($o['review_note'] ?? 'Pembayaran ditolak.');
+            } elseif ($o['status'] === 'expired') {
+                $detail = '<span class="muted">Order kedaluwarsa. Buat order baru, jangan membayar total order lama.</span>';
             } else {
-                $detail = e($o['paid_at'] ?: '-');
+                $detail = e($o['paid_at'] ? date('d M Y H:i', strtotime($o['paid_at'])) . ' WIB' : '-');
             }
-            $orderRows .= '<tr><td><strong>' . e($o['reference']) . '</strong><br><span class="muted small">' . e(payment_provider_label_customer($o['provider'])) . '</span></td><td>' . e(plan_label($o['plan'])) . ' ' . (int)$o['months'] . ' bulan</td>'
-                . '<td>' . rupiah((int)$o['amount']) . '</td><td><span class="badge">' . e(payment_status_label($o['status'])) . '</span></td>'
+            $orderRows .= '<tr><td><strong>' . e($o['reference']) . '</strong><br><span class="muted small">' . e(payment_provider_label_customer($o['provider'])) . '</span></td>'
+                . '<td>' . e(plan_label($o['plan'])) . ' ' . (int)$o['months'] . ' bulan</td>'
+                . '<td><strong>' . rupiah((int)$o['amount']) . '</strong>'
+                . (!empty($o['unique_code']) ? '<br><span class="muted small">' . rupiah((int)($o['base_amount'] ?? 0)) . ' + kode unik ' . rupiah((int)$o['unique_code']) . '</span>' : '')
+                . '</td><td><span class="badge">' . e(payment_status_label($o['status'])) . '</span></td>'
                 . '<td>' . $detail . '</td></tr>';
         }
         if (!$orderRows) $orderRows = '<tr><td colspan="5" class="muted">Belum ada order pembayaran.</td></tr>';
-        $orderTable = '<div class="card"><h2>Order terakhir</h2><table><tr><th>Referensi</th><th>Paket</th><th>Nominal</th><th>Status</th><th>Aksi</th></tr>' . $orderRows . '</table></div>';
+        $orderTable = '<div class="card"><h2>Order terakhir</h2><div class="table-wrap"><table><tr><th>Referensi</th><th>Paket</th><th>Total transfer persis</th><th>Status</th><th>Aksi</th></tr>' . $orderRows . '</table></div></div>';
         $body = '<h1>Langganan</h1>'
             . ($active
                 ? '<div class="alert ok">Langganan Anda aktif sampai ' . e($acc['sub_until']) . '.</div>'
@@ -1222,7 +1832,7 @@ if (str_starts_with($path, '/app')) {
             . '<option value="plus"' . ($acc['plan'] === 'plus' ? ' selected' : '') . '>Plus Remote, Rp15.000 per bulan</option></select>'
             . '<label>Durasi</label><select name="months"><option value="1">1 bulan</option><option value="3">3 bulan</option><option value="6">6 bulan</option><option value="12">12 bulan</option></select>'
             . '<p><button class="btn">Buat order pembayaran</button></p></form>'
-            . '<p class="muted">Pembayaran berlaku 20 menit dan wajib kirim bukti bayar untuk verifikasi.</p></div>'
+            . '<p class="muted">Total order adalah harga paket ditambah kode unik Rp1 sampai Rp999. Transfer persis total itu dan jangan dibulatkan, tiga digit terakhir adalah penanda order Anda. Order berlaku 24 jam. Sesudah membayar, wajib isi nama pembayar dan unggah bukti bayar. Verifikasi pukul 08.00 sampai 21.00 WIB.</p></div>'
             . $orderTable;
         layout('Langganan', $body, $acc, '/app/langganan');
         exit;

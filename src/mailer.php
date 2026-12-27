@@ -6,7 +6,7 @@ function smtp_send(string $recipient, string $subject, string $body): array {
     $port = (int)envv('MIKHMON_SMTP_PORT', '587');
     $user = envv('MIKHMON_SMTP_USER');
     $pass = envv('MIKHMON_SMTP_PASSWORD');
-    $from = envv('MIKHMON_MAIL_FROM', 'support@vandiza.com');
+    $from = envv('MIKHMON_MAIL_FROM', 'mikhmon@vandiza.com');
     $fromName = envv('MIKHMON_MAIL_FROM_NAME', 'Vandiza Tech');
     $secure = strtolower(envv('MIKHMON_SMTP_SECURE', 'tls'));
     if ($host === '' || $user === '' || $pass === '') {
@@ -75,24 +75,44 @@ function smtp_send(string $recipient, string $subject, string $body): array {
 
 function process_email_outbox(int $limit = 20): array {
     $db = central_db();
+    // Tautan token yang sudah kedaluwarsa tidak dikirim dan isinya
+    // dihapus dari outbox sebelum antrean diproses.
+    $scrubbed = purge_sensitive_email_outbox();
     $st = $db->prepare("SELECT * FROM email_outbox WHERE status IN ('pending','failed') AND available_at<=? ORDER BY id LIMIT ?");
     $st->bindValue(1, time(), PDO::PARAM_INT);
     $st->bindValue(2, $limit, PDO::PARAM_INT);
     $st->execute();
     $sent = 0; $failed = 0;
     foreach ($st->fetchAll() as $row) {
+        $sensitive = in_array((string)($row['kind'] ?? 'general'), sensitive_email_kinds(), true);
+        if ($sensitive && !empty($row['sensitive_expires_at'])
+            && (int)$row['sensitive_expires_at'] <= time()) {
+            $db->prepare("UPDATE email_outbox SET status='dead', body=?, last_error=NULL WHERE id=?")
+                ->execute([email_outbox_scrubbed_body(), (int)$row['id']]);
+            $scrubbed++;
+            continue;
+        }
         $r = smtp_send((string)$row['recipient'], (string)$row['subject'], (string)$row['body']);
         if ($r['ok']) {
-            $db->prepare("UPDATE email_outbox SET status='sent', attempts=attempts+1, last_error=NULL, sent_at=? WHERE id=?")
-                ->execute([date('c'), (int)$row['id']]);
+            // Isi email bertoken dihapus begitu terkirim. Outbox hanya
+            // menyimpan metadata bahwa email pernah terkirim.
+            $db->prepare("UPDATE email_outbox SET status='sent', attempts=attempts+1, last_error=NULL, sent_at=?, body=? WHERE id=?")
+                ->execute([date('c'), $sensitive ? email_outbox_scrubbed_body() : (string)$row['body'], (int)$row['id']]);
             $sent++;
         } else {
             $attempts = (int)$row['attempts'] + 1;
             $delay = min(3600, 60 * (2 ** min(6, $attempts)));
-            $db->prepare("UPDATE email_outbox SET status=?, attempts=?, last_error=?, available_at=? WHERE id=?")
-                ->execute([$attempts >= 8 ? 'dead' : 'failed', $attempts, $r['message'], time() + $delay, (int)$row['id']]);
+            $dead = $attempts >= 8;
+            // Pesan galat SMTP bersifat umum dan tidak memuat isi email
+            // atau token. Isi hanya dipertahankan selagi masih akan
+            // dicoba kirim ulang dan tokennya belum kedaluwarsa.
+            $db->prepare("UPDATE email_outbox SET status=?, attempts=?, last_error=?, available_at=?, body=? WHERE id=?")
+                ->execute([$dead ? 'dead' : 'failed', $attempts,
+                    mb_substr((string)$r['message'], 0, 200), time() + $delay,
+                    $dead && $sensitive ? email_outbox_scrubbed_body() : (string)$row['body'],
+                    (int)$row['id']]);
             $failed++;
         }
     }
-    return ['sent' => $sent, 'failed' => $failed];
+    return ['sent' => $sent, 'failed' => $failed, 'scrubbed' => $scrubbed];
 }

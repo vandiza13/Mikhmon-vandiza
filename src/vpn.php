@@ -81,8 +81,11 @@ function vpn_config(): array {
 }
 
 function vpn_subscription_active(array $account): bool {
+    // VPN hanya untuk admin atau tenant yang emailnya sudah terverifikasi
+    // dan masa aktifnya masih berjalan.
     return ($account['role'] ?? '') === 'admin'
-        || strtotime((string)$account['sub_until']) >= strtotime(date('Y-m-d'));
+        || (account_email_verified($account)
+            && strtotime((string)($account['sub_until'] ?? '')) >= strtotime(date('Y-m-d')));
 }
 
 function vpn_block(int $index): array {
@@ -147,10 +150,11 @@ function vpn_desired_snapshot(?int $version = null): array {
     $version ??= (int)$state['desired_version'];
     $cfg = vpn_config();
     $allocations = [];
-    $rows = $db->query("SELECT a.*, acc.plan, acc.sub_until, acc.status account_status
+    $rows = $db->query("SELECT a.*, acc.plan, acc.sub_until, acc.status account_status, acc.email_verified_at
         FROM vpn_allocations a JOIN accounts acc ON acc.id=a.account_id ORDER BY a.block_index")->fetchAll();
     foreach ($rows as $r) {
         $active = $r['account_status'] === 'active'
+            && !empty($r['email_verified_at'])
             && strtotime((string)$r['sub_until']) >= strtotime(date('Y-m-d'))
             && $r['status'] === 'active';
         $allocations[] = [
@@ -165,7 +169,7 @@ function vpn_desired_snapshot(?int $version = null): array {
         ];
     }
     $peers = [];
-    $peerRows = $db->query("SELECT p.*, a.plan, a.sub_until, a.status account_status, al.status allocation_status
+    $peerRows = $db->query("SELECT p.*, a.plan, a.sub_until, a.status account_status, a.email_verified_at, al.status allocation_status
         FROM vpn_peers p
         LEFT JOIN accounts a ON a.id=p.account_id
         LEFT JOIN vpn_allocations al ON al.account_id=p.account_id
@@ -175,6 +179,7 @@ function vpn_desired_snapshot(?int $version = null): array {
         $enabled = $p['status'] === 'active';
         if ((int)$p['account_id'] > 0) {
             $enabled = $enabled && $p['account_status'] === 'active'
+                && !empty($p['email_verified_at'])
                 && strtotime((string)$p['sub_until']) >= strtotime(date('Y-m-d'))
                 && $p['allocation_status'] === 'active';
             if ($p['kind'] === 'owner') $enabled = $enabled && $p['plan'] === 'plus';
@@ -300,6 +305,13 @@ function vpn_apply_snapshot(string $action = 'apply', int $accountId = 0): array
 
 function vpn_provision(array $account, string $kind, string $protocol, int $apiPort): array {
     if (!in_array($kind, ['router', 'owner'], true)) throw new InvalidArgumentException('Jenis peer VPN tidak valid.');
+    // Baca ulang akun agar salinan sesi lama tidak bisa melewati gerbang.
+    $stAccount = central_db()->prepare("SELECT * FROM accounts WHERE id=?");
+    $stAccount->execute([(int)($account['id'] ?? 0)]);
+    $account = $stAccount->fetch() ?: $account;
+    if (!account_email_verified($account)) {
+        throw new RuntimeException('Verifikasi email Anda dulu sebelum membuat VPN.');
+    }
     if (!vpn_subscription_active($account)) throw new RuntimeException('Langganan tidak aktif, VPN dibekukan.');
     if ($kind === 'owner' && ($account['plan'] ?? '') !== 'plus') {
         throw new RuntimeException('Peer owner hanya untuk paket Plus Remote.');
@@ -396,6 +408,14 @@ function vpn_revoke(array $account, string $kind): void {
 
 function vpn_set_allocation_status(array $account, string $status, string $reason): void {
     if (!in_array($status, ['active', 'frozen'], true)) throw new InvalidArgumentException('Status VPN tidak valid.');
+    if ($status === 'active') {
+        $stAccount = central_db()->prepare("SELECT * FROM accounts WHERE id=?");
+        $stAccount->execute([(int)($account['id'] ?? 0)]);
+        $fresh = $stAccount->fetch();
+        if (!$fresh || !account_email_verified($fresh)) {
+            throw new RuntimeException('Email pelanggan belum terverifikasi, VPN tidak bisa diaktifkan.');
+        }
+    }
     $allocation = vpn_allocation((int)$account['id']);
     if (!$allocation) return;
     $db = vpn_schema();
@@ -407,12 +427,39 @@ function vpn_set_allocation_status(array $account, string $status, string $reaso
     audit((int)$account['id'], $status === 'frozen' ? 'vpn_freeze' : 'vpn_unfreeze', $reason);
 }
 
-function vpn_set_god_public_key(string $publicKey): void {
+/**
+ * Sidik kunci publik WireGuard untuk ditampilkan dan diaudit.
+ * Bentuknya SHA-256 dari byte kunci, dikelompokkan agar mudah
+ * dibandingkan mata. Kunci publik sendiri tidak rahasia, tetapi audit
+ * cukup menyimpan sidiknya.
+ */
+function vpn_public_key_fingerprint(string $publicKey): string {
+    $raw = base64_decode(trim($publicKey), true);
+    if ($raw === false || strlen($raw) !== 32) return '';
+    return implode(':', str_split(hash('sha256', $raw), 4));
+}
+function vpn_god_fingerprint(): string {
+    $god = vpn_peer(0, 'god');
+    return $god ? vpn_public_key_fingerprint((string)($god['public_key'] ?? '')) : '';
+}
+
+/**
+ * Rotasi kunci publik god. Pemanggil wajib sudah mengonfirmasi kata
+ * sandi admin segar dan persetujuan eksplisit Bagus di formulir.
+ * Audit mencatat sidik kunci lama dan baru beserta generasi dan admin
+ * yang melakukan, termasuk bila agent belum mengonfirmasi penerapan.
+ */
+function vpn_set_god_public_key(string $publicKey, int $actorId = 0): array {
     $publicKey = trim($publicKey);
     $raw = base64_decode($publicKey, true);
     if ($raw === false || strlen($raw) !== 32) throw new InvalidArgumentException('Kunci publik WireGuard god tidak valid.');
+    $newFingerprint = vpn_public_key_fingerprint($publicKey);
     $db = vpn_schema();
     $old = vpn_peer(0, 'god');
+    $oldFingerprint = $old ? vpn_public_key_fingerprint((string)($old['public_key'] ?? '')) : '';
+    if ($old && hash_equals((string)$old['public_key'], $publicKey)) {
+        throw new InvalidArgumentException('Kunci publik god itu sudah aktif, sidiknya ' . $newFingerprint . '.');
+    }
     $generation = $old ? (int)$old['generation'] + 1 : 1;
     $db->beginTransaction();
     try {
@@ -428,17 +475,28 @@ function vpn_set_god_public_key(string $publicKey): void {
         if ($db->inTransaction()) $db->rollBack();
         throw $ex;
     }
-    vpn_apply_snapshot('god_rotate', 0);
-    audit(null, 'vpn_god_rotate', 'generasi ' . $generation);
+    $auditDetail = 'admin ' . $actorId . ' generasi ' . $generation
+        . ' sidik lama ' . ($oldFingerprint !== '' ? $oldFingerprint : 'belum ada')
+        . ' sidik baru ' . $newFingerprint;
+    try {
+        vpn_apply_snapshot('god_rotate', 0);
+    } catch (Throwable $ex) {
+        audit(null, 'vpn_god_rotate_pending', $auditDetail . ' agent belum mengonfirmasi');
+        throw $ex;
+    }
+    audit(null, 'vpn_god_rotate', $auditDetail);
+    return ['generation' => $generation, 'old_fingerprint' => $oldFingerprint,
+        'new_fingerprint' => $newFingerprint];
 }
 
 function vpn_reconcile_all(): array {
     $db = vpn_schema();
     $changed = 0;
-    $rows = $db->query("SELECT a.*, acc.plan, acc.sub_until, acc.status account_status, acc.role
+    $rows = $db->query("SELECT a.*, acc.plan, acc.sub_until, acc.status account_status, acc.role, acc.email_verified_at
         FROM vpn_allocations a JOIN accounts acc ON acc.id=a.account_id")->fetchAll();
     foreach ($rows as $r) {
-        $account = ['id' => (int)$r['account_id'], 'plan' => $r['plan'], 'sub_until' => $r['sub_until'], 'role' => $r['role']];
+        $account = ['id' => (int)$r['account_id'], 'plan' => $r['plan'], 'sub_until' => $r['sub_until'],
+            'role' => $r['role'], 'email_verified_at' => $r['email_verified_at']];
         $shouldActive = $r['account_status'] === 'active' && vpn_subscription_active($account)
             && vpn_peer((int)$r['account_id'], 'router') !== null;
         $target = $shouldActive ? 'active' : 'frozen';

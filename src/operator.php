@@ -891,6 +891,10 @@ function op_page_voucher(array $acc, PDO $db): void {
         check_csrf();
         $action = (string)($_POST['action'] ?? 'buat');
         if ($action === 'sync_retry') {
+            if (!expensive_rate_allow('sinkron-voucher', (int)$acc['id'], 30, 3600, 90, 3600)) {
+                flash('Sinkronisasi voucher sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
+                redirect('/app/batch');
+            }
             $batch = (string)($_POST['batch'] ?? '');
             enqueue_sync_job($db, 'voucher_batch', ['batch' => $batch]);
             $sync = sync_voucher_batch($db, $batch);
@@ -899,6 +903,13 @@ function op_page_voucher(array $acc, PDO $db): void {
         }
         if (in_array($action, ['terjual','disable','enable','hapus'], true)) {
             $ids = array_values(array_filter(array_map('intval', (array)($_POST['ids'] ?? [$_POST['id'] ?? 0]))));
+            // Aksi massal yang menyentuh router satu per satu dibatasi
+            // jumlah permintaan dan jumlah vouchernya.
+            if ($action !== 'terjual'
+                && !expensive_rate_allow('voucher-massal-router', (int)$acc['id'], 1000, 3600, 3000, 3600, max(1, count($ids)))) {
+                flash('Aksi voucher massal sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
+                redirect('/app/voucher');
+            }
             $changed = 0;
             foreach ($ids as $id) {
                 $st = $db->prepare("SELECT * FROM vouchers WHERE id=?"); $st->execute([$id]);
@@ -929,6 +940,10 @@ function op_page_voucher(array $acc, PDO $db): void {
         }
         $profileName = trim((string)($_POST['profile'] ?? ''));
         $qty = max(1, min(5000, (int)($_POST['qty'] ?? 10)));
+        if (!generate_voucher_rate_allow((int)$acc['id'], $qty)) {
+            flash('Generate voucher sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
+            redirect('/app/voucher');
+        }
         $prefix = strtoupper(trim((string)($_POST['prefix'] ?? '')));
         $length = max(4, min(16, (int)($_POST['code_length'] ?? 8)));
         $mode = in_array($_POST['user_mode'] ?? '', ['sama','beda'], true) ? $_POST['user_mode'] : 'sama';
@@ -1077,10 +1092,19 @@ function op_page_batches(array $acc, PDO $db): void {
                 ->execute([date('c'), $batch]);
             flash('Batch ' . $batch . ' ditandai terjual.');
         } elseif ($action === 'sync_retry') {
+            if (!expensive_rate_allow('sinkron-voucher', (int)$acc['id'], 30, 3600, 90, 3600)) {
+                flash('Sinkronisasi voucher sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
+                redirect('/app/batch');
+            }
             enqueue_sync_job($db, 'voucher_batch', ['batch' => $batch]);
             $sync = sync_voucher_batch($db, $batch);
             flash($sync['message'], !empty($sync['ok']) ? 'ok' : 'err');
         } elseif ($action === 'hapus') {
+            // Hapus batch menyentuh router satu per satu untuk tiap voucher.
+            if (!expensive_rate_allow('hapus-batch', (int)$acc['id'], 5, 3600, 15, 3600)) {
+                flash('Hapus batch sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
+                redirect('/app/batch');
+            }
             $st = $db->prepare("SELECT username FROM vouchers WHERE batch=?"); $st->execute([$batch]);
             $router = op_router($db);
             if ($router && ($router['mode'] ?? 'simulasi') !== 'simulasi') {
@@ -1183,6 +1207,13 @@ function op_render_print_voucher(array $v, array $brand, array $template, string
         : '<article class="card"><strong>' . e($username) . '</strong></article>';
 }
 function op_page_print(array $acc, PDO $db): void {
+    // Cetak batch bisa merender ribuan QR sekaligus.
+    if (!expensive_rate_allow('cetak-batch', (int)$acc['id'], 120, 3600, 240, 3600)) {
+        http_response_code(429);
+        layout('Dibatasi', '<section class="card"><h1>Cetak sedang dibatasi</h1>'
+            . '<p class="muted">Tunggu sebentar lalu coba lagi.</p></section>', $acc, '/app/batch');
+        return;
+    }
     $batch = (string)($_GET['batch'] ?? '');
     $mode = in_array($_GET['mode'] ?? '', ['default','qr','small','thermal'], true) ? $_GET['mode'] : 'default';
     $st = $db->prepare("SELECT * FROM vouchers WHERE batch=? ORDER BY id"); $st->execute([$batch]);
@@ -1239,6 +1270,10 @@ function op_page_template(array $acc, PDO $db): void {
         setting_set($db, 'template_show_qr', isset($_POST['template_show_qr']) ? '1' : '0');
         setting_set($db, 'template_show_password', isset($_POST['template_show_password']) ? '1' : '0');
         if (!empty($_FILES['logo']['tmp_name']) && ($_FILES['logo']['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_OK) {
+            if (!expensive_rate_allow('unggah-logo', (int)$acc['id'], 20, 3600, 60, 3600)) {
+                flash('Unggah logo sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
+                redirect('/app/tema-voucher');
+            }
             $size = (int)($_FILES['logo']['size'] ?? 0);
             $mime = mime_content_type($_FILES['logo']['tmp_name']) ?: '';
             if ($size > 300000 || !in_array($mime, ['image/png','image/jpeg','image/webp'], true)) {
@@ -1361,6 +1396,10 @@ function op_page_report(array $acc, PDO $db, bool $export = false): void {
         'batch' => trim((string)($_GET['batch'] ?? '')),
         'server' => trim((string)($_GET['server'] ?? '')),
     ];
+    if ($export && !expensive_rate_allow('export-laporan', (int)$acc['id'], 20, 3600, 60, 3600)) {
+        http_response_code(429);
+        exit('Export laporan sedang dibatasi. Tunggu sebentar lalu coba lagi.');
+    }
     $rowsData = op_report_rows($db, $filters);
     if ($export) {
         $format = ($_GET['format'] ?? 'csv') === 'xlsx' ? 'xlsx' : 'csv';
@@ -1496,12 +1535,13 @@ function op_page_router(array $acc, PDO $db): void {
                 op_activity($db, 'router_hapus', $router['name']);
                 flash('Router dihapus dari akun Anda.');
             } else {
-                $rateKey = 'router-test:' . (int)$acc['id'];
-                $stRate = central_db()->prepare("SELECT COUNT(*) c FROM login_attempts WHERE email=? AND at>?");
-                $stRate->execute([$rateKey, time() - 900]);
-                if ((int)$stRate->fetch()['c'] >= 10) { flash('Uji koneksi router dibatasi. Tunggu 15 menit.', 'err'); redirect('/app/router'); }
-                central_db()->prepare("INSERT INTO login_attempts(email,ip,at) VALUES(?,?,?)")
-                    ->execute([$rateKey, $_SERVER['REMOTE_ADDR'] ?? '', time()]);
+                if (($router['mode'] ?? 'simulasi') !== 'simulasi' && !account_email_verified($acc)) {
+                    flash('Verifikasi email Anda dulu sebelum menguji router nyata.', 'err');
+                    redirect('/verifikasi-email');
+                }
+                if (!expensive_rate_allow('uji-router', (int)$acc['id'], 10, 900, 30, 900)) {
+                    flash('Uji koneksi router dibatasi. Tunggu 15 menit.', 'err'); redirect('/app/router');
+                }
                 $result = router_action($router, 'test', []);
                 $info = $result['info'] ?? [];
                 $db->prepare("UPDATE routers SET last_status=?, routeros_version=?, identity=?, last_seen_at=? WHERE id=?")
@@ -1513,12 +1553,20 @@ function op_page_router(array $acc, PDO $db): void {
             }
             redirect('/app/router');
         }
+        if (!expensive_rate_allow('simpan-router', (int)$acc['id'], 20, 3600, 60, 3600)) {
+            flash('Simpan router sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
+            redirect('/app/router');
+        }
         $name = trim((string)($_POST['name'] ?? ''));
         $host = trim((string)($_POST['host'] ?? ''));
         $port = max(1, min(65535, (int)($_POST['api_port'] ?? 8728)));
         $username = trim((string)($_POST['username'] ?? ''));
         $password = (string)($_POST['password'] ?? '');
         $mode = in_array($_POST['mode'] ?? '', ['nyata','nyata-ssl','vpn','simulasi'], true) ? $_POST['mode'] : 'simulasi';
+        if ($mode !== 'simulasi' && !account_email_verified($acc)) {
+            flash('Verifikasi email Anda dulu sebelum menambah router nyata atau VPN.', 'err');
+            redirect('/verifikasi-email');
+        }
         $hotspotName = trim((string)($_POST['hotspot_name'] ?? 'hotspot')) ?: 'hotspot';
         $dnsName = trim((string)($_POST['dns_name'] ?? 'hotspot.local')) ?: 'hotspot.local';
         $autoRefresh = max(0, min(3600, (int)($_POST['auto_refresh'] ?? 30)));
@@ -1739,6 +1787,10 @@ function op_page_bindings(array $acc, PDO $db): void {
 function op_page_backup(array $acc, PDO $db): void {
     if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         check_csrf();
+        if (!expensive_rate_allow('backup-router', (int)$acc['id'], 5, 3600, 15, 3600)) {
+            flash('Backup router sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
+            redirect('/app/backup-router');
+        }
         $name = 'vandiza-mikhmon-' . date('Ymd-His');
         $router = op_router($db);
         if ($router && ($router['mode'] ?? 'simulasi') !== 'simulasi') {
@@ -1834,6 +1886,36 @@ function operator_route(string $path, array $acc, PDO $db): bool {
         '/app/bantuan' => 'op_page_help',
         '/app/lainnya' => 'op_page_more',
     ];
+    // Gerbang verifikasi email juga ditegakkan di sini sebagai lapisan
+    // kedua. Akun belum terverifikasi hanya boleh membuka bantuan pada
+    // menu operator. Halaman akun bukan rute operator dan ditangani
+    // index, jadi tidak ikut dialihkan di sini.
+    if (!account_email_verified($acc) && $path !== '/app/bantuan'
+        && (isset($routes[$path]) || $path === '/app/laporan/export')) {
+        redirect('/verifikasi-email');
+    }
+    // Perintah router satuan dari halaman operator, putus user aktif,
+    // bypass host, profil, user, DHCP, dan IP binding, dibatasi agar
+    // API router pelanggan tidak dihujani perintah.
+    if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && in_array($path, [
+            '/app/active', '/app/host', '/app/profil', '/app/user',
+            '/app/dhcp', '/app/ip-binding',
+        ], true)
+        && !expensive_rate_allow('perintah-router', (int)$acc['id'], 120, 3600, 240, 3600)) {
+        flash('Perintah router sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
+        redirect($path);
+    }
+    // Refresh paksa melewati cache snapshot dan membuka banyak perintah
+    // API router sekaligus. Bila batasnya habis, halaman tetap tampil
+    // dari cache dan refresh paksa diabaikan.
+    if (isset($_GET['refresh']) && in_array($path, [
+            '/app', '/app/active', '/app/host', '/app/traffic',
+            '/app/log-hotspot', '/app/dhcp', '/app/ip-binding', '/app/backup-router',
+        ], true)
+        && !expensive_rate_allow('refresh-router', (int)$acc['id'], 15, 300, 45, 300)) {
+        unset($_GET['refresh']);
+        flash('Muat ulang router sedang dibatasi, data terakhir yang ditampilkan.', 'err');
+    }
     if ($path === '/app/laporan/export') {
         op_page_report($acc, $db, true);
         return true;

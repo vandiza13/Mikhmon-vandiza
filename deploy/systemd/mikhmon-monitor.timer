@@ -1,0 +1,10 @@
+[Unit]
+Description=Jadwal checker monitoring Mikhmon tiap lima menit
+
+[Timer]
+OnBootSec=3m
+OnUnitActiveSec=5m
+Unit=mikhmon-monitor.service
+
+[Install]
+WantedBy=timers.target

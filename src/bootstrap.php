@@ -47,10 +47,25 @@ function central_db(): PDO {
     ensure_column($pdo, 'accounts', 'trial_started_at', 'TEXT');
     ensure_column($pdo, 'accounts', 'last_login_at', 'TEXT');
     ensure_column($pdo, 'accounts', 'password_changed_at', 'TEXT');
+    // Versi sesi naik tiap kata sandi diganti atau direset. Sesi lama yang
+    // menyimpan versi berbeda ditolak pada permintaan berikutnya.
+    ensure_column($pdo, 'accounts', 'session_version', 'INTEGER NOT NULL DEFAULT 1');
+    // Sidik HMAC kata sandi admin dari environment, dipakai mendeteksi
+    // rotasi kata sandi admin lewat environment tanpa memeriksa hash
+    // kata sandi pada setiap permintaan. Nilai ini bukan hash kata sandi
+    // polos, kuncinya MIKHMON_APP_KEY.
+    ensure_column($pdo, 'accounts', 'admin_env_fingerprint', 'TEXT');
     $pdo->exec("CREATE TABLE IF NOT EXISTS login_attempts(
         id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, ip TEXT NOT NULL, at INTEGER NOT NULL)");
     $pdo->exec("CREATE INDEX IF NOT EXISTS idx_login_attempts_email_at ON login_attempts(email, at)");
     $pdo->exec("CREATE INDEX IF NOT EXISTS idx_login_attempts_ip_at ON login_attempts(ip, at)");
+    // Batas laju endpoint mahal. Kunci bucket tidak memuat alamat IP polos,
+    // alamat IP di-hash lebih dulu oleh pemanggil. weight memungkinkan
+    // satu permintaan berbobot lebih dari satu, contoh jumlah voucher.
+    $pdo->exec("CREATE TABLE IF NOT EXISTS rate_limit_events(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, bucket_key TEXT NOT NULL,
+        weight INTEGER NOT NULL DEFAULT 1, at INTEGER NOT NULL)");
+    $pdo->exec("CREATE INDEX IF NOT EXISTS idx_rate_limit_key_at ON rate_limit_events(bucket_key, at)");
     $pdo->exec("CREATE TABLE IF NOT EXISTS audit_log(
         id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER, action TEXT NOT NULL, detail TEXT, at TEXT NOT NULL)");
     $pdo->exec("CREATE INDEX IF NOT EXISTS idx_audit_account_at ON audit_log(account_id, at)");
@@ -59,12 +74,51 @@ function central_db(): PDO {
         token_hash TEXT NOT NULL UNIQUE, expires_at INTEGER NOT NULL,
         used_at INTEGER, created_at TEXT NOT NULL)");
     $pdo->exec("CREATE INDEX IF NOT EXISTS idx_password_resets_account ON password_resets(account_id, expires_at)");
+    // Token verifikasi email hanya disimpan sebagai hash, sekali pakai.
+    $pdo->exec("CREATE TABLE IF NOT EXISTS email_verifications(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE, expires_at INTEGER NOT NULL,
+        used_at INTEGER, created_at TEXT NOT NULL)");
+    $pdo->exec("CREATE INDEX IF NOT EXISTS idx_email_verifications_account ON email_verifications(account_id, expires_at)");
+    // Faktor kedua admin TOTP, keputusan Bagus 27 Desember 2026.
+    // Secret aktif dan secret pending hanya disimpan terenkripsi AES-GCM
+    // lewat encrypt_secret, tidak pernah polos. last_counter hanya naik
+    // dan menjadi penolak replay kode yang sama. Recovery codes hanya
+    // disimpan sebagai hash HMAC, isinya tidak bisa dibaca kembali dari
+    // database. Tabel ini dibuat sebelum ensure_admin_from_env agar
+    // rotasi email admin bisa menghapus TOTP admin lama dan akun tujuan
+    // pada transaksi yang sama.
+    $pdo->exec("CREATE TABLE IF NOT EXISTS admin_totp(
+        account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+        secret_enc TEXT, pending_secret_enc TEXT, pending_expires_at INTEGER,
+        last_counter INTEGER NOT NULL DEFAULT -1,
+        activated_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)");
+    $pdo->exec("CREATE TABLE IF NOT EXISTS admin_recovery_codes(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        code_hash TEXT NOT NULL UNIQUE, used_at INTEGER,
+        created_at TEXT NOT NULL)");
+    $pdo->exec("CREATE INDEX IF NOT EXISTS idx_admin_recovery_account ON admin_recovery_codes(account_id, used_at)");
     $pdo->exec("CREATE TABLE IF NOT EXISTS email_outbox(
         id INTEGER PRIMARY KEY AUTOINCREMENT, recipient TEXT NOT NULL, subject TEXT NOT NULL,
         body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
         last_error TEXT, available_at INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL, sent_at TEXT)");
     $pdo->exec("CREATE INDEX IF NOT EXISTS idx_email_outbox_status ON email_outbox(status, available_at)");
+    // Email berisi tautan token ditandai sensitif beserta waktu kedaluwarsa
+    // tokennya. Isi email seperti itu dihapus dari outbox sesudah terkirim,
+    // sesudah token kedaluwarsa, atau sesudah token tidak berlaku lagi.
+    ensure_column($pdo, 'email_outbox', 'kind', "TEXT NOT NULL DEFAULT 'general'");
+    ensure_column($pdo, 'email_outbox', 'sensitive_expires_at', 'INTEGER');
+    // Email reset lama dari sebelum penanda sensitif ada masih bisa
+    // memuat tautan token pada isi outbox. Tandai dan hapus isinya,
+    // pelanggan bisa meminta tautan baru. Token lama sendiri kedaluwarsa
+    // dalam 30 menit.
+    $pdo->exec("UPDATE email_outbox SET kind='password_reset',
+        body='[isi email berisi tautan token sudah dihapus dari outbox]',
+        status=CASE WHEN status IN ('pending','failed') THEN 'dead' ELSE status END
+        WHERE kind='general' AND subject='Reset kata sandi Mikhmon'
+          AND body LIKE '%token=%'");
     $pdo->exec("CREATE TABLE IF NOT EXISTS payment_orders(
         id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL,
         reference TEXT NOT NULL UNIQUE, plan TEXT NOT NULL, amount INTEGER NOT NULL,
@@ -83,8 +137,34 @@ function central_db(): PDO {
     ensure_column($pdo, 'payment_orders', 'review_note', 'TEXT');
     ensure_column($pdo, 'payment_orders', 'reviewed_by', 'INTEGER');
     ensure_column($pdo, 'payment_orders', 'reviewed_at', 'TEXT');
-    $pdo->exec("UPDATE payment_orders SET status='expired', updated_at=datetime('now') WHERE status IN ('pending','awaiting_verification') AND id NOT IN (SELECT MAX(id) FROM payment_orders WHERE status IN ('pending','awaiting_verification') GROUP BY account_id, plan, months)");
-    $pdo->exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_one_pending ON payment_orders(account_id, plan, months) WHERE status IN ('pending','awaiting_verification')");
+    // QRIS statis kode unik. amount adalah total transfer, base_amount harga
+    // paket, unique_code penanda Rp1 sampai Rp999 pada tiga digit terakhir.
+    ensure_column($pdo, 'payment_orders', 'base_amount', 'INTEGER');
+    ensure_column($pdo, 'payment_orders', 'unique_code', 'INTEGER');
+    ensure_column($pdo, 'payment_orders', 'payer_name', 'TEXT');
+    ensure_column($pdo, 'payment_orders', 'proof_hash', 'TEXT');
+    ensure_column($pdo, 'payment_orders', 'merchant_txn_id', 'TEXT');
+    ensure_column($pdo, 'payment_orders', 'matched_amount', 'INTEGER');
+    ensure_column($pdo, 'payment_orders', 'matched_payer_name', 'TEXT');
+    ensure_column($pdo, 'payment_orders', 'matched_paid_at', 'TEXT');
+    ensure_column($pdo, 'payment_orders', 'closed_at', 'TEXT');
+    // Hash bukti tercatat permanen per order agar bukti yang sama tidak
+    // pernah bisa dipakai order lain, termasuk sesudah bukti diganti.
+    $pdo->exec("CREATE TABLE IF NOT EXISTS payment_proof_hashes(
+        proof_hash TEXT PRIMARY KEY, order_id INTEGER NOT NULL,
+        account_id INTEGER NOT NULL, created_at TEXT NOT NULL)");
+    $pdo->exec("CREATE INDEX IF NOT EXISTS idx_payment_proof_hashes_order ON payment_proof_hashes(order_id)");
+    $pdo->exec("UPDATE payment_orders SET status='expired', closed_at=COALESCE(closed_at, updated_at), updated_at=datetime('now') WHERE status IN ('pending','awaiting_verification','manual_review') AND id NOT IN (SELECT MAX(id) FROM payment_orders WHERE status IN ('pending','awaiting_verification','manual_review') GROUP BY account_id, plan, months)");
+    $pendingIndex = $pdo->query("SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_payment_one_pending'")->fetch();
+    if (!$pendingIndex || !str_contains((string)$pendingIndex['sql'], 'manual_review')) {
+        $pdo->exec("DROP INDEX IF EXISTS idx_payment_one_pending");
+        $pdo->exec("CREATE UNIQUE INDEX idx_payment_one_pending ON payment_orders(account_id, plan, months) WHERE status IN ('pending','awaiting_verification','manual_review')");
+    }
+    // Kode unik hanya boleh dipakai satu order terbuka. Karantina order
+    // tertutup ditegakkan saat alokasi kode di src/payments.php.
+    $pdo->exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_unique_code_open ON payment_orders(unique_code) WHERE unique_code IS NOT NULL AND status IN ('pending','awaiting_verification','manual_review')");
+    // ID transaksi merchant tidak boleh dipakai ulang untuk order lain.
+    $pdo->exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_merchant_txn ON payment_orders(merchant_txn_id) WHERE merchant_txn_id IS NOT NULL");
     $pdo->exec("CREATE TABLE IF NOT EXISTS payment_events(
         id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL,
         event_key TEXT NOT NULL UNIQUE, reference TEXT, payload_hash TEXT NOT NULL,
@@ -104,23 +184,362 @@ function central_db(): PDO {
         version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)");
     $pdo->prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(?,?)")
         ->execute(['2026.12.21.1', date('c')]);
-
-    $adminEmail = strtolower(envv('MIKHMON_ADMIN_EMAIL'));
-    $adminPass = envv('MIKHMON_ADMIN_PASSWORD');
-    if ($adminEmail !== '' && $adminPass !== '') {
-        if (strlen($adminPass) < 14 && app_env() === 'production') {
-            throw new RuntimeException('MIKHMON_ADMIN_PASSWORD production minimal 14 karakter.');
+    $migration = $pdo->prepare("SELECT version FROM schema_migrations WHERE version=?");
+    $migration->execute(['2026.12.27.1']);
+    if (!$migration->fetch()) {
+        // Pindah dari QR dinamis manual per order ke QRIS statis kode unik.
+        // Order manual lama yang masih terbuka tidak punya kode unik, jadi
+        // ditutup dan pelanggan membuat order baru. Bukti lama yang berkasnya
+        // masih ada didaftarkan hashnya agar tidak bisa dipakai ulang.
+        $now = date('c');
+        $pdo->prepare("UPDATE payment_orders SET base_amount=amount WHERE base_amount IS NULL")
+            ->execute();
+        $pdo->prepare("UPDATE payment_orders SET closed_at=updated_at
+            WHERE closed_at IS NULL AND status IN ('paid','rejected','expired')")
+            ->execute();
+        $pdo->prepare("UPDATE payment_orders SET status='expired', closed_at=?, updated_at=?,
+                review_note='Order lama sebelum QRIS statis kode unik. Buat order baru.'
+            WHERE provider IN ('manual','manual_qris_shopeepay') AND unique_code IS NULL
+            AND status IN ('pending','awaiting_verification','manual_review')")
+            ->execute([$now, $now]);
+        $legacyProofs = $pdo->query("SELECT id, account_id, proof_file FROM payment_orders
+            WHERE proof_file IS NOT NULL AND proof_file<>'' AND (proof_hash IS NULL OR proof_hash='')")->fetchAll();
+        foreach ($legacyProofs as $legacy) {
+            $proofPath = storage_dir() . '/payment_proofs/' . basename((string)$legacy['proof_file']);
+            if (!is_file($proofPath)) continue;
+            $hash = hash_file('sha256', $proofPath);
+            if ($hash === false) continue;
+            $pdo->prepare("INSERT OR IGNORE INTO payment_proof_hashes(proof_hash,order_id,account_id,created_at) VALUES(?,?,?,?)")
+                ->execute([$hash, (int)$legacy['id'], (int)$legacy['account_id'], $now]);
+            $registered = $pdo->prepare("SELECT order_id FROM payment_proof_hashes WHERE proof_hash=?");
+            $registered->execute([$hash]);
+            $owner = $registered->fetch();
+            if ($owner && (int)$owner['order_id'] === (int)$legacy['id']) {
+                $pdo->prepare("UPDATE payment_orders SET proof_hash=? WHERE id=?")
+                    ->execute([$hash, (int)$legacy['id']]);
+            }
         }
-        $st = $pdo->prepare("SELECT id FROM accounts WHERE email=?");
-        $st->execute([$adminEmail]);
-        if (!$st->fetch()) {
-            $pdo->prepare("INSERT INTO accounts(name,business,email,pass_hash,role,plan,sub_until,created_at,email_verified_at,status) VALUES(?,?,?,?,?,?,?,?,?,?)")
-                ->execute(['Admin Vandiza', 'Vandiza Tech', $adminEmail, password_hash($adminPass, PASSWORD_DEFAULT),
-                    'admin', 'admin', '2999-12-31', date('c'), date('c'), 'active']);
-        }
+        $pdo->prepare("INSERT INTO schema_migrations(version, applied_at) VALUES(?,?)")
+            ->execute(['2026.12.27.1', $now]);
     }
+
+    ensure_admin_from_env($pdo);
     return $pdo;
 }
+/**
+ * Admin tunggal bersumber dari environment.
+ *
+ * Aturan rotasi yang ditegakkan di sini:
+ * 1. Email admin environment yang belum punya akun dibuat sebagai admin.
+ * 2. Admin lama lain mana pun dinonaktifkan pada saat yang sama, perannya
+ *    diturunkan, statusnya disuspend, versi sesinya dinaikkan, dan token
+ *    reset serta verifikasinya digugurkan. Mengganti email admin di
+ *    environment karena itu tidak pernah meninggalkan admin kedua yang
+ *    masih hidup.
+ * 3. Kata sandi environment yang berubah untuk email admin yang sama
+ *    mengganti hash kata sandi dan menaikkan versi sesi, jadi sesi admin
+ *    lama ikut gugur. Perubahan dideteksi lewat sidik HMAC, bukan dengan
+ *    memeriksa hash kata sandi pada setiap permintaan.
+ * 4. Email environment yang ternyata milik akun tenant ditolak keras.
+ *    Akun tenant tidak pernah naik menjadi admin diam diam.
+ * 5. Admin yang disuspend manual tidak dihidupkan lagi oleh environment.
+ *    Jalan keluarnya rotasi email admin lewat environment.
+ * 6. Rotasi email menghapus TOTP dan recovery codes admin lama dan akun
+ *    tujuan, jadi admin baru wajib aktivasi TOTP sendiri pada mode totp
+ *    dan bekas admin tidak menyimpan faktor kedua yang bisa hidup lagi
+ *    saat rotasi balik. Rotasi kata sandi untuk email yang sama
+ *    mempertahankan TOTP, sesi lama tetap gugur lewat versi sesi.
+ * Environment kosong tidak menghapus admin yang sudah ada, supaya salah
+ * konfigurasi sesaat tidak mengunci panel. Prosedur rotasi aman ada di
+ * docs/production-runbook.md.
+ */
+function delete_admin_totp_rows(PDO $pdo, int $accountId): void {
+    $pdo->prepare("DELETE FROM admin_recovery_codes WHERE account_id=?")
+        ->execute([$accountId]);
+    $pdo->prepare("DELETE FROM admin_totp WHERE account_id=?")
+        ->execute([$accountId]);
+}
+function ensure_admin_from_env(PDO $pdo): void {
+    $adminEmail = strtolower(trim(envv('MIKHMON_ADMIN_EMAIL')));
+    $adminPass = envv('MIKHMON_ADMIN_PASSWORD');
+    if ($adminEmail === '' || $adminPass === '') return;
+    if (!filter_var($adminEmail, FILTER_VALIDATE_EMAIL)) {
+        throw new RuntimeException('MIKHMON_ADMIN_EMAIL tidak valid.');
+    }
+    if (strlen($adminPass) < 14 && app_env() === 'production') {
+        throw new RuntimeException('MIKHMON_ADMIN_PASSWORD production minimal 14 karakter.');
+    }
+    $fingerprint = hash_hmac('sha256', $adminPass, app_key());
+    // Jalur cepat baca saja. Keadaan yang sudah beres tidak membuka
+    // transaksi tulis pada setiap permintaan.
+    $st = $pdo->prepare("SELECT * FROM accounts WHERE email=?");
+    $st->execute([$adminEmail]);
+    $settled = $st->fetch() ?: null;
+    if ($settled && ($settled['role'] ?? '') === 'admin'
+        && hash_equals((string)($settled['admin_env_fingerprint'] ?? ''), $fingerprint)) {
+        $stOthers = $pdo->prepare("SELECT COUNT(*) c FROM accounts WHERE role='admin' AND id<>?");
+        $stOthers->execute([(int)$settled['id']]);
+        if ((int)$stOthers->fetch()['c'] === 0) return;
+    }
+    $pdo->exec('BEGIN IMMEDIATE');
+    try {
+        $st = $pdo->prepare("SELECT * FROM accounts WHERE email=?");
+        $st->execute([$adminEmail]);
+        $current = $st->fetch() ?: null;
+        $restoreFormerAdmin = false;
+        if ($current && ($current['role'] ?? '') !== 'admin') {
+            // Satu satunya pengecualian adalah admin lama yang pernah
+            // dinonaktifkan rotasi environment dan masih suspend.
+            // Rotasi balik ke email itu memulihkannya sebagai admin.
+            // Akun tenant biasa tetap ditolak keras.
+            $stMark = $pdo->prepare("SELECT COUNT(*) c FROM audit_log
+                WHERE account_id=? AND action='admin_env_dinonaktifkan'");
+            $stMark->execute([(int)$current['id']]);
+            $restoreFormerAdmin = ($current['status'] ?? '') === 'suspended'
+                && (int)$stMark->fetch()['c'] > 0;
+            if (!$restoreFormerAdmin) {
+                throw new RuntimeException(
+                    'MIKHMON_ADMIN_EMAIL milik akun tenant. Pakai email khusus admin, akun tenant tidak dinaikkan menjadi admin.');
+            }
+        }
+        $now = date('c');
+        if (!$current) {
+            $pdo->prepare("INSERT INTO accounts(name,business,email,pass_hash,role,plan,sub_until,created_at,email_verified_at,status,password_changed_at,admin_env_fingerprint) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
+                ->execute(['Admin Vandiza', 'Vandiza Tech', $adminEmail,
+                    password_hash($adminPass, PASSWORD_DEFAULT), 'admin', 'admin',
+                    '2999-12-31', $now, $now, 'active', $now, $fingerprint]);
+            $currentId = (int)$pdo->lastInsertId();
+            delete_admin_totp_rows($pdo, $currentId);
+            $pdo->prepare("INSERT INTO audit_log(account_id,action,detail,at) VALUES(?,?,?,?)")
+                ->execute([$currentId, 'admin_env_dibuat', $adminEmail, $now]);
+        } elseif ($restoreFormerAdmin) {
+            $currentId = (int)$current['id'];
+            // Akun tujuan rotasi email wajib aktivasi TOTP baru. Faktor
+            // kedua lama akun ini tidak pernah dihidupkan kembali.
+            delete_admin_totp_rows($pdo, $currentId);
+            $pdo->prepare("UPDATE accounts SET role='admin', plan='admin', status='active',
+                    sub_until='2999-12-31', pass_hash=?, password_changed_at=?,
+                    session_version=session_version+1, admin_env_fingerprint=? WHERE id=?")
+                ->execute([password_hash($adminPass, PASSWORD_DEFAULT), $now,
+                    $fingerprint, $currentId]);
+            $pdo->prepare("INSERT INTO audit_log(account_id,action,detail,at) VALUES(?,?,?,?)")
+                ->execute([$currentId, 'admin_env_dipulihkan',
+                    $adminEmail . ' dipulihkan lewat rotasi environment, sesi lama dicabut', $now]);
+        } else {
+            $currentId = (int)$current['id'];
+            $storedFingerprint = (string)($current['admin_env_fingerprint'] ?? '');
+            if (!hash_equals($storedFingerprint, $fingerprint)) {
+                if (password_verify($adminPass, (string)$current['pass_hash'])) {
+                    // Kata sandi sama, sidik baru pertama kali dicatat.
+                    // Sesi yang berjalan tidak diganggu.
+                    $pdo->prepare("UPDATE accounts SET admin_env_fingerprint=? WHERE id=?")
+                        ->execute([$fingerprint, $currentId]);
+                } else {
+                    $pdo->prepare("UPDATE accounts SET pass_hash=?, password_changed_at=?,
+                            session_version=session_version+1, admin_env_fingerprint=? WHERE id=?")
+                        ->execute([password_hash($adminPass, PASSWORD_DEFAULT), $now,
+                            $fingerprint, $currentId]);
+                    $pdo->prepare("UPDATE password_resets SET used_at=? WHERE account_id=? AND used_at IS NULL")
+                        ->execute([time(), $currentId]);
+                    $pdo->prepare("INSERT INTO audit_log(account_id,action,detail,at) VALUES(?,?,?,?)")
+                        ->execute([$currentId, 'admin_env_rotasi_kata_sandi',
+                            $adminEmail . ' sesi lama dicabut', $now]);
+                }
+            }
+        }
+        $others = $pdo->prepare("SELECT id, email FROM accounts WHERE role='admin' AND id<>?");
+        $others->execute([$currentId]);
+        foreach ($others->fetchAll() as $old) {
+            $oldId = (int)$old['id'];
+            delete_admin_totp_rows($pdo, $oldId);
+            $pdo->prepare("UPDATE accounts SET role='tenant', plan='standar', status='suspended',
+                    sub_until=?, session_version=session_version+1, admin_env_fingerprint=NULL WHERE id=?")
+                ->execute([date('Y-m-d', strtotime('-1 day')), $oldId]);
+            $pdo->prepare("UPDATE password_resets SET used_at=? WHERE account_id=? AND used_at IS NULL")
+                ->execute([time(), $oldId]);
+            $pdo->prepare("UPDATE email_verifications SET used_at=? WHERE account_id=? AND used_at IS NULL")
+                ->execute([time(), $oldId]);
+            $pdo->prepare("INSERT INTO audit_log(account_id,action,detail,at) VALUES(?,?,?,?)")
+                ->execute([$oldId, 'admin_env_dinonaktifkan',
+                    'admin lama ' . $old['email'] . ' digantikan ' . $adminEmail
+                    . ', sesi dicabut', $now]);
+        }
+        $pdo->exec('COMMIT');
+    } catch (Throwable $ex) {
+        try { $pdo->exec('ROLLBACK'); } catch (Throwable $ignored) {}
+        throw $ex;
+    }
+}
+
+/**
+ * Daftar proxy tepercaya dari MIKHMON_TRUSTED_PROXIES, dipisah koma,
+ * tiap entri alamat IP atau CIDR IPv4 dan IPv6. Kosong berarti tidak
+ * ada proxy yang dipercaya dan header forwarded selalu diabaikan.
+ * Konfigurasi lama MIKHMON_TRUST_PROXY tidak lagi dipercaya, karena
+ * nilai 1 saja tidak menyebut proxy mana yang boleh dipercaya.
+ * Entri tidak valid dan rentang semua alamat ditolak keras supaya
+ * salah konfigurasi terlihat saat deploy, bukan diam diam membuka
+ * pemalsuan alamat IP klien.
+ */
+function trusted_proxy_cidrs(): array {
+    static $parsed = null;
+    static $parsedRaw = null;
+    $raw = trim(envv('MIKHMON_TRUSTED_PROXIES'));
+    if ($parsed !== null && $parsedRaw === $raw) return $parsed;
+    $parsed = [];
+    $parsedRaw = $raw;
+    if ($raw === '') return $parsed;
+    foreach (explode(',', $raw) as $entry) {
+        $entry = trim($entry);
+        if ($entry === '') continue;
+        $parts = explode('/', $entry, 2);
+        $ip = trim($parts[0]);
+        $packed = inet_pton($ip);
+        if ($packed === false) {
+            throw new RuntimeException('MIKHMON_TRUSTED_PROXIES berisi entri tidak valid: ' . $entry);
+        }
+        $maxBits = strlen($packed) * 8;
+        $bits = isset($parts[1]) ? trim($parts[1]) : (string)$maxBits;
+        if (!preg_match('/^\d{1,3}$/', $bits) || (int)$bits > $maxBits) {
+            throw new RuntimeException('MIKHMON_TRUSTED_PROXIES berisi CIDR tidak valid: ' . $entry);
+        }
+        if ((int)$bits === 0) {
+            throw new RuntimeException('MIKHMON_TRUSTED_PROXIES tidak boleh mempercayai semua alamat.');
+        }
+        $parsed[] = ['packed' => $packed, 'bits' => (int)$bits];
+    }
+    return $parsed;
+}
+function ip_in_cidr(string $ip, array $cidr): bool {
+    $packed = inet_pton($ip);
+    if ($packed === false || strlen($packed) !== strlen($cidr['packed'])) return false;
+    $bits = $cidr['bits'];
+    $fullBytes = intdiv($bits, 8);
+    if ($fullBytes > 0
+        && substr($packed, 0, $fullBytes) !== substr($cidr['packed'], 0, $fullBytes)) {
+        return false;
+    }
+    $restBits = $bits % 8;
+    if ($restBits === 0) return true;
+    $mask = (0xFF << (8 - $restBits)) & 0xFF;
+    return (ord($packed[$fullBytes]) & $mask) === (ord($cidr['packed'][$fullBytes]) & $mask);
+}
+function ip_is_trusted_proxy(string $ip): bool {
+    foreach (trusted_proxy_cidrs() as $cidr) {
+        if (ip_in_cidr($ip, $cidr)) return true;
+    }
+    return false;
+}
+function remote_addr(): string {
+    $ip = trim((string)($_SERVER['REMOTE_ADDR'] ?? ''));
+    return filter_var($ip, FILTER_VALIDATE_IP) ? $ip : '';
+}
+/**
+ * Alamat IP klien yang benar di belakang Caddy.
+ *
+ * Header X-Forwarded-For hanya dibaca bila alamat TCP langsung,
+ * REMOTE_ADDR, termasuk proxy tepercaya eksplisit. Rantai dibaca dari
+ * kanan, entri proxy tepercaya dilewati, entri pertama yang bukan
+ * proxy tepercaya adalah klien. Alamat palsu yang disisipkan klien di
+ * kiri rantai karena itu tidak pernah dipakai. Header rusak, terlalu
+ * panjang, atau proxy tidak tepercaya berarti alamat TCP langsung
+ * yang dipakai.
+ */
+function client_ip(): string {
+    $remote = remote_addr();
+    if ($remote === '' || !ip_is_trusted_proxy($remote)) return $remote;
+    $header = trim((string)($_SERVER['HTTP_X_FORWARDED_FOR'] ?? ''));
+    if ($header === '') return $remote;
+    $chain = array_map('trim', explode(',', $header));
+    if (count($chain) > 10) return $remote;
+    foreach ($chain as $entry) {
+        if (!filter_var($entry, FILTER_VALIDATE_IP)) return $remote;
+    }
+    for ($i = count($chain) - 1; $i >= 0; $i--) {
+        if (!ip_is_trusted_proxy($chain[$i])) return $chain[$i];
+    }
+    return $chain[0];
+}
+/**
+ * Permintaan datang lewat HTTPS langsung, atau lewat proxy tepercaya
+ * yang menyatakan skema aslinya https. Nilai terakhir pada header
+ * forwarded yang dipakai, sama seperti rantai alamat IP.
+ */
+function request_is_https(): bool {
+    if (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') return true;
+    $remote = remote_addr();
+    if ($remote === '' || !ip_is_trusted_proxy($remote)) return false;
+    $proto = trim((string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? ''));
+    if ($proto === '') return false;
+    $parts = array_map('trim', explode(',', $proto));
+    return strtolower((string)end($parts)) === 'https';
+}
+
+/**
+ * Batas laju atomik untuk endpoint mahal dan sensitif.
+ * $limits berisi daftar [kunci, maksimal, jendela detik] atau
+ * [kunci, maksimal, jendela detik, bobot]. Mengembalikan true bila
+ * permintaan boleh lanjut, dan mencatatnya dalam transaksi yang sama
+ * dengan pemeriksaannya. Permintaan yang melewati batas tidak dicatat
+ * lagi supaya jendelanya bisa benar benar lewat.
+ */
+function rate_limit_allow(array $limits): bool {
+    if ($limits === []) return true;
+    $db = central_db();
+    $now = time();
+    $db->exec('BEGIN IMMEDIATE');
+    try {
+        foreach ($limits as $limit) {
+            [$key, $max, $window] = $limit;
+            $weight = max(1, (int)($limit[3] ?? 1));
+            $st = $db->prepare("SELECT COALESCE(SUM(weight),0) total FROM rate_limit_events WHERE bucket_key=? AND at>?");
+            $st->execute([$key, $now - (int)$window]);
+            if ((int)$st->fetch()['total'] + $weight > (int)$max) {
+                $db->exec('ROLLBACK');
+                return false;
+            }
+        }
+        foreach ($limits as $limit) {
+            [$key, $max, $window] = $limit;
+            $weight = max(1, (int)($limit[3] ?? 1));
+            $db->prepare("INSERT INTO rate_limit_events(bucket_key,weight,at) VALUES(?,?,?)")
+                ->execute([$key, $weight, $now]);
+        }
+        $db->exec('COMMIT');
+        return true;
+    } catch (Throwable $ex) {
+        try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
+        throw $ex;
+    }
+}
+/**
+ * Batas laju per akun dan per alamat IP klien sekaligus untuk satu
+ * endpoint. Alamat IP di-hash pada kunci bucket.
+ */
+function expensive_rate_allow(string $bucket, int $accountId, int $accountMax,
+        int $accountWindow, int $ipMax, int $ipWindow, int $weight = 1): bool {
+    $ip = client_ip();
+    return rate_limit_allow([
+        [$bucket . ':akun:' . $accountId, $accountMax, $accountWindow, $weight],
+        [$bucket . ':ip:' . hash('sha256', $ip), $ipMax, $ipWindow, $weight],
+    ]);
+}
+
+/**
+ * Generate voucher dibatasi jumlah permintaan dan jumlah vouchernya,
+ * karena satu permintaan bisa membuat 5.000 voucher dan menyinkronkan
+ * semuanya ke router.
+ */
+function generate_voucher_rate_allow(int $accountId, int $qty): bool {
+    $ipKey = hash('sha256', client_ip());
+    return rate_limit_allow([
+        ['generate-voucher:akun:' . $accountId, 20, 3600],
+        ['generate-voucher:ip:' . $ipKey, 60, 3600],
+        ['generate-voucher-jumlah:akun:' . $accountId, 15000, 3600, max(1, $qty)],
+        ['generate-voucher-jumlah:ip:' . $ipKey, 30000, 3600, max(1, $qty)],
+    ]);
+}
+
 function tenant_db(int $tenantId): PDO {
     if ($tenantId <= 0) throw new InvalidArgumentException('Tenant tidak valid.');
     $path = storage_dir() . '/tenants/tenant_' . $tenantId . '.sqlite';
@@ -307,14 +726,71 @@ function routeros_duration(int $minutes): string {
     $mins = $minutes % 60;
     return sprintf('%dd %02d:%02d:00', $days, $hours, $mins);
 }
-function queue_email(string $recipient, string $subject, string $body): void {
-    central_db()->prepare("INSERT INTO email_outbox(recipient,subject,body,status,available_at,created_at) VALUES(?,?,?,'pending',?,?)")
-        ->execute([$recipient, $subject, $body, time(), date('c')]);
+function queue_email(string $recipient, string $subject, string $body,
+        string $kind = 'general', ?int $sensitiveExpiresAt = null): void {
+    if (!in_array($kind, ['general', 'email_verification', 'password_reset'], true)) {
+        $kind = 'general';
+    }
+    central_db()->prepare("INSERT INTO email_outbox(recipient,subject,body,status,available_at,created_at,kind,sensitive_expires_at)
+        VALUES(?,?,?,'pending',?,?,?,?)")
+        ->execute([$recipient, $subject, $body, time(), date('c'), $kind,
+            $kind === 'general' ? null : $sensitiveExpiresAt]);
+}
+function sensitive_email_kinds(): array {
+    return ['email_verification', 'password_reset'];
+}
+function email_outbox_scrubbed_body(): string {
+    return '[isi email berisi tautan token sudah dihapus dari outbox]';
+}
+/**
+ * Hapus isi email bertoken yang sudah terkirim, sudah mati, atau tokennya
+ * sudah kedaluwarsa. Baris metadata tetap ada untuk audit pengiriman,
+ * tetapi tautan token tidak tinggal di database sesudah tidak dibutuhkan.
+ */
+function purge_sensitive_email_outbox(?int $now = null): int {
+    $now ??= time();
+    $db = central_db();
+    $st = $db->prepare("UPDATE email_outbox
+        SET body=?, last_error=NULL,
+            status=CASE WHEN status IN ('pending','failed') THEN 'dead' ELSE status END
+        WHERE kind IN ('email_verification','password_reset')
+          AND body<>?
+          AND (status IN ('sent','dead')
+               OR (sensitive_expires_at IS NOT NULL AND sensitive_expires_at<=?))");
+    $st->execute([email_outbox_scrubbed_body(), email_outbox_scrubbed_body(), $now]);
+    return $st->rowCount();
+}
+/** Admin dianggap terverifikasi. Tenant wajib punya email_verified_at. */
+function account_email_verified(array $account): bool {
+    return ($account['role'] ?? '') === 'admin'
+        || !empty($account['email_verified_at']);
+}
+function production_base_url(): string {
+    return 'https://mikhmon.vandiza.com';
 }
 function public_base_url(): string {
     $configured = rtrim(envv('MIKHMON_BASE_URL'), '/');
-    if ($configured !== '') return $configured;
-    $https = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
-        || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https' && envv('MIKHMON_TRUST_PROXY') === '1');
-    return ($https ? 'https' : 'http') . '://' . ($_SERVER['HTTP_HOST'] ?? 'localhost');
+    if (app_env() === 'production') {
+        // Base URL production dikunci ke domain resmi. Header Host dari
+        // permintaan tidak pernah dipakai, jadi tautan verifikasi dan reset
+        // tidak bisa diarahkan ke domain penyerang lewat Host palsu.
+        if ($configured !== production_base_url()) {
+            throw new RuntimeException(
+                'MIKHMON_BASE_URL production wajib persis ' . production_base_url() . '.');
+        }
+        return $configured;
+    }
+    if ($configured !== '') {
+        $parts = parse_url($configured);
+        if (!in_array($parts['scheme'] ?? '', ['http', 'https'], true)
+            || empty($parts['host']) || isset($parts['user']) || isset($parts['pass'])
+            || isset($parts['query']) || isset($parts['fragment'])) {
+            throw new RuntimeException('MIKHMON_BASE_URL tidak valid.');
+        }
+        return $configured;
+    }
+    $https = request_is_https();
+    $host = (string)($_SERVER['HTTP_HOST'] ?? 'localhost');
+    if (!preg_match('/^[A-Za-z0-9.\-]+(?::[0-9]{1,5})?$/', $host)) $host = 'localhost';
+    return ($https ? 'https' : 'http') . '://' . $host;
 }

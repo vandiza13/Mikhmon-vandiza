@@ -20,7 +20,18 @@ mikhmon.vandiza.com {
 
 	# Bukti pembayaran dibatasi aplikasi dan PHP maksimal 5 MB.
 
-	reverse_proxy 127.0.0.1:8323
+	# Alamat klien dan skema ditulis ulang dari koneksi TCP langsung,
+	# header forwarded kiriman klien tidak diteruskan. Aplikasi hanya
+	# mempercayai header ini dari gateway Docker dan loopback yang
+	# ditulis eksplisit pada MIKHMON_TRUSTED_PROXIES. DNS mikhmon wajib
+	# DNS only pada rancangan ini. Bila nanti Cloudflare atau proxy
+	# lain ditaruh di depan Caddy atas keputusan Bagus, rancangan
+	# trusted proxy dan Cloudflare Access wajib ditinjau ulang dulu,
+	# jangan hanya menambah rentang proxy ke daftar tepercaya.
+	reverse_proxy 127.0.0.1:8323 {
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+	}
 
 	log {
 		output file /var/log/caddy/mikhmon-access.log {
@@ -28,6 +39,16 @@ mikhmon.vandiza.com {
 			roll_keep 5
 			roll_keep_for 720h
 		}
-		format json
+		# Token verifikasi dan reset kini memakai fragment URL yang tidak
+		# dikirim ke server. Filter ini lapisan kedua untuk tautan lama
+		# yang masih memakai query token, agar token tidak masuk log.
+		format filter {
+			wrap json
+			fields {
+				request>uri query {
+					delete token
+				}
+			}
+		}
 	}
 }

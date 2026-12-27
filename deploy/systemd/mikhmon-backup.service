@@ -1,0 +1,15 @@
+# Template, belum terpasang. Ganti User dan WorkingDirectory dengan nilai
+# host Mikhmon yang dipilih Bagus, salin ke /etc/systemd/system, lalu
+# systemctl daemon-reload dan systemctl enable --now mikhmon-backup.timer
+[Unit]
+Description=Backup lokal Mikhmon dan verifikasi manifest
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=GANTI_USER_HOST
+WorkingDirectory=/opt/mikhmon-vandiza
+# Backup, verifikasi, dan salin keluar volume lewat satu script host.
+ExecStart=/opt/mikhmon-vandiza/scripts/backup_host.sh harian
+Nice=10

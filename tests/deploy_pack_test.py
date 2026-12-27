@@ -29,12 +29,21 @@ for needle in [
     "MIKHMON_BASE_URL=https://mikhmon.vandiza.com",
     "MIKHMON_IMAGE_TAG=0.13.0",
     "MIKHMON_PAYMENT_PROVIDER=manual",
-    "MIKHMON_MAIL_FROM=support@vandiza.com",
+    "MIKHMON_QRIS_STATIC_IMAGE=/var/www/html/storage/payment_qr/qris-statis.png",
+    "MIKHMON_QRIS_MERCHANT_NAME=Vandiza Tech",
+    "MIKHMON_QRIS_CODE_QUARANTINE_DAYS=14",
+    "MIKHMON_MAIL_FROM=mikhmon@vandiza.com",
     "MIKHMON_VPN_ENDPOINT=vpn.mikhmon.vandiza.com",
     "MIKHMON_VPN_WIREGUARD_PORT=51820",
 ]:
     check("env contoh memuat " + needle, needle in env)
 check("env contoh tanpa domain contoh lama", "contoh.id" not in env and "0.12.0" not in env)
+check("env contoh QR statis di luar folder publik", "storage/payment_qr/qris-statis.png" in env
+      and "public" not in env.split("MIKHMON_QRIS_STATIC_IMAGE=")[1].splitlines()[0])
+compose = read("docker-compose.yml")
+for needle in ["MIKHMON_QRIS_STATIC_IMAGE", "MIKHMON_QRIS_MERCHANT_NAME",
+               "MIKHMON_QRIS_CODE_QUARANTINE_DAYS"]:
+    check("compose meneruskan " + needle, needle in compose)
 
 for compose in ["docker-compose.yml", "docker-compose.vpn.yml"]:
     text = read(compose)
@@ -58,7 +67,7 @@ for needle in [
     "DNS only",
     "UDP 51820",
     "TCP 1195",
-    "Urutan deploy host kosong",
+    "Urutan deploy di Vandiza-server-02",
     "Checklist SMTP",
     "SPF",
     "DKIM",
@@ -67,7 +76,13 @@ for needle in [
     "Restore drill",
     "Monitoring dan alert",
     "08.00 sampai 21.00 WIB",
-    "Jangan pasang Mikhmon pada host Velonix produksi",
+    "Jangan pasang Mikhmon pada Vandiza-server-01 produksi Velonix",
+    "QRIS statis",
+    "kode unik Rp1 sampai Rp999",
+    "karantina 14 hari",
+    "ID transaksi merchant",
+    "pemeriksaan manual",
+    "nama pembayar",
 ]:
     check("runbook memuat " + needle, needle in runbook)
 
@@ -79,7 +94,11 @@ for needle in [
     "Rp15.000",
     "7 hari",
     "satu router",
-    "20 menit",
+    "kode unik Rp1 sampai Rp999",
+    "Jangan dibulatkan, tiga digit terakhir adalah penanda order Anda",
+    "nama pembayar",
+    "24 jam",
+    "pemeriksaan manual",
     "08.00 sampai 21.00 WIB",
     "support@vandiza.com",
 ]:
@@ -99,10 +118,234 @@ check("footer publik memuat jam layanan", "08.00 sampai 21.00 WIB" in index)
 landing = index[index.index("if ($path === '/'"):index.index("if ($path === '/daftar')")]
 check("landing tanpa klaim RouterOS 6", "RouterOS 6" not in landing)
 check("landing tanpa nama merchant pembayaran", "ShopeePay" not in landing)
+check("landing copy kode unik jangan dibulatkan",
+      "jangan dibulatkan karena tiga digit terakhir adalah penanda order" in landing
+      and "20 menit" not in landing)
+payments = read("src/payments.php")
+for needle in ["qris_static_config", "qris_used_unique_codes", "payment_proof_hashes",
+               "merchant_txn_id", "manual_review", "payer_names_match",
+               "BEGIN IMMEDIATE"]:
+    check("payments memuat " + needle, needle in payments)
+check("payments tanpa terbit QR dinamis per order", "issue_manual_qris" not in payments
+      and "qr_expires_at" not in payments)
+index_all = index
+check("admin tanpa unggah QR per order dan tanpa lunas tanpa verifikasi",
+      "'payment_qr'" not in index_all and "'payment_paid'" not in index_all
+      and "merchant_txn_id" in index_all and "payer_name" in index_all)
+
+# Gerbang verifikasi email dan keamanan reset serta sesi.
+auth = read("src/auth.php")
+for needle in [
+    "email_verification_ttl_seconds",
+    "password_reset_ttl_seconds",
+    "hash('sha256', $token)",
+    "'/verifikasi-email#token='",
+    "'/reset-kata-sandi#token='",
+    "session_version=session_version+1",
+    "request_email_verification_resend",
+    "notify_duplicate_registration",
+    "scrub_pending_sensitive_email",
+]:
+    check("auth memuat " + needle, needle in auth)
+bootstrap = read("src/bootstrap.php")
+for needle in [
+    "email_verifications",
+    "session_version",
+    "sensitive_expires_at",
+    "purge_sensitive_email_outbox",
+    "production_base_url",
+    "MIKHMON_BASE_URL production wajib persis",
+]:
+    check("bootstrap memuat " + needle, needle in bootstrap)
+check("tautan token tidak memakai query string",
+      "?token=" not in auth and "?token=" not in index
+      and "?token=" not in read("src/admin_customers.php"))
+check("compose base URL production terkunci",
+      read("docker-compose.yml").count(
+          "MIKHMON_BASE_URL: ${MIKHMON_BASE_URL:-https://mikhmon.vandiza.com}") == 2)
+check("Caddy menghapus token dari access log", "delete token" in caddy)
+dockerfile = read("Dockerfile")
+check("Apache access log tanpa query string",
+      "%U" in dockerfile and "CustomLog /dev/stdout" in dockerfile)
+check("app.js memindahkan token fragment ke formulir",
+      "#token=" in read("public/assets/app.js")
+      and "replaceState" in read("public/assets/app.js"))
+check("copy publik trial mulai sesudah verifikasi email",
+      "sejak email Anda terverifikasi" in public
+      and "hari email terverifikasi" in public)
+check("index gerbang belum terverifikasi",
+      "/verifikasi-email" in index and "account_email_verified" in index)
+check("pembayaran menolak belum terverifikasi",
+      "Verifikasi email Anda dulu sebelum membuat order" in payments)
+check("VPN menolak belum terverifikasi",
+      "Verifikasi email Anda dulu sebelum membuat VPN" in read("src/vpn.php"))
 
 deploy = read("scripts/deploy.sh")
 check("deploy menolak secret contoh", "secret contoh di .env belum diganti" in deploy)
 check("deploy membaca flag VPN dari env", "MIKHMON_VPN_ENABLED" in deploy and "env_value" in deploy)
+check("deploy menolak base URL production yang salah",
+      "MIKHMON_BASE_URL production wajib persis https://mikhmon.vandiza.com" in deploy)
+
+# Gerbang trusted proxy, rate limit endpoint mahal, pengerasan admin.
+check("env contoh proxy tepercaya eksplisit",
+      "MIKHMON_TRUSTED_PROXIES=172.30.77.1/32,127.0.0.1/32,::1/128" in env
+      and "MIKHMON_TRUST_PROXY=" not in env)
+check("env contoh faktor kedua admin TOTP mode normal",
+      "MIKHMON_ADMIN_ACCESS_MODE=totp" in env
+      and "Mode off hanya darurat" in env)
+compose_text = read("docker-compose.yml")
+check("compose subnet Docker dipin untuk gateway Caddy",
+      "subnet: 172.30.77.0/24" in compose_text
+      and "gateway: 172.30.77.1" in compose_text
+      and "MIKHMON_TRUSTED_PROXIES" in compose_text
+      and "MIKHMON_TRUST_PROXY" not in compose_text)
+vpn_compose = read("docker-compose.vpn.yml")
+check("compose VPN agent pada jaringan dipin yang sama",
+      "mikhmon_net" in vpn_compose and "networks: !override []" in vpn_compose)
+check("Caddy menulis ulang header forwarded dari koneksi langsung",
+      "header_up X-Forwarded-For {remote_host}" in caddy
+      and "header_up X-Forwarded-Proto {scheme}" in caddy)
+for needle in ["trusted_proxy_cidrs", "function client_ip", "function request_is_https",
+               "rate_limit_events", "function rate_limit_allow",
+               "function expensive_rate_allow", "function generate_voucher_rate_allow",
+               "function ensure_admin_from_env", "admin_env_dinonaktifkan",
+               "MIKHMON_TRUSTED_PROXIES tidak boleh mempercayai semua alamat"]:
+    check("bootstrap memuat " + needle, needle in bootstrap)
+check("header forwarded hanya dibaca dari proxy tepercaya",
+      "ip_is_trusted_proxy($remote)" in bootstrap
+      and "MIKHMON_TRUST_PROXY') === '1'" not in bootstrap
+      and "MIKHMON_TRUST_PROXY') === '1'" not in index)
+check("index memakai IP klien bukan REMOTE_ADDR mentah",
+      "REMOTE_ADDR" not in index and "client_ip()" in index
+      and "REMOTE_ADDR" not in read("src/operator.php"))
+for needle in ["admin_step_up_confirm", "admin_step_up_fresh",
+               "admin_password_fresh_confirm", "admin_second_factor_ready",
+               "MIKHMON_ADMIN_ACCESS_MODE", "admin_totp_begin_pending",
+               "admin_totp_confirm_pending", "admin_totp_login_verify",
+               "admin_totp_regenerate_recovery", "admin_totp_reset_account",
+               "admin_totp_aktivasi", "admin_totp_login_berhasil",
+               "admin_totp_login_gagal", "admin_totp_recovery_dipakai",
+               "admin_totp_recovery_regenerasi", "admin_totp_reset_darurat",
+               "hash_hmac('sha256', admin_recovery_code_normalize($code), app_key())",
+               "random_bytes(20)", "last_counter<?"]:
+    check("auth memuat " + needle, needle in auth)
+for needle in ["admin_totp", "admin_recovery_codes", "delete_admin_totp_rows"]:
+    check("bootstrap memuat " + needle, needle in bootstrap)
+for needle in ["admin_step_up", "god_confirm", "admin_password",
+               "Faktor kedua admin belum aktif, mode off darurat",
+               "/admin/aktivasi-totp", "/admin/verifikasi-totp",
+               "/admin/recovery-codes", "admin_totp_regen_recovery",
+               "qr_svg($pendingSecret['otpauth_uri']", "admin_no_store_headers",
+               "require_admin_full", "vpn_god_fingerprint",
+               "expensive_rate_allow('buat-order'",
+               "expensive_rate_allow('unggah-bukti-bayar'",
+               "expensive_rate_allow('vpn-buat-rotasi'",
+               "expensive_rate_allow('unduh-vpn-owner'",
+               "expensive_rate_allow('unduh-berkas-pembayaran'",
+               "expensive_rate_allow('unduh-tema-login'"]:
+    check("index memuat " + needle, needle in index)
+operator = read("src/operator.php")
+for needle in ["expensive_rate_allow('refresh-router'",
+               "generate_voucher_rate_allow",
+               "expensive_rate_allow('sinkron-voucher'",
+               "expensive_rate_allow('cetak-batch'",
+               "expensive_rate_allow('export-laporan'",
+               "expensive_rate_allow('backup-router'",
+               "expensive_rate_allow('uji-router'"]:
+    check("operator memuat " + needle, needle in operator)
+vpn = read("src/vpn.php")
+check("rotasi god mencatat sidik lama dan baru",
+      "vpn_public_key_fingerprint" in vpn and "sidik lama" in vpn
+      and "sidik baru" in vpn and "vpn_god_rotate_pending" in vpn)
+admin_customers = read("src/admin_customers.php")
+check("suspend mencabut sesi dan token",
+      "session_version = session_version + 1" in admin_customers
+      and "UPDATE password_resets SET used_at" in admin_customers)
+check("deploy menolak production tanpa proxy tepercaya eksplisit",
+      "MIKHMON_TRUSTED_PROXIES production wajib diisi eksplisit" in deploy)
+check("deploy menerima totp dan off darurat, menolak mode lain",
+      "ADMIN_ACCESS_MODE" in deploy
+      and "hanya boleh totp untuk mode normal atau off untuk darurat" in deploy
+      and "mode darurat tanpa TOTP admin" in deploy)
+check("compose bawaan mode TOTP admin",
+      compose_text.count("MIKHMON_ADMIN_ACCESS_MODE: ${MIKHMON_ADMIN_ACCESS_MODE:-totp}") == 2)
+reset_script = read("scripts/admin_totp_reset.php")
+check("reset TOTP darurat hanya CLI dengan konfirmasi eksplisit",
+      "php_sapi_name() !== 'cli'" in reset_script
+      and "--konfirmasi=RESET-TOTP-ADMIN" in reset_script
+      and "admin_totp_reset_account" in reset_script
+      and "akses shell server Bagus atau operator berwenang" in reset_script)
+check("panel tanpa tombol mematikan TOTP",
+      "admin_totp_disable" not in index and "totp_off" not in index
+      and "TOTP tidak bisa dimatikan dari panel" in index)
+check("worker membersihkan catatan rate limit",
+      "DELETE FROM rate_limit_events" in read("scripts/worker.php"))
+for needle in ["MIKHMON_TRUSTED_PROXIES", "172.30.77.1",
+               "Konfirmasi kata sandi admin", "sidik kunci god",
+               "Rotasi admin lewat environment", "Faktor kedua admin",
+               "MIKHMON_ADMIN_ACCESS_MODE=totp", "recovery codes",
+               "scripts/admin_totp_reset.php", "RESET-TOTP-ADMIN",
+               "aktivasi TOTP baru", "TOTP"]:
+    check("runbook memuat " + needle, needle in runbook)
+
+# Gerbang legal dan dokumen operasi.
+readme = read("README.md")
+onboarding = read("docs/onboarding-trial.md")
+backup_doc = read("docs/backup-restore-rollback-monitoring.md")
+vpn_doc = read("docs/vpn-runbook.md")
+checklist = read("docs/checklist-review.md")
+for name, text in [
+    ("README", readme), ("runbook", runbook),
+    ("backup", backup_doc), ("vpn", vpn_doc), ("checklist", checklist),
+]:
+    check(name + " menyebut Vandiza-server-02", "Vandiza-server-02" in text or "server-02" in text)
+for needle in [
+    "satu akun satu router",
+    "Standar hanya VPN router",
+    "satu akses owner",
+    "Salah nominal, bayar dua kali",
+    "jangan menambah kekurangan",
+    "Retensi yang benar sekarang",
+    "metadata",
+    "audit log belum dibersihkan otomatis",
+    "backup lokal bergulir",
+    "Permintaan hapus akun dan data",
+    "Belum ada tombol hapus akun mandiri",
+    "daftar akun terhapus",
+    "Keputusan Bagus yang masih dibutuhkan",
+    "identitas penyedia layanan",
+    "Perlakuan pajak",
+    "Hukum yang berlaku",
+    "tidak menjanjikan bantuan 24 jam atau tim",
+]:
+    check("runbook legal memuat " + needle, needle in " ".join(runbook.split()))
+check("runbook tanpa rencana VPS baru atau host kosong",
+      "VPS belum dibeli" not in runbook and "beli VPS khusus" not in runbook
+      and "Urutan deploy host kosong" not in runbook)
+check("README tanpa VPS khusus belum dibeli",
+      "VPS khusus belum dibeli" not in readme and "host khusus terpisah" not in readme)
+for needle in [
+    "Batas router dan VPN Remote",
+    "Berhenti dan menghapus akun",
+    "Catatan pengiriman tanpa isi token",
+    "penanda berkas bukti",
+    "Bila Anda membayar dua kali",
+    "penghapusan akun dan data",
+    "jangan menambah kekurangan",
+]:
+    check("copy publik legal memuat " + needle, needle in public)
+check("copy publik tanpa janji bantuan 24 jam atau tim besar",
+      "24/7" not in public and "tim besar" not in public
+      and "sepanjang hari" not in public)
+check("onboarding salah nominal dan hapus akun",
+      "Salah nominal, bayar dua kali" in onboarding
+      and "Permintaan" in onboarding and "hapus akun" in onboarding)
+check("checklist gerbang legal lengkap",
+      "## Legal dan dokumen operasi" in checklist
+      and "Isolasi Vandiza-server-02" in checklist
+      and "Keputusan legal Bagus" in checklist)
+check("env contoh server-02 terisolasi",
+      "Vandiza-server-02" in env and "host khusus Mikhmon" not in env)
 
 if failures:
     print("\nHasil: %d gagal" % len(failures))

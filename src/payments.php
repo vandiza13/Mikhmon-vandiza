@@ -1,81 +1,330 @@
 <?php
 declare(strict_types=1);
 
-function create_payment_order(array $account, string $plan, int $months = 1): array {
-    $plan = $plan === 'plus' ? 'plus' : 'standar';
-    $months = max(1, min(12, $months));
-    $amount = plan_price($plan) * $months;
-    expire_payment_orders();
-    $st = central_db()->prepare("SELECT * FROM payment_orders WHERE account_id=? AND plan=? AND months=? AND status IN ('pending','awaiting_verification') ORDER BY id DESC LIMIT 1");
-    $st->execute([(int)$account['id'], $plan, $months]);
-    $existing = $st->fetch();
-    if ($existing) return $existing;
-    $reference = 'MIK-' . date('Ymd') . '-' . strtoupper(bin2hex(random_bytes(5)));
-    $provider = strtolower(envv('MIKHMON_PAYMENT_PROVIDER', 'manual'));
-    if ($provider === 'manual') $provider = 'manual_qris_shopeepay';
-    if (!in_array($provider, ['manual_qris_shopeepay', 'tripay', 'duitku'], true)) $provider = 'manual_qris_shopeepay';
-    $now = date('c');
-    central_db()->prepare("INSERT INTO payment_orders(account_id,reference,plan,amount,months,provider,status,expires_at,created_at,updated_at) VALUES(?,?,?,?,?,?,'pending',?,?,?)")
-        ->execute([(int)$account['id'], $reference, $plan, $amount, $months, $provider,
-            date('c', time() + 86400), $now, $now]);
-    $order = payment_order_by_reference($reference);
-    if ($provider !== 'manual_qris_shopeepay') {
-        $checkout = create_gateway_checkout($order, $account);
-        if (!empty($checkout['checkout_url']) || !empty($checkout['provider_reference'])) {
-            central_db()->prepare("UPDATE payment_orders SET checkout_url=?, provider_reference=?, updated_at=? WHERE id=?")
-                ->execute([$checkout['checkout_url'] ?? null, $checkout['provider_reference'] ?? null, date('c'), (int)$order['id']]);
-            $order = payment_order_by_reference($reference);
-        } elseif (empty($checkout['ok'])) {
-            central_db()->prepare("UPDATE payment_orders SET provider='manual_qris_shopeepay', updated_at=? WHERE id=?")
-                ->execute([date('c'), (int)$order['id']]);
-            $order = payment_order_by_reference($reference);
-            $order['gateway_error'] = $checkout['message'] ?? 'Gateway belum siap.';
+/**
+ * Pembayaran Mikhmon.
+ *
+ * Jalur peluncuran terkunci Bagus 24 Desember 2026: satu QRIS statis
+ * ShopeePay Merchant untuk semua order. Total transfer adalah harga paket
+ * ditambah kode unik Rp1 sampai Rp999. Kode unik tidak dipakai order terbuka
+ * lain dan tidak dipakai ulang selama masa karantina sesudah order tertutup.
+ * Pelanggan wajib menulis nama pembayar dan mengunggah bukti. Admin
+ * mencocokkan nominal persis, nama pembayar, waktu, dan bukti terhadap
+ * riwayat merchant, lalu memasukkan ID transaksi merchant. ID transaksi
+ * merchant dan berkas bukti yang sama tidak bisa dipakai untuk order lain.
+ * Nominal yang tidak cocok masuk pemeriksaan manual, bukan aktivasi.
+ * Aktivasi idempotent dan setiap langkah teraudit.
+ *
+ * Kolom amount selalu total yang harus ditransfer. Kolom base_amount adalah
+ * harga paket sebelum kode unik. Order gateway lama yang belum aktif tetap
+ * memakai amount sebagai nominal gateway tanpa kode unik.
+ */
+
+function payment_open_statuses(): array {
+    return ['pending', 'awaiting_verification', 'manual_review'];
+}
+function payment_order_ttl_hours(): int {
+    return 24;
+}
+function qris_code_quarantine_days(): int {
+    $days = (int)envv('MIKHMON_QRIS_CODE_QUARANTINE_DAYS', '14');
+    return max(1, min(90, $days));
+}
+function qris_merchant_display_name(): string {
+    $name = trim(envv('MIKHMON_QRIS_MERCHANT_NAME', 'Vandiza Tech'));
+    return $name !== '' ? mb_substr($name, 0, 80) : 'Vandiza Tech';
+}
+function qris_static_image_path(): string {
+    $path = trim(envv('MIKHMON_QRIS_STATIC_IMAGE'));
+    if ($path !== '') return $path;
+    return storage_dir() . '/payment_qr/qris-statis.png';
+}
+/** Konfigurasi QR statis dari berkas aman di luar folder publik dan repo. */
+function qris_static_config(): array {
+    static $config = null;
+    if ($config !== null) return $config;
+    $path = qris_static_image_path();
+    $config = ['ready' => false, 'path' => $path, 'mime' => '',
+        'merchant_name' => qris_merchant_display_name()];
+    $realPath = is_file($path) ? realpath($path) : false;
+    $publicDir = realpath(dirname(__DIR__) . '/public');
+    if ($realPath !== false && $publicDir !== false
+        && str_starts_with($realPath, $publicDir . DIRECTORY_SEPARATOR)) {
+        // QR statis tidak boleh ditaruh di folder publik.
+        return $config;
+    }
+    if (is_file($path)) {
+        $size = (int)filesize($path);
+        $mime = (new finfo(FILEINFO_MIME_TYPE))->file($path) ?: '';
+        if ($size > 0 && $size <= 5 * 1024 * 1024
+            && in_array($mime, ['image/jpeg', 'image/png', 'image/webp'], true)) {
+            $config['ready'] = true;
+            $config['mime'] = $mime;
         }
     }
-    audit((int)$account['id'], 'payment_order', $reference . ' ' . $plan . ' ' . $amount);
-    queue_email((string)$account['email'], 'Order pembayaran Mikhmon ' . $reference,
-        "Halo {$account['name']},\n\nOrder $reference sebesar " . rupiah($amount) . " sudah dibuat. Pembayaran berlaku 20 menit dan wajib kirim bukti bayar untuk verifikasi di menu Langganan.\n\nVandiza Tech");
-    $adminEmail = envv('MIKHMON_ADMIN_EMAIL');
-    if ($adminEmail !== '') queue_email($adminEmail, 'Order QRIS ShopeePay baru ' . $reference,
-        "Order $reference dari {$account['business']} sebesar " . rupiah($amount) . " menunggu QRIS dinamis ShopeePay Merchant nomor Vandiza Tech.");
-    return $order;
+    return $config;
+}
+function payment_provider_resolved(): string {
+    $provider = strtolower(envv('MIKHMON_PAYMENT_PROVIDER', 'manual'));
+    if ($provider === 'manual') $provider = 'manual_qris_shopeepay';
+    if (!in_array($provider, ['manual_qris_shopeepay', 'tripay', 'duitku'], true)) {
+        $provider = 'manual_qris_shopeepay';
+    }
+    return $provider;
 }
 function payment_order_by_reference(string $reference): ?array {
     $st = central_db()->prepare("SELECT * FROM payment_orders WHERE reference=?");
     $st->execute([$reference]);
     return $st->fetch() ?: null;
 }
-function mark_payment_paid(string $reference, string $provider, string $providerReference = ''): array {
+function payment_account_by_id(int $id): ?array {
+    $st = central_db()->prepare("SELECT * FROM accounts WHERE id=?");
+    $st->execute([$id]);
+    return $st->fetch() ?: null;
+}
+
+/** Kode yang sedang terpakai order terbuka atau masih karantina. */
+function qris_used_unique_codes(PDO $db): array {
+    $used = [];
+    $rows = $db->query("SELECT unique_code FROM payment_orders
+        WHERE unique_code IS NOT NULL
+        AND status IN ('pending','awaiting_verification','manual_review')")->fetchAll();
+    foreach ($rows as $row) $used[(int)$row['unique_code']] = true;
+    $cutoff = time() - qris_code_quarantine_days() * 86400;
+    $st = $db->prepare("SELECT unique_code, COALESCE(closed_at, updated_at) AS closed_ref
+        FROM payment_orders
+        WHERE unique_code IS NOT NULL
+        AND status IN ('paid','rejected','expired')
+        AND COALESCE(closed_at, updated_at) >= ?");
+    $st->execute([date('Y-m-d', $cutoff - 2 * 86400)]);
+    foreach ($st->fetchAll() as $row) {
+        $closedAt = strtotime((string)$row['closed_ref']);
+        if ($closedAt !== false && $closedAt >= $cutoff) {
+            $used[(int)$row['unique_code']] = true;
+        }
+    }
+    return $used;
+}
+
+function create_payment_order(array $account, string $plan, int $months = 1): array {
+    // Baca ulang akun dari database, jangan percaya salinan lama di sesi.
+    // Akun yang emailnya belum terverifikasi tidak boleh membuat order.
+    $freshAccount = payment_account_by_id((int)($account['id'] ?? 0));
+    if (!$freshAccount || !account_email_verified($freshAccount)) {
+        return ['error' => 'Verifikasi email Anda dulu sebelum membuat order pembayaran.',
+            'reference' => '', 'amount' => 0, 'base_amount' => 0,
+            'unique_code' => null, 'status' => 'pending',
+            'provider' => payment_provider_resolved()];
+    }
+    $account = $freshAccount;
+    $plan = $plan === 'plus' ? 'plus' : 'standar';
+    $months = max(1, min(12, $months));
+    $baseAmount = plan_price($plan) * $months;
+    $provider = payment_provider_resolved();
+    expire_payment_orders();
     $db = central_db();
-    $db->beginTransaction();
+    $findOpen = static function () use ($db, $account, $plan, $months) {
+        $st = $db->prepare("SELECT * FROM payment_orders WHERE account_id=? AND plan=? AND months=?
+            AND status IN ('pending','awaiting_verification','manual_review') ORDER BY id DESC LIMIT 1");
+        $st->execute([(int)$account['id'], $plan, $months]);
+        return $st->fetch() ?: null;
+    };
+    $existing = $findOpen();
+    if ($existing) return $existing;
+
+    $reference = 'MIK-' . date('Ymd') . '-' . strtoupper(bin2hex(random_bytes(5)));
+    $now = date('c');
+    $expiresAt = date('c', time() + payment_order_ttl_hours() * 3600);
+    $uniqueCode = null;
+    $amount = $baseAmount;
+
+    if ($provider === 'manual_qris_shopeepay') {
+        // Alokasi kode dan insert order dalam satu transaksi tulis agar dua
+        // order bersamaan tidak mendapat kode yang sama.
+        $db->exec('BEGIN IMMEDIATE');
+        try {
+            $existing = $findOpen();
+            if ($existing) {
+                $db->exec('COMMIT');
+                return $existing;
+            }
+            $used = qris_used_unique_codes($db);
+            $free = [];
+            for ($code = 1; $code <= 999; $code++) {
+                if (!isset($used[$code])) $free[] = $code;
+            }
+            if ($free === []) {
+                $db->exec('ROLLBACK');
+                audit((int)$account['id'], 'payment_code_exhausted', $plan . ' ' . $months . ' bulan');
+                return ['error' => 'Kode pembayaran sedang penuh. Coba lagi nanti atau hubungi Vandiza Tech.',
+                    'reference' => '', 'amount' => $baseAmount, 'base_amount' => $baseAmount,
+                    'unique_code' => null, 'status' => 'pending', 'provider' => $provider];
+            }
+            $uniqueCode = $free[random_int(0, count($free) - 1)];
+            $amount = $baseAmount + $uniqueCode;
+            $db->prepare("INSERT INTO payment_orders(account_id,reference,plan,amount,base_amount,unique_code,months,provider,status,expires_at,created_at,updated_at)
+                VALUES(?,?,?,?,?,?,?,?,'pending',?,?,?)")
+                ->execute([(int)$account['id'], $reference, $plan, $amount, $baseAmount, $uniqueCode,
+                    $months, $provider, $expiresAt, $now, $now]);
+            $db->exec('COMMIT');
+        } catch (Throwable $ex) {
+            try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
+            throw $ex;
+        }
+    } else {
+        $db->prepare("INSERT INTO payment_orders(account_id,reference,plan,amount,base_amount,unique_code,months,provider,status,expires_at,created_at,updated_at)
+            VALUES(?,?,?,?,?,NULL,?,?,'pending',?,?,?)")
+            ->execute([(int)$account['id'], $reference, $plan, $amount, $baseAmount,
+                $months, $provider, $expiresAt, $now, $now]);
+    }
+    $order = payment_order_by_reference($reference);
+
+    if ($provider !== 'manual_qris_shopeepay') {
+        $checkout = create_gateway_checkout($order, $account);
+        if (!empty($checkout['checkout_url']) || !empty($checkout['provider_reference'])) {
+            $db->prepare("UPDATE payment_orders SET checkout_url=?, provider_reference=?, updated_at=? WHERE id=?")
+                ->execute([$checkout['checkout_url'] ?? null, $checkout['provider_reference'] ?? null, date('c'), (int)$order['id']]);
+            $order = payment_order_by_reference($reference);
+        } elseif (empty($checkout['ok'])) {
+            // Gateway belum siap berarti order ini belum punya jalur bayar.
+            // Tutup order gateway dan buat order QRIS statis berkode unik.
+            $db->prepare("UPDATE payment_orders SET status='expired', closed_at=?, review_note=?, updated_at=? WHERE id=?")
+                ->execute([date('c'), 'Gateway belum siap, diganti QRIS statis kode unik.', date('c'), (int)$order['id']]);
+            audit((int)$account['id'], 'payment_gateway_fallback', $reference);
+            putenv('MIKHMON_PAYMENT_PROVIDER=manual');
+            try {
+                $fallback = create_payment_order($account, $plan, $months);
+            } finally {
+                putenv('MIKHMON_PAYMENT_PROVIDER=' . $provider);
+            }
+            if (empty($fallback['error'])) {
+                $fallback['gateway_error'] = $checkout['message'] ?? 'Gateway belum siap.';
+            }
+            return $fallback;
+        }
+    }
+
+    audit((int)$account['id'], 'payment_order', $reference . ' ' . $plan . ' total ' . $amount
+        . ($uniqueCode !== null ? ' kode unik ' . $uniqueCode : ''));
+    if ($provider === 'manual_qris_shopeepay') {
+        queue_email((string)$account['email'], 'Order pembayaran Mikhmon ' . $reference,
+            "Halo {$account['name']},\n\nOrder $reference untuk paket " . plan_label($plan) . " $months bulan sudah dibuat.\n"
+            . 'Harga paket ' . rupiah($baseAmount) . ' ditambah kode unik ' . rupiah((int)$uniqueCode)
+            . ' menjadi total ' . rupiah($amount) . ".\n"
+            . 'Pindai kode QRIS di menu Langganan lalu transfer persis ' . rupiah($amount)
+            . '. Jangan dibulatkan, tiga digit terakhir adalah penanda order Anda. Periksa nama penerima '
+            . qris_merchant_display_name() . " sebelum membayar.\n"
+            . 'Order berlaku sampai ' . date('d M Y H:i', strtotime($expiresAt)) . " WIB. Sesudah membayar, wajib isi nama pembayar dan unggah bukti bayar di menu Langganan. Masa aktif bertambah sesudah pembayaran terverifikasi pada pukul 08.00 sampai 21.00 WIB.\n\nVandiza Tech");
+        $adminEmail = envv('MIKHMON_ADMIN_EMAIL');
+        if ($adminEmail !== '') {
+            $qrNote = qris_static_config()['ready']
+                ? 'QRIS statis sudah terpasang.'
+                : 'PERINGATAN, berkas QRIS statis belum terpasang pada konfigurasi server.';
+            queue_email($adminEmail, 'Order QRIS statis kode unik baru ' . $reference,
+                "Order $reference dari {$account['business']} paket " . plan_label($plan) . " $months bulan. "
+                . 'Harga ' . rupiah($baseAmount) . ' kode unik ' . rupiah((int)$uniqueCode)
+                . ' total persis ' . rupiah($amount) . '. Berlaku sampai '
+                . date('d M Y H:i', strtotime($expiresAt)) . " WIB. $qrNote");
+        }
+    } else {
+        queue_email((string)$account['email'], 'Order pembayaran Mikhmon ' . $reference,
+            "Halo {$account['name']},\n\nOrder $reference sebesar " . rupiah($amount)
+            . " sudah dibuat. Selesaikan pembayaran di menu Langganan.\n\nVandiza Tech");
+    }
+    return $order;
+}
+
+/**
+ * Tandai order lunas tepat satu kali. Pemanggilan ulang pada order yang
+ * sudah lunas tidak menambah masa aktif lagi. Bila ID transaksi merchant
+ * disertakan, ID itu wajib belum pernah dipakai order lain.
+ */
+function mark_payment_paid(string $reference, string $provider, string $providerReference = '', array $match = []): array {
+    $db = central_db();
+    $merchantTxnId = trim((string)($match['merchant_txn_id'] ?? ''));
+    $db->exec('BEGIN IMMEDIATE');
     try {
         $st = $db->prepare("SELECT * FROM payment_orders WHERE reference=?");
         $st->execute([$reference]);
         $order = $st->fetch();
-        if (!$order) { $db->rollBack(); return ['ok' => false, 'message' => 'Order tidak ditemukan.']; }
-        if ($order['status'] === 'paid') { $db->commit(); return ['ok' => true, 'message' => 'Order sudah lunas.', 'order' => $order]; }
-        if (!in_array($order['status'], ['pending','awaiting_verification'], true)) { $db->rollBack(); return ['ok' => false, 'message' => 'Order tidak bisa dilunasi.']; }
-        $st = $db->prepare("SELECT * FROM accounts WHERE id=?");
-        $st->execute([(int)$order['account_id']]);
-        $account = $st->fetch();
-        if (!$account) { $db->rollBack(); return ['ok' => false, 'message' => 'Akun tidak ditemukan.']; }
+        if (!$order) {
+            $db->exec('ROLLBACK');
+            return ['ok' => false, 'message' => 'Order tidak ditemukan.'];
+        }
+        if ($order['status'] === 'paid') {
+            $storedTxn = trim((string)($order['merchant_txn_id'] ?? ''));
+            if ($merchantTxnId !== '' && $storedTxn !== ''
+                && strtoupper($merchantTxnId) !== strtoupper($storedTxn)) {
+                $db->exec('ROLLBACK');
+                return ['ok' => false, 'conflict' => 'already_paid_other_txn',
+                    'message' => 'Order sudah lunas dengan ID transaksi merchant lain.', 'order' => $order];
+            }
+            $db->exec('COMMIT');
+            return ['ok' => true, 'message' => 'Order sudah lunas.', 'order' => $order];
+        }
+        if (!in_array($order['status'], payment_open_statuses(), true)) {
+            $db->exec('ROLLBACK');
+            return ['ok' => false, 'message' => 'Order tidak bisa dilunasi.'];
+        }
+        if ($merchantTxnId !== '') {
+            $st = $db->prepare("SELECT reference FROM payment_orders
+                WHERE merchant_txn_id IS NOT NULL AND UPPER(merchant_txn_id)=UPPER(?) AND id<>?");
+            $st->execute([$merchantTxnId, (int)$order['id']]);
+            $other = $st->fetch();
+            if ($other) {
+                $db->exec('ROLLBACK');
+                return ['ok' => false, 'conflict' => 'merchant_txn_reused',
+                    'message' => 'ID transaksi merchant sudah dipakai order ' . $other['reference'] . '.',
+                    'order' => $order];
+            }
+        }
+        $account = payment_account_by_id((int)$order['account_id']);
+        if (!$account) {
+            $db->exec('ROLLBACK');
+            return ['ok' => false, 'message' => 'Akun tidak ditemukan.'];
+        }
+        if (!account_email_verified($account)) {
+            // Order lama dari sebelum gerbang verifikasi tidak boleh
+            // mengaktifkan masa aktif sebelum email pemilik terverifikasi.
+            $db->exec('ROLLBACK');
+            return ['ok' => false,
+                'message' => 'Email pelanggan belum terverifikasi. Minta pelanggan memverifikasi email dulu, lalu setujui lagi.'];
+        }
         $base = max(strtotime((string)$account['sub_until']), strtotime(date('Y-m-d')));
         $until = date('Y-m-d', strtotime('+' . (30 * (int)$order['months']) . ' days', $base));
+        $now = date('c');
         $db->prepare("UPDATE accounts SET plan=?, sub_until=? WHERE id=?")
             ->execute([$order['plan'], $until, (int)$account['id']]);
-        $db->prepare("UPDATE payment_orders SET status='paid', provider=?, provider_reference=?, paid_at=?, updated_at=? WHERE id=?")
-            ->execute([$provider, $providerReference !== '' ? $providerReference : $order['provider_reference'], date('c'), date('c'), (int)$order['id']]);
-        $db->commit();
-        audit((int)$account['id'], 'payment_paid', $reference . ' sampai ' . $until);
-        queue_email((string)$account['email'], 'Pembayaran Mikhmon diterima',
-            "Halo {$account['name']},\n\nPembayaran {$reference} sudah diterima. Paket " . plan_label((string)$order['plan']) .
-            " aktif sampai $until.\n\nTerima kasih.\nVandiza Tech");
-        return ['ok' => true, 'message' => 'Pembayaran lunas, masa aktif sampai ' . $until . '.', 'order' => payment_order_by_reference($reference)];
+        $db->prepare("UPDATE payment_orders SET status='paid', provider=?, provider_reference=?,
+                merchant_txn_id=?, matched_amount=?, matched_payer_name=?, matched_paid_at=?,
+                review_note=?, reviewed_by=?, reviewed_at=?, paid_at=?, closed_at=?, updated_at=?
+            WHERE id=?")
+            ->execute([$provider,
+                $providerReference !== '' ? $providerReference : $order['provider_reference'],
+                $merchantTxnId !== '' ? $merchantTxnId : $order['merchant_txn_id'],
+                isset($match['matched_amount']) ? (int)$match['matched_amount'] : $order['matched_amount'],
+                isset($match['matched_payer_name']) ? (string)$match['matched_payer_name'] : $order['matched_payer_name'],
+                isset($match['matched_paid_at']) ? (string)$match['matched_paid_at'] : $order['matched_paid_at'],
+                isset($match['review_note']) ? (string)$match['review_note'] : $order['review_note'],
+                isset($match['reviewed_by']) ? (int)$match['reviewed_by'] : $order['reviewed_by'],
+                isset($match['reviewed_by']) ? $now : $order['reviewed_at'],
+                $now, $now, $now, (int)$order['id']]);
+        $db->exec('COMMIT');
     } catch (Throwable $ex) {
-        if ($db->inTransaction()) $db->rollBack();
+        try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
         throw $ex;
     }
+    audit((int)$account['id'], 'payment_paid', $reference . ' total ' . (int)$order['amount']
+        . ($merchantTxnId !== '' ? ' id merchant ' . $merchantTxnId : '')
+        . ' sampai ' . $until);
+    queue_email((string)$account['email'], 'Pembayaran Mikhmon diterima',
+        "Halo {$account['name']},\n\nPembayaran {$reference} sebesar " . rupiah((int)$order['amount'])
+        . ' sudah diterima. Paket ' . plan_label((string)$order['plan'])
+        . " aktif sampai $until.\n\nTerima kasih.\nVandiza Tech");
+    return ['ok' => true, 'message' => 'Pembayaran lunas, masa aktif sampai ' . $until . '.',
+        'order' => payment_order_by_reference($reference)];
 }
+
 function http_json_post(string $url, array $payload, array $headers = []): array {
     $ch = curl_init($url);
     curl_setopt_array($ch, [
@@ -172,33 +421,42 @@ function record_payment_event(string $provider, string $eventKey, string $refere
 
 function payment_status_label(string $status): string {
     return [
-        'pending' => 'Menunggu QR atau pembayaran',
+        'pending' => 'Menunggu pembayaran dan bukti',
         'awaiting_verification' => 'Menunggu verifikasi',
+        'manual_review' => 'Pemeriksaan manual',
         'paid' => 'Lunas',
         'rejected' => 'Ditolak',
         'expired' => 'Kedaluwarsa',
     ][$status] ?? $status;
 }
 function payment_provider_label_customer(string $provider): string {
-    return 'Pembayaran';
+    return 'Pembayaran QRIS';
 }
 function payment_provider_label(string $provider): string {
     return [
-        'manual' => 'QRIS ShopeePay Merchant',
-        'manual_qris_shopeepay' => 'QRIS ShopeePay Merchant',
+        'manual' => 'QRIS statis ShopeePay Merchant',
+        'manual_qris_shopeepay' => 'QRIS statis ShopeePay Merchant',
         'duitku' => 'Duitku QRIS',
         'tripay' => 'Tripay QRIS',
     ][$provider] ?? $provider;
 }
+/** Hanya order yang belum ada buktinya yang kedaluwarsa sendiri. */
 function expire_payment_orders(): int {
     $db = central_db();
-    $st = $db->prepare("SELECT * FROM payment_orders WHERE status IN ('pending','awaiting_verification') AND expires_at IS NOT NULL AND expires_at<?");
+    $st = $db->prepare("SELECT * FROM payment_orders WHERE status='pending'
+        AND (proof_file IS NULL OR proof_file='')
+        AND expires_at IS NOT NULL AND expires_at<?");
     $st->execute([date('c')]);
     $rows = $st->fetchAll();
     foreach ($rows as $order) {
-        $db->prepare("UPDATE payment_orders SET status='expired', updated_at=? WHERE id=? AND status IN ('pending','awaiting_verification')")
-            ->execute([date('c'), (int)$order['id']]);
-        audit((int)$order['account_id'], 'payment_expired', (string)$order['reference']);
+        $now = date('c');
+        $st = $db->prepare("UPDATE payment_orders SET status='expired', closed_at=?, updated_at=?
+            WHERE id=? AND status='pending'");
+        $st->execute([$now, $now, (int)$order['id']]);
+        if ($st->rowCount() > 0) {
+            audit((int)$order['account_id'], 'payment_expired', (string)$order['reference']
+                . ' kode unik ' . (int)($order['unique_code'] ?? 0) . ' masuk karantina');
+        }
     }
     return count($rows);
 }
@@ -207,86 +465,283 @@ function payment_file_dir(string $kind): string {
     if (!is_dir($dir)) mkdir($dir, 0770, true);
     return $dir;
 }
-function store_payment_upload(array $file, string $kind): array {
+function store_payment_upload(array $file): array {
     if (($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK || empty($file['tmp_name']) || !is_uploaded_file($file['tmp_name'])) {
         return ['ok' => false, 'message' => 'Berkas tidak terbaca.'];
     }
     $size = (int)($file['size'] ?? 0);
     if ($size <= 0 || $size > 5 * 1024 * 1024) return ['ok' => false, 'message' => 'Ukuran berkas maksimal 5 MB.'];
     $mime = (new finfo(FILEINFO_MIME_TYPE))->file($file['tmp_name']) ?: '';
-    $allowed = $kind === 'qr'
-        ? ['image/jpeg' => 'jpg', 'image/png' => 'png', 'image/webp' => 'webp']
-        : ['image/jpeg' => 'jpg', 'image/png' => 'png', 'image/webp' => 'webp', 'application/pdf' => 'pdf'];
+    $allowed = ['image/jpeg' => 'jpg', 'image/png' => 'png', 'image/webp' => 'webp', 'application/pdf' => 'pdf'];
     if (!isset($allowed[$mime])) return ['ok' => false, 'message' => 'Format berkas tidak didukung.'];
+    $hash = hash_file('sha256', $file['tmp_name']);
+    if ($hash === false) return ['ok' => false, 'message' => 'Berkas tidak terbaca.'];
     $name = bin2hex(random_bytes(18)) . '.' . $allowed[$mime];
-    $target = payment_file_dir($kind) . '/' . $name;
+    $target = payment_file_dir('proof') . '/' . $name;
     if (!move_uploaded_file($file['tmp_name'], $target)) return ['ok' => false, 'message' => 'Berkas gagal disimpan.'];
     @chmod($target, 0660);
-    return ['ok' => true, 'file' => $name, 'mime' => $mime];
+    return ['ok' => true, 'file' => $name, 'mime' => $mime, 'hash' => $hash];
 }
-function issue_manual_qris(string $reference, array $file, int $adminId): array {
-    expire_payment_orders();
-    $order = payment_order_by_reference($reference);
-    if (!$order || !in_array($order['status'], ['pending','awaiting_verification'], true)) {
-        return ['ok' => false, 'message' => 'Order tidak bisa diberi QR.'];
-    }
-    $stored = store_payment_upload($file, 'qr');
-    if (!$stored['ok']) return $stored;
-    if (!empty($order['qr_file'])) @unlink(payment_file_dir('qr') . '/' . basename((string)$order['qr_file']));
-    $issued = time();
-    central_db()->prepare("UPDATE payment_orders SET provider='manual_qris_shopeepay', qr_file=?, qr_mime=?, qr_issued_at=?, qr_expires_at=?, status='pending', updated_at=? WHERE id=?")
-        ->execute([$stored['file'], $stored['mime'], date('c', $issued), date('c', $issued + 1200), date('c'), (int)$order['id']]);
-    audit((int)$order['account_id'], 'payment_qr_issued', $reference . ' admin ' . $adminId);
-    $st = central_db()->prepare("SELECT * FROM accounts WHERE id=?"); $st->execute([(int)$order['account_id']]);
-    $account = $st->fetch();
-    if ($account) queue_email((string)$account['email'], 'Pembayaran Mikhmon siap ' . $reference,
-        "Halo {$account['name']},\\n\\nPembayaran order $reference sudah siap di menu Langganan. Nominal persis " . rupiah((int)$order['amount']) . ". Pembayaran berlaku 20 menit dan wajib kirim bukti bayar untuk verifikasi.\\n\\nVandiza Tech");
-    return ['ok' => true, 'message' => 'QRIS dinamis aktif 20 menit.', 'order' => payment_order_by_reference($reference)];
+function normalize_payer_name(string $name): string {
+    $name = mb_strtolower(trim($name));
+    $name = preg_replace('/[^\p{L}\p{N}]+/u', ' ', $name) ?? '';
+    return trim(preg_replace('/\s+/', ' ', $name) ?? '');
 }
-function upload_payment_proof(string $reference, int $accountId, array $file): array {
+function clean_payer_name(string $name): string {
+    return trim(preg_replace('/\s+/', ' ', $name) ?? '');
+}
+/**
+ * Nama di riwayat merchant bisa terpotong atau tertopeng. Cocok bila sama
+ * sesudah normalisasi, satu nama memuat nama lain, atau kata pertama yang
+ * satu adalah awalan kata pertama yang lain. Selain itu admin wajib menulis
+ * catatan pemeriksaan agar persetujuan tetap teraudit.
+ */
+function payer_names_match(string $declared, string $inHistory): bool {
+    $a = normalize_payer_name($declared);
+    $b = normalize_payer_name($inHistory);
+    if ($a === '' || $b === '') return false;
+    if ($a === $b) return true;
+    $short = mb_strlen($a) <= mb_strlen($b) ? $a : $b;
+    $long = $short === $a ? $b : $a;
+    if (mb_strlen($short) >= 4 && str_contains($long, $short)) return true;
+    $firstA = explode(' ', $a)[0];
+    $firstB = explode(' ', $b)[0];
+    $shortFirst = mb_strlen($firstA) <= mb_strlen($firstB) ? $firstA : $firstB;
+    $longFirst = $shortFirst === $firstA ? $firstB : $firstA;
+    return mb_strlen($shortFirst) >= 3 && str_starts_with($longFirst, $shortFirst);
+}
+
+/**
+ * Pelanggan mengunggah bukti beserta nama pembayar. Berkas bukti yang sama
+ * tidak pernah bisa dipakai order lain, termasuk sesudah order ditolak atau
+ * bukti diganti, karena hash bukti tercatat permanen per order.
+ */
+function upload_payment_proof(string $reference, int $accountId, array $file, string $payerName = ''): array {
     expire_payment_orders();
     $order = payment_order_by_reference($reference);
     if (!$order || (int)$order['account_id'] !== $accountId) return ['ok' => false, 'message' => 'Order tidak ditemukan.'];
-    if (!in_array($order['status'], ['pending','awaiting_verification'], true)) return ['ok' => false, 'message' => 'Order tidak bisa menerima bukti.'];
-    if (empty($order['qr_issued_at']) || empty($order['qr_expires_at']) || strtotime((string)$order['qr_expires_at']) < time()) {
-        return ['ok' => false, 'message' => 'Pembayaran belum siap atau sudah kedaluwarsa. Buat order baru.'];
+    $owner = payment_account_by_id($accountId);
+    if (!$owner || !account_email_verified($owner)) {
+        return ['ok' => false, 'message' => 'Verifikasi email Anda dulu sebelum mengirim bukti pembayaran.'];
     }
-    $stored = store_payment_upload($file, 'proof');
+    if (!in_array($order['status'], payment_open_statuses(), true)) {
+        return ['ok' => false, 'message' => 'Order tidak bisa menerima bukti.'];
+    }
+    $payerName = clean_payer_name($payerName);
+    if (mb_strlen($payerName) < 2 || mb_strlen($payerName) > 80
+        || !preg_match('/\p{L}/u', $payerName)) {
+        return ['ok' => false, 'message' => 'Isi nama pembayar persis seperti nama pada aplikasi pembayaran Anda.'];
+    }
+    $stored = store_payment_upload($file);
     if (!$stored['ok']) return $stored;
-    if (!empty($order['proof_file'])) @unlink(payment_file_dir('proof') . '/' . basename((string)$order['proof_file']));
-    central_db()->prepare("UPDATE payment_orders SET proof_file=?, proof_mime=?, proof_uploaded_at=?, status='awaiting_verification', updated_at=? WHERE id=?")
-        ->execute([$stored['file'], $stored['mime'], date('c'), date('c'), (int)$order['id']]);
-    audit($accountId, 'payment_proof_uploaded', $reference);
+    $db = central_db();
+    $oldFile = (string)($order['proof_file'] ?? '');
+    $db->exec('BEGIN IMMEDIATE');
+    try {
+        $st = $db->prepare("SELECT * FROM payment_orders WHERE id=?");
+        $st->execute([(int)$order['id']]);
+        $fresh = $st->fetch();
+        if (!$fresh || !in_array($fresh['status'], payment_open_statuses(), true)) {
+            $db->exec('ROLLBACK');
+            @unlink(payment_file_dir('proof') . '/' . $stored['file']);
+            return ['ok' => false, 'message' => 'Order tidak bisa menerima bukti.'];
+        }
+        $st = $db->prepare("SELECT order_id FROM payment_proof_hashes WHERE proof_hash=?");
+        $st->execute([$stored['hash']]);
+        $registered = $st->fetch();
+        if ($registered && (int)$registered['order_id'] !== (int)$order['id']) {
+            $db->exec('ROLLBACK');
+            @unlink(payment_file_dir('proof') . '/' . $stored['file']);
+            audit($accountId, 'payment_proof_reuse_blocked', $reference);
+            return ['ok' => false,
+                'message' => 'Bukti ini sudah pernah dipakai untuk order lain. Unggah bukti pembayaran order ini.'];
+        }
+        $sameProof = $registered && (int)$registered['order_id'] === (int)$order['id']
+            && $oldFile !== '' && ($fresh['proof_hash'] ?? '') === $stored['hash'];
+        if (!$registered) {
+            $db->prepare("INSERT INTO payment_proof_hashes(proof_hash,order_id,account_id,created_at) VALUES(?,?,?,?)")
+                ->execute([$stored['hash'], (int)$order['id'], $accountId, date('c')]);
+        }
+        $now = date('c');
+        if ($sameProof) {
+            @unlink(payment_file_dir('proof') . '/' . $stored['file']);
+            $db->prepare("UPDATE payment_orders SET payer_name=?, status='awaiting_verification', updated_at=? WHERE id=?")
+                ->execute([$payerName, $now, (int)$order['id']]);
+        } else {
+            $db->prepare("UPDATE payment_orders SET payer_name=?, proof_file=?, proof_mime=?, proof_hash=?,
+                    proof_uploaded_at=?, status='awaiting_verification', updated_at=? WHERE id=?")
+                ->execute([$payerName, $stored['file'], $stored['mime'], $stored['hash'],
+                    $now, $now, (int)$order['id']]);
+        }
+        $db->exec('COMMIT');
+    } catch (Throwable $ex) {
+        try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
+        @unlink(payment_file_dir('proof') . '/' . $stored['file']);
+        throw $ex;
+    }
+    if (!$sameProof && $oldFile !== '' && $oldFile !== $stored['file']) {
+        @unlink(payment_file_dir('proof') . '/' . basename($oldFile));
+    }
+    audit($accountId, 'payment_proof_uploaded', $reference . ' total ' . (int)$order['amount']);
     $adminEmail = envv('MIKHMON_ADMIN_EMAIL');
-    if ($adminEmail !== '') queue_email($adminEmail, 'Bukti QRIS menunggu verifikasi ' . $reference,
-        "Bukti pembayaran order $reference sudah diunggah. Cocokkan nominal, waktu, dan riwayat ShopeePay Merchant nomor Vandiza Tech sebelum menyetujui.");
-    return ['ok' => true, 'message' => 'Bukti bayar diterima, menunggu verifikasi.', 'order' => payment_order_by_reference($reference)];
+    if ($adminEmail !== '') {
+        $account = payment_account_by_id($accountId);
+        queue_email($adminEmail, 'Bukti QRIS menunggu verifikasi ' . $reference,
+            "Bukti pembayaran order $reference sudah diunggah.\n"
+            . 'Pelanggan ' . ($account['business'] ?? '') . ' nama pembayar ' . $payerName . ".\n"
+            . 'Harga ' . rupiah((int)($order['base_amount'] ?? $order['amount']))
+            . ' kode unik ' . rupiah((int)($order['unique_code'] ?? 0))
+            . ' total persis ' . rupiah((int)$order['amount']) . ".\n"
+            . 'Cocokkan nominal persis, nama pembayar, waktu, dan bukti terhadap riwayat ShopeePay Merchant, lalu masukkan ID transaksi merchant saat menyetujui. Nominal tidak cocok masuk pemeriksaan manual.');
+    }
+    return ['ok' => true, 'message' => 'Bukti bayar diterima, menunggu verifikasi.',
+        'order' => payment_order_by_reference($reference)];
 }
+
+function flag_payment_manual_review(array $order, int $adminId, array $problems): array {
+    $note = implode('; ', $problems);
+    $wasManualReview = ($order['status'] ?? '') === 'manual_review';
+    central_db()->prepare("UPDATE payment_orders SET status='manual_review', review_note=?,
+            reviewed_by=?, reviewed_at=?, updated_at=? WHERE id=?")
+        ->execute([mb_substr($note, 0, 500), $adminId, date('c'), date('c'), (int)$order['id']]);
+    audit((int)$order['account_id'], 'payment_manual_review',
+        $order['reference'] . ' admin ' . $adminId . ' ' . $note);
+    if (!$wasManualReview) {
+        $account = payment_account_by_id((int)$order['account_id']);
+        if ($account) {
+            queue_email((string)$account['email'], 'Pembayaran Mikhmon sedang diperiksa ' . $order['reference'],
+                "Halo {$account['name']},\n\nPembayaran order {$order['reference']} sedang kami periksa manual. "
+                . "Jangan membayar lagi untuk order ini. Kami kabari hasil pemeriksaannya, atau hubungi Vandiza Tech pada pukul 08.00 sampai 21.00 WIB bila perlu.\n\nVandiza Tech");
+        }
+    }
+    return ['ok' => false, 'manual_review' => true,
+        'message' => 'Order masuk pemeriksaan manual: ' . $note,
+        'order' => payment_order_by_reference((string)$order['reference'])];
+}
+
 function reject_payment(string $reference, int $adminId, string $reason): array {
     $order = payment_order_by_reference($reference);
-    if (!$order || !in_array($order['status'], ['pending','awaiting_verification'], true)) {
+    if (!$order || !in_array($order['status'], payment_open_statuses(), true)) {
         return ['ok' => false, 'message' => 'Order tidak bisa ditolak.'];
     }
     $reason = trim(mb_substr($reason, 0, 300));
-    $reason = trim(str_ireplace(['QRIS dinamis ShopeePay Merchant nomor Vandiza Tech', 'ShopeePay Merchant nomor Vandiza Tech', 'ShopeePay Merchant', 'ShopeePay', 'nomor Vandiza Tech'], 'pembayaran', $reason));
+    $reason = trim(str_ireplace(['QRIS statis ShopeePay Merchant', 'QRIS dinamis ShopeePay Merchant nomor Vandiza Tech', 'ShopeePay Merchant nomor Vandiza Tech', 'ShopeePay Merchant', 'ShopeePay', 'nomor Vandiza Tech'], 'pembayaran', $reason));
     if ($reason === '') $reason = 'Pembayaran belum bisa diverifikasi.';
-    central_db()->prepare("UPDATE payment_orders SET status='rejected', review_note=?, reviewed_by=?, reviewed_at=?, updated_at=? WHERE id=?")
-        ->execute([$reason, $adminId, date('c'), date('c'), (int)$order['id']]);
-    audit((int)$order['account_id'], 'payment_rejected', $reference . ' admin ' . $adminId);
-    $st = central_db()->prepare("SELECT * FROM accounts WHERE id=?"); $st->execute([(int)$order['account_id']]);
-    $account = $st->fetch();
+    $now = date('c');
+    central_db()->prepare("UPDATE payment_orders SET status='rejected', review_note=?, reviewed_by=?, reviewed_at=?, closed_at=?, updated_at=? WHERE id=?")
+        ->execute([$reason, $adminId, $now, $now, $now, (int)$order['id']]);
+    audit((int)$order['account_id'], 'payment_rejected', $reference . ' admin ' . $adminId
+        . ' kode unik ' . (int)($order['unique_code'] ?? 0) . ' masuk karantina');
+    $account = payment_account_by_id((int)$order['account_id']);
     if ($account) queue_email((string)$account['email'], 'Pembayaran Mikhmon perlu diperiksa ' . $reference,
-        "Halo {$account['name']},\\n\\nPembayaran order $reference belum bisa diverifikasi. Alasan: $reason\\nBuat order baru atau hubungi Vandiza Tech bila pembayaran sudah masuk.\\n\\nVandiza Tech");
+        "Halo {$account['name']},\n\nPembayaran order $reference belum bisa diverifikasi. Alasan: $reason\nBuat order baru atau hubungi Vandiza Tech bila pembayaran sudah masuk.\n\nVandiza Tech");
     return ['ok' => true, 'message' => 'Order ditolak.', 'order' => payment_order_by_reference($reference)];
 }
-function approve_manual_qris(string $reference, int $adminId): array {
+
+/**
+ * Admin menyetujui sesudah mencocokkan riwayat merchant.
+ * $match wajib berisi merchant_txn_id, matched_amount, matched_payer_name,
+ * dan matched_paid_at dari riwayat merchant. note wajib bila nama pembayar
+ * di riwayat tidak cocok dengan nama yang ditulis pelanggan.
+ * Ketidakcocokan apa pun masuk pemeriksaan manual tanpa aktivasi.
+ */
+function approve_manual_qris(string $reference, int $adminId, array $match = []): array {
+    expire_payment_orders();
     $order = payment_order_by_reference($reference);
     if (!$order) return ['ok' => false, 'message' => 'Order tidak ditemukan.'];
-    if ($order['status'] === 'paid') return ['ok' => true, 'message' => 'Order sudah lunas.', 'order' => $order];
-    if ($order['status'] !== 'awaiting_verification' || empty($order['proof_file'])) {
+    $merchantTxnId = trim(preg_replace('/\s+/', ' ', (string)($match['merchant_txn_id'] ?? '')) ?? '');
+    if ($order['status'] === 'paid') {
+        $storedTxn = trim((string)($order['merchant_txn_id'] ?? ''));
+        if ($merchantTxnId !== '' && $storedTxn !== ''
+            && strtoupper($merchantTxnId) !== strtoupper($storedTxn)) {
+            audit((int)$order['account_id'], 'payment_approve_conflict',
+                $reference . ' admin ' . $adminId . ' sudah lunas dengan ID merchant lain');
+            return ['ok' => false, 'message' => 'Order sudah lunas dengan ID transaksi merchant lain.', 'order' => $order];
+        }
+        return ['ok' => true, 'message' => 'Order sudah lunas.', 'order' => $order];
+    }
+    if (!in_array($order['status'], ['awaiting_verification', 'manual_review'], true)
+        || empty($order['proof_file'])) {
         return ['ok' => false, 'message' => 'Bukti pembayaran belum diunggah.'];
     }
-    central_db()->prepare("UPDATE payment_orders SET reviewed_by=?, reviewed_at=?, review_note='Terverifikasi dari riwayat ShopeePay Merchant nomor Vandiza Tech.', updated_at=? WHERE id=?")
-        ->execute([$adminId, date('c'), date('c'), (int)$order['id']]);
-    return mark_payment_paid($reference, 'manual_qris_shopeepay', 'admin:' . $adminId);
+    $problems = [];
+    $orderAccount = payment_account_by_id((int)$order['account_id']);
+    if (!$orderAccount || !account_email_verified($orderAccount)) {
+        $problems[] = 'email pelanggan belum terverifikasi, minta pelanggan memverifikasi email dulu sebelum masa aktif ditambah';
+    }
+    if (empty($order['payer_name'])) {
+        $problems[] = 'nama pembayar dari pelanggan belum ada, minta pelanggan mengunggah ulang bukti beserta nama pembayar';
+    }
+    if (empty($order['proof_hash'])) {
+        $problems[] = 'bukti belum terdaftar hashnya, minta pelanggan mengunggah ulang bukti';
+    } else {
+        $st = central_db()->prepare("SELECT order_id FROM payment_proof_hashes WHERE proof_hash=?");
+        $st->execute([(string)$order['proof_hash']]);
+        $registered = $st->fetch();
+        if (!$registered || (int)$registered['order_id'] !== (int)$order['id']) {
+            $problems[] = 'bukti tidak terdaftar untuk order ini';
+        }
+    }
+    if (mb_strlen($merchantTxnId) < 4 || mb_strlen($merchantTxnId) > 80) {
+        $problems[] = 'ID transaksi merchant wajib diisi dari riwayat merchant';
+    } else {
+        $st = central_db()->prepare("SELECT reference FROM payment_orders
+            WHERE merchant_txn_id IS NOT NULL AND UPPER(merchant_txn_id)=UPPER(?) AND id<>?");
+        $st->execute([$merchantTxnId, (int)$order['id']]);
+        $other = $st->fetch();
+        if ($other) {
+            $problems[] = 'ID transaksi merchant sudah dipakai order ' . $other['reference'];
+        }
+    }
+    $matchedAmount = (int)preg_replace('/\D/', '', (string)($match['matched_amount'] ?? ''));
+    if ($matchedAmount <= 0) {
+        $problems[] = 'nominal di riwayat merchant wajib diisi';
+    } elseif ($matchedAmount !== (int)$order['amount']) {
+        $problems[] = 'nominal di riwayat ' . rupiah($matchedAmount)
+            . ' tidak sama dengan total order ' . rupiah((int)$order['amount']);
+    }
+    $matchedPayer = clean_payer_name((string)($match['matched_payer_name'] ?? ''));
+    $note = trim(mb_substr((string)($match['note'] ?? ''), 0, 300));
+    if (mb_strlen($matchedPayer) < 2) {
+        $problems[] = 'nama pembayar di riwayat merchant wajib diisi';
+    } elseif (!empty($order['payer_name'])
+        && !payer_names_match((string)$order['payer_name'], $matchedPayer)
+        && $note === '') {
+        $problems[] = 'nama pembayar di riwayat tidak cocok dengan nama dari pelanggan, isi catatan pemeriksaan bila memang orang yang sama';
+    }
+    $matchedPaidAtRaw = trim((string)($match['matched_paid_at'] ?? ''));
+    $matchedPaidAt = $matchedPaidAtRaw !== '' ? strtotime($matchedPaidAtRaw) : false;
+    if ($matchedPaidAt === false) {
+        $problems[] = 'waktu transaksi di riwayat merchant wajib diisi';
+    } else {
+        $createdAt = strtotime((string)$order['created_at']);
+        if ($createdAt !== false && $matchedPaidAt < $createdAt - 600) {
+            $problems[] = 'waktu transaksi lebih awal dari order dibuat';
+        }
+        if ($matchedPaidAt > time() + 600) {
+            $problems[] = 'waktu transaksi berada di masa depan';
+        }
+    }
+    if ($problems !== []) {
+        return flag_payment_manual_review($order, $adminId, $problems);
+    }
+    $reviewNote = 'Terverifikasi dari riwayat ShopeePay Merchant. Nominal persis '
+        . rupiah($matchedAmount) . ', nama pembayar cocok, waktu '
+        . date('d M Y H:i', $matchedPaidAt) . ' WIB.'
+        . ($note !== '' ? ' Catatan admin: ' . $note : '');
+    $result = mark_payment_paid($reference, 'manual_qris_shopeepay', 'merchant:' . $merchantTxnId, [
+        'merchant_txn_id' => $merchantTxnId,
+        'matched_amount' => $matchedAmount,
+        'matched_payer_name' => $matchedPayer,
+        'matched_paid_at' => date('c', $matchedPaidAt),
+        'review_note' => $reviewNote,
+        'reviewed_by' => $adminId,
+    ]);
+    if (!$result['ok'] && !empty($result['conflict'])) {
+        $fresh = payment_order_by_reference($reference);
+        if ($fresh && in_array($fresh['status'], ['awaiting_verification', 'manual_review'], true)) {
+            return flag_payment_manual_review($fresh, $adminId, [$result['message']]);
+        }
+    }
+    return $result;
 }

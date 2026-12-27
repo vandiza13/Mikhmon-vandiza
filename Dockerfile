@@ -1,4 +1,8 @@
 FROM php:8.4-apache
+ARG GIT_COMMIT=tidak-tercatat
+LABEL org.opencontainers.image.revision="$GIT_COMMIT" \
+      org.opencontainers.image.title="mikhmon-vandiza"
+ENV MIKHMON_GIT_COMMIT=$GIT_COMMIT
 RUN apt-get update \
  && apt-get install -y --no-install-recommends libsqlite3-dev libcurl4-openssl-dev curl ca-certificates \
  && docker-php-ext-install pdo_sqlite curl \
@@ -15,6 +19,7 @@ RUN mkdir -p /var/www/html/storage/tenants \
  && sed -i 's|Listen 80|Listen 8080|' /etc/apache2/ports.conf \
  && sed -i 's|<VirtualHost \*:80>|<VirtualHost *:8080>|' /etc/apache2/sites-available/000-default.conf \
  && printf '<Directory /var/www/html/public>\n AllowOverride All\n Require all granted\n</Directory>\nServerTokens Prod\nServerSignature Off\nTraceEnable Off\n' >> /etc/apache2/apache2.conf \
+ && sed -i 's|CustomLog .*|CustomLog /dev/stdout "%h %t \\"%m %U %H\\" %>s %b"|' /etc/apache2/sites-available/000-default.conf \
  && a2enmod rewrite headers >/dev/null
 USER www-data
 EXPOSE 8080

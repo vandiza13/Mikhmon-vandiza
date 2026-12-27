@@ -1,5 +1,131 @@
 # Changelog
 
+## Belum rilis
+
+- Faktor kedua admin TOTP di aplikasi, keputusan Bagus 27 Desember
+  2026. Mode MIKHMON_ADMIN_ACCESS_MODE=totp adalah mode normal, off
+  hanya darurat dari environment server, mode lain ditolak deploy dan
+  menutup login admin serta panel. Kata sandi benar hanya membuat sesi
+  terbatas aktivasi atau verifikasi 5 menit, panel dan berkas
+  pembayaran admin baru terbuka sesudah TOTP atau recovery terbukti.
+  Secret 20 byte terenkripsi AES-GCM, pending kedaluwarsa 10 menit,
+  TOTP SHA1 6 digit langkah 30 detik jendela plus minus 1, replay
+  ditolak atomik, 10 recovery codes sekali pakai hanya hash HMAC dan
+  sekali tampil dengan pengakuan sudah disimpan. Recovery mewajibkan
+  aktivasi baru, regenerasi meminta kata sandi dan TOTP segar, rotasi
+  god meminta kata sandi dan TOTP segar, rotasi email admin menghapus
+  TOTP lama dan tujuan, rotasi kata sandi email sama mempertahankan
+  TOTP. Reset darurat hanya CLI lokal scripts/admin_totp_reset.php
+  dengan konfirmasi eksplisit. Belum deploy, menunggu tinjauan dan uji
+  staging tertutup.
+
+- Gerbang legal dan dokumen operasi diselaraskan: panduan, syarat,
+  privasi, refund, kontak, README, onboarding, runbook produksi,
+  runbook VPN, dokumen backup, dan checklist review kini sama soal
+  QRIS statis kode unik, verifikasi email, jam layanan 08.00 sampai
+  21.00 WIB, satu akun satu router, batas VPN per paket, salah nominal,
+  bayar dua kali, retensi bukti, audit, outbox, dan backup, serta hapus
+  akun manual. Host disiapkan Vandiza-server-02 terisolasi, bukan VPS
+  baru dan bukan server-01 Velonix. Copy pelanggan tidak menyebut
+  merchant dan tidak menjanjikan bantuan 24 jam atau tim besar.
+  Keputusan retensi akhir, refund, identitas legal, pajak, sengketa,
+  dan fitur hapus akun tetap menunggu Bagus. Belum deploy.
+- Gerbang backup lokal manifest v2 atomik dengan kunci, cek disk, checksum terpisah, dan retensi aman; restore tersanitasi dengan laporan isi dan tahan antrean; deploy backup gagal tertutup, tag image per commit, smoke test, rollback otomatis dan manual; wrapper enkripsi age dan upload dry-run; timer template; checker monitoring dan template alert tanpa token. Belum deploy.
+
+## Belum dirilis, gerbang trusted proxy, rate limit, dan pengerasan admin
+
+- Alamat IP klien di belakang Caddy kini benar. Header forwarded hanya
+  dibaca dari proxy tepercaya eksplisit pada MIKHMON_TRUSTED_PROXIES,
+  gateway jaringan Docker yang dipin compose dan loopback. Caddy
+  menulis ulang header forwarded dari koneksi TCP langsung, alamat
+  palsu kiriman klien diabaikan, dan konfigurasi lama
+  MIKHMON_TRUST_PROXY tidak lagi dipercaya. Skrip deploy menolak
+  production tanpa daftar eksplisit atau dengan rentang semua alamat.
+  Batas login, pendaftaran, verifikasi, dan reset karena itu berlaku
+  per IP klien, bukan satu alamat gateway bersama.
+- Endpoint mahal dibatasi laju per akun dan per IP klien sekaligus
+  dengan pencatatan atomik, refresh paksa router, generate voucher
+  menurut permintaan dan jumlah voucher, sinkronisasi ulang, cetak
+  batch, export laporan, backup dan uji router, buat rotasi dan cabut
+  VPN, unduh konfigurasi owner, buat order, unggah bukti bayar, dan
+  unduhan berkas pembayaran serta tema login.
+- Panel admin tunggal dikeraskan. Sesi admin maksimal 12 jam, akun
+  suspend sesinya dicabut termasuk admin, suspend pelanggan menaikkan
+  versi sesi dan menggugurkan token. Semua aksi sensitif admin meminta
+  konfirmasi kata sandi yang berlaku 10 menit untuk sesi yang sama.
+  Rotasi god meminta kata sandi segar dan persetujuan eksplisit Bagus,
+  panel menampilkan sidik kunci aktif, dan audit mencatat sidik lama
+  serta baru termasuk saat agent belum mengonfirmasi.
+- Rotasi admin lewat environment tidak meninggalkan admin kedua.
+  Mengganti email admin menonaktifkan admin lama dan mencabut sesinya,
+  mengganti kata sandi admin mencabut sesi admin lama, dan email
+  tenant tidak bisa dinaikkan menjadi admin lewat environment.
+- Faktor kedua admin belum aktif. Pilihan TOTP di aplikasi atau
+  Cloudflare Access di depan panel masih menunggu keputusan Bagus,
+  belum ada akun atau secret yang dibuat. Mode selain off pada
+  MIKHMON_ADMIN_ACCESS_MODE menutup panel tertutup dan ditolak skrip
+  deploy sampai implementasinya selesai.
+
+## Belum dirilis, gerbang verifikasi email dan keamanan sesi
+
+- Pendaftaran kini wajib verifikasi email. Akun belum terverifikasi hanya
+  bisa membuka halaman verifikasi, akun, dan bantuan. Trial penuh,
+  router nyata, sinkronisasi router, VPN, membuat order, unggah bukti,
+  dan aktivasi pembayaran terkunci sampai email terverifikasi. Masa
+  coba 7 hari mulai pada hari verifikasi, bukan hari pendaftaran, dan
+  akun lama yang masa cobanya sudah pernah berjalan tidak mendapat masa
+  coba kedua.
+- Token verifikasi berlaku 24 jam dan token reset berlaku 30 menit.
+  Keduanya acak 32 byte, hanya hash SHA-256 yang disimpan, sekali pakai,
+  token lama gugur saat token baru diterbitkan, dan token dikonsumsi
+  lewat POST agar pemindai tautan email tidak menghabiskannya. Tautan
+  memakai fragment URL agar token tidak masuk access log, Caddy
+  menghapus parameter token dari log, dan Apache mencatat jalur tanpa
+  query string.
+- Kirim ulang verifikasi dan permintaan reset dibatasi laju per alamat
+  IP dan per email. Respons pendaftaran, kirim ulang, dan lupa kata
+  sandi tidak membedakan email terdaftar dan tidak terdaftar.
+  Pendaftaran dengan email yang sudah punya akun tidak membuat akun
+  atau sesi baru, pemilik email diberi tahu lewat email.
+- Isi email verifikasi dan reset pada outbox dihapus sesudah terkirim,
+  kedaluwarsa, terpakai, atau digugurkan token baru. Worker membuang
+  baris hash token sehari sesudah kedaluwarsa atau terpakai.
+- Ganti atau reset kata sandi menaikkan versi sesi akun dan mengeluarkan
+  semua sesi lain. Reset yang berhasil juga memverifikasi email dan
+  memulai masa coba bila belum pernah mulai.
+- Base URL production dikunci ke https://mikhmon.vandiza.com. Header
+  Host tidak dipakai untuk tautan email, aplikasi dan skrip deploy
+  menolak nilai production lain.
+- Panel admin menampilkan status belum verifikasi email, filter dan
+  ringkasannya, serta tombol kirim tautan verifikasi dari detail
+  pelanggan. Copy publik, panduan, syarat layanan, privasi, pengembalian
+  dana, kontak, README, onboarding, dan runbook disesuaikan. Penyedia
+  SMTP belum dipilih Bagus dan belum ada akun atau API key yang dibuat,
+  email nyata belum terbukti sampai.
+
+## Belum dirilis, gerbang 2 pembayaran
+
+- Pembayaran diganti dari QR dinamis manual per order berlaku 20 menit
+  menjadi satu QRIS statis ShopeePay Merchant untuk semua order sesuai
+  keputusan Bagus 24 Desember 2026. Berkas QR statis dipasang hanya di
+  server lewat MIKHMON_QRIS_STATIC_IMAGE di luar folder publik dan repo.
+- Total transfer adalah harga paket ditambah kode unik Rp1 sampai Rp999.
+  Kode unik tidak dipakai order terbuka lain dan karantina 14 hari sesudah
+  order lunas, ditolak, atau kedaluwarsa. Order berlaku 24 jam dan order
+  yang buktinya sudah masuk tidak kedaluwarsa sendiri.
+- Pelanggan wajib isi nama pembayar dan unggah bukti. Copy pelanggan
+  menekankan transfer persis jangan dibulatkan, tiga digit terakhir adalah
+  penanda order, tanpa menyebut merchant di balik QR.
+- Admin mencocokkan nominal persis, nama pembayar, waktu, dan bukti
+  terhadap riwayat merchant lalu wajib memasukkan ID transaksi merchant.
+  ID transaksi dan berkas bukti yang sama tidak bisa dipakai order lain.
+  Nominal tidak cocok masuk pemeriksaan manual tanpa aktivasi. Aktivasi
+  idempotent dan setiap langkah teraudit. Jalur admin melunasi tanpa
+  verifikasi bukti dihapus.
+- Halaman publik, panduan, syarat layanan, privasi, pengembalian dana,
+  kontak, README, contoh env, compose, dan runbook disesuaikan. Uji uang
+  nyata merchant tetap gerbang sebelum tayang dan belum dilakukan.
+
 ## 0.13.0, 21 Desember 2026
 
 - Panel admin mempunyai Manajemen Pelanggan dengan kartu ringkasan yang bisa diklik jadi filter, Total, Trial, Berbayar aktif, Berakhir 7 hari, Kedaluwarsa, Menunggu verifikasi, dan Suspend.

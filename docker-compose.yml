@@ -6,7 +6,10 @@ x-logging: &default-logging
 
 services:
   mikhmon:
-    build: .
+    build:
+      context: .
+      args:
+        GIT_COMMIT: ${MIKHMON_GIT_COMMIT:-tidak-tercatat}
     image: mikhmon-vandiza:${MIKHMON_IMAGE_TAG:-0.13.0}
     restart: unless-stopped
     logging: *default-logging
@@ -14,12 +17,22 @@ services:
       - "127.0.0.1:${MIKHMON_PORT:-8323}:8080"
     environment:
       MIKHMON_ENV: ${MIKHMON_ENV:-production}
-      MIKHMON_BASE_URL: ${MIKHMON_BASE_URL:-}
-      MIKHMON_TRUST_PROXY: ${MIKHMON_TRUST_PROXY:-0}
+      MIKHMON_BASE_URL: ${MIKHMON_BASE_URL:-https://mikhmon.vandiza.com}
+      MIKHMON_GIT_COMMIT: ${MIKHMON_GIT_COMMIT:-tidak-tercatat}
+      MIKHMON_IMAGE_TAG: ${MIKHMON_IMAGE_TAG:-0.13.0}
+      MIKHMON_QUEUE_HOLD: ${MIKHMON_QUEUE_HOLD:-0}
+      MIKHMON_BACKUP_RETENTION_DAYS: ${MIKHMON_BACKUP_RETENTION_DAYS:-14}
+      MIKHMON_BACKUP_KEEP_MIN: ${MIKHMON_BACKUP_KEEP_MIN:-3}
+      MIKHMON_BACKUP_MIN_FREE_MB: ${MIKHMON_BACKUP_MIN_FREE_MB:-512}
+      MIKHMON_TRUSTED_PROXIES: ${MIKHMON_TRUSTED_PROXIES:-}
+      MIKHMON_ADMIN_ACCESS_MODE: ${MIKHMON_ADMIN_ACCESS_MODE:-totp}
       MIKHMON_ADMIN_EMAIL: ${MIKHMON_ADMIN_EMAIL:?isi email admin}
       MIKHMON_ADMIN_PASSWORD: ${MIKHMON_ADMIN_PASSWORD:?isi kata sandi admin}
       MIKHMON_APP_KEY: ${MIKHMON_APP_KEY:?isi kunci acak panjang}
       MIKHMON_PAYMENT_PROVIDER: ${MIKHMON_PAYMENT_PROVIDER:-manual}
+      MIKHMON_QRIS_STATIC_IMAGE: ${MIKHMON_QRIS_STATIC_IMAGE:-/var/www/html/storage/payment_qr/qris-statis.png}
+      MIKHMON_QRIS_MERCHANT_NAME: ${MIKHMON_QRIS_MERCHANT_NAME:-Vandiza Tech}
+      MIKHMON_QRIS_CODE_QUARANTINE_DAYS: ${MIKHMON_QRIS_CODE_QUARANTINE_DAYS:-14}
       MIKHMON_TRIPAY_API_KEY: ${MIKHMON_TRIPAY_API_KEY:-}
       MIKHMON_TRIPAY_PRIVATE_KEY: ${MIKHMON_TRIPAY_PRIVATE_KEY:-}
       MIKHMON_TRIPAY_MERCHANT_CODE: ${MIKHMON_TRIPAY_MERCHANT_CODE:-}
@@ -32,7 +45,7 @@ services:
       MIKHMON_SMTP_USER: ${MIKHMON_SMTP_USER:-}
       MIKHMON_SMTP_PASSWORD: ${MIKHMON_SMTP_PASSWORD:-}
       MIKHMON_SMTP_SECURE: ${MIKHMON_SMTP_SECURE:-tls}
-      MIKHMON_MAIL_FROM: ${MIKHMON_MAIL_FROM:-support@vandiza.com}
+      MIKHMON_MAIL_FROM: ${MIKHMON_MAIL_FROM:-mikhmon@vandiza.com}
       MIKHMON_MAIL_FROM_NAME: ${MIKHMON_MAIL_FROM_NAME:-Vandiza Tech}
       MIKHMON_MAIL_HELO: ${MIKHMON_MAIL_HELO:-vandiza.com}
       MIKHMON_VPN_ENDPOINT: ${MIKHMON_VPN_ENDPOINT:-vpn.mikhmon.vandiza.com}
@@ -44,6 +57,8 @@ services:
       MIKHMON_VPN_AGENT_CA: ${MIKHMON_VPN_AGENT_CA:-}
     volumes:
       - mikhmon_storage:/var/www/html/storage
+    networks:
+      - mikhmon_net
     read_only: true
     tmpfs:
       - /tmp
@@ -57,14 +72,24 @@ services:
     mem_limit: 512m
     cpus: 1.0
   worker:
-    build: .
+    build:
+      context: .
+      args:
+        GIT_COMMIT: ${MIKHMON_GIT_COMMIT:-tidak-tercatat}
     image: mikhmon-vandiza:${MIKHMON_IMAGE_TAG:-0.13.0}
     restart: unless-stopped
     logging: *default-logging
     command: ["php", "/var/www/html/scripts/worker.php"]
     environment:
       MIKHMON_ENV: ${MIKHMON_ENV:-production}
-      MIKHMON_BASE_URL: ${MIKHMON_BASE_URL:-}
+      MIKHMON_BASE_URL: ${MIKHMON_BASE_URL:-https://mikhmon.vandiza.com}
+      MIKHMON_GIT_COMMIT: ${MIKHMON_GIT_COMMIT:-tidak-tercatat}
+      MIKHMON_IMAGE_TAG: ${MIKHMON_IMAGE_TAG:-0.13.0}
+      MIKHMON_QUEUE_HOLD: ${MIKHMON_QUEUE_HOLD:-0}
+      MIKHMON_BACKUP_RETENTION_DAYS: ${MIKHMON_BACKUP_RETENTION_DAYS:-14}
+      MIKHMON_BACKUP_KEEP_MIN: ${MIKHMON_BACKUP_KEEP_MIN:-3}
+      MIKHMON_BACKUP_MIN_FREE_MB: ${MIKHMON_BACKUP_MIN_FREE_MB:-512}
+      MIKHMON_ADMIN_ACCESS_MODE: ${MIKHMON_ADMIN_ACCESS_MODE:-totp}
       MIKHMON_ADMIN_EMAIL: ${MIKHMON_ADMIN_EMAIL:?isi email admin}
       MIKHMON_ADMIN_PASSWORD: ${MIKHMON_ADMIN_PASSWORD:?isi kata sandi admin}
       MIKHMON_APP_KEY: ${MIKHMON_APP_KEY:?isi kunci acak panjang}
@@ -73,7 +98,7 @@ services:
       MIKHMON_SMTP_USER: ${MIKHMON_SMTP_USER:-}
       MIKHMON_SMTP_PASSWORD: ${MIKHMON_SMTP_PASSWORD:-}
       MIKHMON_SMTP_SECURE: ${MIKHMON_SMTP_SECURE:-tls}
-      MIKHMON_MAIL_FROM: ${MIKHMON_MAIL_FROM:-support@vandiza.com}
+      MIKHMON_MAIL_FROM: ${MIKHMON_MAIL_FROM:-mikhmon@vandiza.com}
       MIKHMON_MAIL_FROM_NAME: ${MIKHMON_MAIL_FROM_NAME:-Vandiza Tech}
       MIKHMON_MAIL_HELO: ${MIKHMON_MAIL_HELO:-vandiza.com}
       MIKHMON_VPN_ENDPOINT: ${MIKHMON_VPN_ENDPOINT:-vpn.mikhmon.vandiza.com}
@@ -85,6 +110,8 @@ services:
       MIKHMON_VPN_AGENT_CA: ${MIKHMON_VPN_AGENT_CA:-}
     volumes:
       - mikhmon_storage:/var/www/html/storage
+    networks:
+      - mikhmon_net
     read_only: true
     tmpfs:
       - /tmp
@@ -102,3 +129,14 @@ services:
       start_period: 20s
 volumes:
   mikhmon_storage:
+networks:
+  # Subnet dipin agar alamat gateway yang terlihat aplikasi selalu
+  # 172.30.77.1. Alamat itulah yang ditulis eksplisit pada
+  # MIKHMON_TRUSTED_PROXIES sebagai satu satunya jalan masuk Caddy.
+  # Bila subnet ini bentrok dengan jaringan host, ganti subnet,
+  # gateway, dan MIKHMON_TRUSTED_PROXIES bersamaan.
+  mikhmon_net:
+    ipam:
+      config:
+        - subnet: 172.30.77.0/24
+          gateway: 172.30.77.1

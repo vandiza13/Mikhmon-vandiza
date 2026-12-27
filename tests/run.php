@@ -8,11 +8,16 @@ putenv('MIKHMON_ADMIN_EMAIL=admin@test.local');
 putenv('MIKHMON_ENV=testing');
 putenv('MIKHMON_ADMIN_PASSWORD=kata-sandi-admin-uji-panjang');
 putenv('MIKHMON_APP_KEY=test-app-key-minimal-32-karakter-123456');
+file_put_contents($tmp . '/qris-statis-uji.png', base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII='));
+putenv('MIKHMON_QRIS_STATIC_IMAGE=' . $tmp . '/qris-statis-uji.png');
+putenv('MIKHMON_QRIS_MERCHANT_NAME=Vandiza Tech');
+putenv('MIKHMON_QRIS_CODE_QUARANTINE_DAYS=14');
 require dirname(__DIR__) . '/src/bootstrap.php';
 require dirname(__DIR__) . '/src/routeros.php';
 require dirname(__DIR__) . '/src/voucher_themes.php';
 require dirname(__DIR__) . '/src/hotspot_themes.php';
 require dirname(__DIR__) . '/src/mailer.php';
+require dirname(__DIR__) . '/src/auth.php';
 require dirname(__DIR__) . '/src/payments.php';
 require dirname(__DIR__) . '/src/sync.php';
 require dirname(__DIR__) . '/src/vpn.php';
@@ -33,10 +38,24 @@ check('password admin terhash bukan teks polos', $admin && $admin['pass_hash'] !
     && password_verify('kata-sandi-admin-uji-panjang', $admin['pass_hash']));
 
 function buat_tenant(PDO $db, string $email, string $until): int {
-    $db->prepare("INSERT INTO accounts(name,business,email,pass_hash,role,plan,sub_until,created_at) VALUES(?,?,?,?,?,?,?,?)")
+    // Tenant uji bawaan dianggap sudah terverifikasi emailnya dan masa
+    // cobanya sudah pernah berjalan, seperti pelanggan lama.
+    $db->prepare("INSERT INTO accounts(name,business,email,pass_hash,role,plan,sub_until,created_at,email_verified_at,trial_started_at) VALUES(?,?,?,?,?,?,?,?,?,?)")
         ->execute(['Uji', 'Usaha ' . $email, $email, password_hash('kata-sandi-uji', PASSWORD_DEFAULT),
-            'tenant', 'standar', $until, date('c')]);
+            'tenant', 'standar', $until, date('c'), date('c'), date('c')]);
     return (int)$db->lastInsertId();
+}
+function buat_tenant_belum_verifikasi(PDO $db, string $email): int {
+    $db->prepare("INSERT INTO accounts(name,business,email,pass_hash,role,plan,sub_until,created_at,status) VALUES(?,?,?,?,?,?,?,?,?)")
+        ->execute(['Uji', 'Usaha ' . $email, $email, password_hash('kata-sandi-uji-panjang', PASSWORD_DEFAULT),
+            'tenant', 'plus', date('Y-m-d', strtotime('-1 day')), date('c'), 'active']);
+    return (int)$db->lastInsertId();
+}
+function token_dari_outbox(PDO $db, string $email, string $kind): string {
+    $st = $db->prepare("SELECT body FROM email_outbox WHERE recipient=? AND kind=? ORDER BY id DESC LIMIT 1");
+    $st->execute([$email, $kind]);
+    $body = (string)($st->fetch()['body'] ?? '');
+    return preg_match('/#token=([a-f0-9]{64})/', $body, $m) ? $m[1] : '';
 }
 $a = buat_tenant($db, 'a@test.local', date('Y-m-d', strtotime('+30 days')));
 $b = buat_tenant($db, 'b@test.local', date('Y-m-d', strtotime('-1 day')));
@@ -114,36 +133,159 @@ check('kata sandi voucher dapat disimpan terenkripsi', str_starts_with($encrypte
 check('harga Standar tetap Rp10.000', plan_price('standar') === 10000);
 check('harga Plus Remote tetap Rp15.000', plan_price('plus') === 15000);
 
-// Pembayaran manual tercatat dan idempotent.
+// Pembayaran QRIS statis kode unik, keputusan Bagus 24 Desember 2026.
+check('QR statis terbaca dari konfigurasi aman', qris_static_config()['ready'] === true
+    && qris_static_config()['merchant_name'] === 'Vandiza Tech');
+check('karantina kode unik 14 hari', qris_code_quarantine_days() === 14);
+check('nama pembayar cocok persis dan tertopeng', payer_names_match('Bagus Pratama', 'BAGUS PRATAMA')
+    && payer_names_match('Bagus Pratama', 'Bag*** P') === true
+    && payer_names_match('Bagus Pratama', 'Siti Aminah') === false);
 $accForPay = $db->query("SELECT * FROM accounts WHERE id=$a")->fetch();
 $order = create_payment_order($accForPay, 'plus', 1);
-check('order pembayaran Plus Remote nominal benar', (int)$order['amount'] === 15000 && $order['status'] === 'pending');
-$paid1 = mark_payment_paid($order['reference'], 'manual', 'test');
+check('order Plus Remote total harga ditambah kode unik 1 sampai 999',
+    (int)$order['base_amount'] === 15000
+    && (int)$order['unique_code'] >= 1 && (int)$order['unique_code'] <= 999
+    && (int)$order['amount'] === 15000 + (int)$order['unique_code']
+    && (int)$order['amount'] % 1000 === (int)$order['unique_code']
+    && $order['status'] === 'pending' && $order['provider'] === 'manual_qris_shopeepay');
+$orderAgain = create_payment_order($accForPay, 'plus', 1);
+check('anti order ganda memakai order terbuka yang sama', $orderAgain['reference'] === $order['reference']
+    && (int)$orderAgain['unique_code'] === (int)$order['unique_code']);
+$payTenant2 = buat_tenant($db, 'pay2@test.local', date('Y-m-d', strtotime('+30 days')));
+$accPay2 = $db->query("SELECT * FROM accounts WHERE id=$payTenant2")->fetch();
+$orderOther = create_payment_order($accPay2, 'plus', 1);
+check('kode unik order terbuka lain berbeda', (int)$orderOther['unique_code'] !== (int)$order['unique_code']
+    && (int)$orderOther['amount'] !== (int)$order['amount']);
+check('setujui tanpa bukti dan nama pembayar ditolak',
+    approve_manual_qris($order['reference'], (int)$admin['id'], [
+        'merchant_txn_id' => 'TXN-UJI-001', 'matched_amount' => (int)$order['amount'],
+        'matched_payer_name' => 'Bagus Pratama', 'matched_paid_at' => date('Y-m-d\TH:i'),
+    ])['ok'] === false);
+function pasang_bukti_uji(PDO $db, array $order, string $payer, string $isiBukti): string {
+    $hash = hash('sha256', $isiBukti);
+    $db->prepare("INSERT OR IGNORE INTO payment_proof_hashes(proof_hash,order_id,account_id,created_at) VALUES(?,?,?,?)")
+        ->execute([$hash, (int)$order['id'], (int)$order['account_id'], date('c')]);
+    $db->prepare("UPDATE payment_orders SET status='awaiting_verification', payer_name=?,
+            proof_file='bukti-uji.png', proof_mime='image/png', proof_hash=?, proof_uploaded_at=? WHERE id=?")
+        ->execute([$payer, $hash, date('c'), (int)$order['id']]);
+    return $hash;
+}
+$proofHash1 = pasang_bukti_uji($db, $order, 'Bagus Pratama', 'bukti-order-pertama');
+$untilBefore = $db->query("SELECT sub_until FROM accounts WHERE id=$a")->fetch()['sub_until'];
+$wrongAmount = approve_manual_qris($order['reference'], (int)$admin['id'], [
+    'merchant_txn_id' => 'TXN-UJI-001', 'matched_amount' => 15000,
+    'matched_payer_name' => 'Bagus Pratama', 'matched_paid_at' => date('Y-m-d\TH:i'),
+]);
+check('nominal dibulatkan masuk pemeriksaan manual tanpa aktivasi', $wrongAmount['ok'] === false
+    && !empty($wrongAmount['manual_review'])
+    && payment_order_by_reference($order['reference'])['status'] === 'manual_review'
+    && $db->query("SELECT sub_until FROM accounts WHERE id=$a")->fetch()['sub_until'] === $untilBefore);
+$paid1 = approve_manual_qris($order['reference'], (int)$admin['id'], [
+    'merchant_txn_id' => 'TXN-UJI-001', 'matched_amount' => (int)$order['amount'],
+    'matched_payer_name' => 'Bagus Pratama', 'matched_paid_at' => date('Y-m-d\TH:i'),
+]);
 $until1 = $db->query("SELECT sub_until FROM accounts WHERE id=$a")->fetch()['sub_until'];
-$paid2 = mark_payment_paid($order['reference'], 'manual', 'test');
+$paid2 = approve_manual_qris($order['reference'], (int)$admin['id'], [
+    'merchant_txn_id' => 'TXN-UJI-001', 'matched_amount' => (int)$order['amount'],
+    'matched_payer_name' => 'Bagus Pratama', 'matched_paid_at' => date('Y-m-d\TH:i'),
+]);
 $until2 = $db->query("SELECT sub_until FROM accounts WHERE id=$a")->fetch()['sub_until'];
-check('pembayaran lunas memperpanjang sekali saja', $paid1['ok'] && $paid2['ok'] && $until1 === $until2);
+check('setujui QRIS statis idempotent dan masa aktif bertambah sekali',
+    $paid1['ok'] && $paid2['ok'] && $until1 === $until2 && $until1 !== $untilBefore
+    && payment_order_by_reference($order['reference'])['merchant_txn_id'] === 'TXN-UJI-001');
 check('paket berubah menjadi Plus Remote sesudah lunas', $db->query("SELECT plan FROM accounts WHERE id=$a")->fetch()['plan'] === 'plus');
-$orderQris = create_payment_order($accForPay, 'standar', 1);
-$orderQris2 = create_payment_order($accForPay, 'standar', 1);
-check('anti order QRIS ganda memakai order pending yang sama', $orderQris['reference'] === $orderQris2['reference']
-    && $orderQris['provider'] === 'manual_qris_shopeepay');
-check('approve QRIS tanpa bukti ditolak', approve_manual_qris($orderQris['reference'], (int)$admin['id'])['ok'] === false);
-$db->prepare("UPDATE payment_orders SET status='awaiting_verification', proof_file='bukti-uji.png', qr_issued_at=?, qr_expires_at=? WHERE reference=?")
-    ->execute([date('c'), date('c', time() + 1200), $orderQris['reference']]);
-$approveQris = approve_manual_qris($orderQris['reference'], (int)$admin['id']);
-$approveQris2 = approve_manual_qris($orderQris['reference'], (int)$admin['id']);
-check('approve QRIS ShopeePay idempotent', $approveQris['ok'] && $approveQris2['ok']
-    && payment_order_by_reference($orderQris['reference'])['status'] === 'paid');
+$paidOtherTxn = approve_manual_qris($order['reference'], (int)$admin['id'], [
+    'merchant_txn_id' => 'TXN-UJI-LAIN', 'matched_amount' => (int)$order['amount'],
+    'matched_payer_name' => 'Bagus Pratama', 'matched_paid_at' => date('Y-m-d\TH:i'),
+]);
+check('order lunas ditolak disetujui ulang dengan ID merchant lain', $paidOtherTxn['ok'] === false
+    && $db->query("SELECT sub_until FROM accounts WHERE id=$a")->fetch()['sub_until'] === $until1);
+
+// Bukti yang sama dan ID transaksi yang sama tidak bisa dipakai order lain.
+pasang_bukti_uji($db, $orderOther, 'Bagus Pratama', 'bukti-order-kedua');
+$db->prepare("UPDATE payment_orders SET proof_hash=? WHERE id=?")->execute([$proofHash1, (int)$orderOther['id']]);
+$reuseProof = approve_manual_qris($orderOther['reference'], (int)$admin['id'], [
+    'merchant_txn_id' => 'TXN-UJI-002', 'matched_amount' => (int)$orderOther['amount'],
+    'matched_payer_name' => 'Bagus Pratama', 'matched_paid_at' => date('Y-m-d\TH:i'),
+]);
+check('bukti order lain masuk pemeriksaan manual', $reuseProof['ok'] === false
+    && payment_order_by_reference($orderOther['reference'])['status'] === 'manual_review');
+$orderReuseTxn = create_payment_order($accPay2, 'standar', 1);
+pasang_bukti_uji($db, $orderReuseTxn, 'Siti Aminah', 'bukti-order-ketiga');
+$reuseTxn = approve_manual_qris($orderReuseTxn['reference'], (int)$admin['id'], [
+    'merchant_txn_id' => 'txn-uji-001', 'matched_amount' => (int)$orderReuseTxn['amount'],
+    'matched_payer_name' => 'Siti Aminah', 'matched_paid_at' => date('Y-m-d\TH:i'),
+]);
+check('ID transaksi merchant tidak bisa dipakai ulang', $reuseTxn['ok'] === false
+    && payment_order_by_reference($orderReuseTxn['reference'])['status'] === 'manual_review');
+$dupHashBlocked = false;
+try {
+    $db->prepare("INSERT INTO payment_proof_hashes(proof_hash,order_id,account_id,created_at) VALUES(?,?,?,?)")
+        ->execute([$proofHash1, (int)$orderReuseTxn['id'], $payTenant2, date('c')]);
+} catch (PDOException $ex) { $dupHashBlocked = true; }
+check('hash bukti tercatat permanen satu order', $dupHashBlocked);
+
+// Nama tidak cocok butuh catatan, waktu sebelum order masuk pemeriksaan manual.
+$nameMismatch = approve_manual_qris($orderReuseTxn['reference'], (int)$admin['id'], [
+    'merchant_txn_id' => 'TXN-UJI-003', 'matched_amount' => (int)$orderReuseTxn['amount'],
+    'matched_payer_name' => 'Budi Santoso', 'matched_paid_at' => date('Y-m-d\TH:i'),
+]);
+check('nama pembayar tidak cocok tanpa catatan masuk pemeriksaan manual', $nameMismatch['ok'] === false
+    && payment_order_by_reference($orderReuseTxn['reference'])['status'] === 'manual_review');
+$earlyTime = approve_manual_qris($orderReuseTxn['reference'], (int)$admin['id'], [
+    'merchant_txn_id' => 'TXN-UJI-003', 'matched_amount' => (int)$orderReuseTxn['amount'],
+    'matched_payer_name' => 'Siti Aminah', 'matched_paid_at' => date('Y-m-d\TH:i', time() - 86400),
+]);
+check('waktu transaksi sebelum order masuk pemeriksaan manual', $earlyTime['ok'] === false
+    && payment_order_by_reference($orderReuseTxn['reference'])['status'] === 'manual_review');
+$nameWithNote = approve_manual_qris($orderReuseTxn['reference'], (int)$admin['id'], [
+    'merchant_txn_id' => 'TXN-UJI-003', 'matched_amount' => (int)$orderReuseTxn['amount'],
+    'matched_payer_name' => 'Budi Santoso', 'matched_paid_at' => date('Y-m-d\TH:i'),
+    'note' => 'Dibayar suami pelanggan, bukti dan nominal cocok.',
+]);
+check('nama beda dengan catatan pemeriksaan bisa disetujui teraudit', $nameWithNote['ok'] === true
+    && str_contains((string)payment_order_by_reference($orderReuseTxn['reference'])['review_note'], 'Catatan admin'));
+
+// Tolak, kedaluwarsa, dan karantina kode unik.
 $orderReject = create_payment_order($accForPay, 'standar', 3);
+check('total Standar tiga bulan harga ditambah kode unik',
+    (int)$orderReject['amount'] === 30000 + (int)$orderReject['unique_code']);
 $reject = reject_payment($orderReject['reference'], (int)$admin['id'], 'Nominal tidak cocok.');
-check('penolakan QRIS tercatat dengan alasan', $reject['ok']
-    && payment_order_by_reference($orderReject['reference'])['status'] === 'rejected');
+$rejectedRow = payment_order_by_reference($orderReject['reference']);
+check('penolakan tercatat dengan alasan dan waktu tutup', $reject['ok']
+    && $rejectedRow['status'] === 'rejected' && !empty($rejectedRow['closed_at']));
+check('kode order tertutup baru masuk karantina',
+    isset(qris_used_unique_codes($db)[(int)$orderReject['unique_code']])
+    && isset(qris_used_unique_codes($db)[(int)$order['unique_code']]));
+$db->prepare("UPDATE payment_orders SET closed_at=? WHERE id=?")
+    ->execute([date('c', time() - 15 * 86400), (int)$orderReject['id']]);
+check('kode lepas sesudah karantina lewat',
+    !isset(qris_used_unique_codes($db)[(int)$orderReject['unique_code']]));
+$usedBefore = qris_used_unique_codes($db);
+$orderAfterQuarantine = create_payment_order($accForPay, 'standar', 6);
+check('order baru tidak memakai kode terbuka atau karantina',
+    !isset($usedBefore[(int)$orderAfterQuarantine['unique_code']]));
 $orderExpire = create_payment_order($accForPay, 'plus', 3);
 $db->prepare("UPDATE payment_orders SET expires_at=? WHERE reference=?")
     ->execute([date('c', time() - 60), $orderExpire['reference']]);
 expire_payment_orders();
-check('order QRIS kedaluwarsa ditutup', payment_order_by_reference($orderExpire['reference'])['status'] === 'expired');
+$expiredRow = payment_order_by_reference($orderExpire['reference']);
+check('order tanpa bukti kedaluwarsa dan masuk karantina', $expiredRow['status'] === 'expired'
+    && !empty($expiredRow['closed_at'])
+    && isset(qris_used_unique_codes($db)[(int)$orderExpire['unique_code']]));
+$orderAwaiting = create_payment_order($accForPay, 'plus', 6);
+pasang_bukti_uji($db, $orderAwaiting, 'Bagus Pratama', 'bukti-menunggu-verifikasi');
+$db->prepare("UPDATE payment_orders SET expires_at=? WHERE reference=?")
+    ->execute([date('c', time() - 60), $orderAwaiting['reference']]);
+expire_payment_orders();
+check('order berbukti tidak kedaluwarsa sendiri',
+    payment_order_by_reference($orderAwaiting['reference'])['status'] === 'awaiting_verification');
+$auditActions = array_column($db->query("SELECT action FROM audit_log WHERE action LIKE 'payment_%'")->fetchAll(), 'action');
+check('langkah pembayaran teraudit', in_array('payment_order', $auditActions, true)
+    && in_array('payment_manual_review', $auditActions, true)
+    && in_array('payment_paid', $auditActions, true)
+    && in_array('payment_rejected', $auditActions, true)
+    && in_array('payment_expired', $auditActions, true));
 check('Duitku diarahkan QRIS SQ bukan channel ShopeePay SP',
     str_contains(file_get_contents(dirname(__DIR__) . '/src/payments.php'), "envv('MIKHMON_DUITKU_METHOD', 'SQ')"));
 
@@ -251,6 +393,163 @@ if (function_exists('qr_svg')) {
     check('QR login menghasilkan SVG', str_contains($qr, '<svg') && str_contains($qr, '</svg>'));
 }
 
+
+// Verifikasi email pendaftaran dan keamanan reset serta sesi.
+$belumId = buat_tenant_belum_verifikasi($db, 'belum@test.local');
+$belum = account_by_id_auth($belumId);
+check('akun baru belum terverifikasi dan trial belum mulai',
+    !account_email_verified($belum) && empty($belum['trial_started_at'])
+    && strtotime($belum['sub_until']) < strtotime(date('Y-m-d')));
+check('belum terverifikasi tidak bisa membuat order pembayaran',
+    !empty(create_payment_order($belum, 'plus', 1)['error'])
+    && (int)$db->query("SELECT COUNT(*) c FROM payment_orders WHERE account_id=$belumId")->fetch()['c'] === 0);
+$db->prepare("INSERT INTO payment_orders(account_id,reference,plan,amount,base_amount,unique_code,months,provider,status,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?)")
+    ->execute([$belumId, 'MIK-TEST-BELUM', 'plus', 15123, 15000, 123, 1,
+        'manual_qris_shopeepay', 'pending', date('c'), date('c')]);
+check('belum terverifikasi tidak bisa unggah bukti pembayaran',
+    upload_payment_proof('MIK-TEST-BELUM', $belumId, [], 'Penguji')['ok'] === false);
+check('order lama belum terverifikasi tidak bisa dilunasi',
+    mark_payment_paid('MIK-TEST-BELUM', 'manual_qris_shopeepay', 'merchant:TXN-BELUM',
+        ['merchant_txn_id' => 'TXN-BELUM'])['ok'] === false
+    && payment_order_by_reference('MIK-TEST-BELUM')['status'] === 'pending');
+$vpnDitolak = false;
+try { vpn_provision($belum, 'router', 'wireguard', 8728); }
+catch (RuntimeException $ex) { $vpnDitolak = str_contains($ex->getMessage(), 'Verifikasi email'); }
+check('belum terverifikasi tidak bisa membuat VPN', $vpnDitolak
+    && vpn_subscription_active($belum) === false);
+check('sinkronisasi router akun belum terverifikasi diblokir tanpa gagal',
+    process_sync_jobs_for_tenant($belumId)['blocked'] === 1);
+check('status admin belum verifikasi email dibedakan dari trial',
+    customer_status(customer_by_id($belumId))['key'] === 'belum_verifikasi');
+
+check('terbitkan token verifikasi', issue_email_verification($belum, 'uji'));
+$verifToken = token_dari_outbox($db, 'belum@test.local', 'email_verification');
+$verifRow = $db->query("SELECT * FROM email_verifications WHERE account_id=$belumId ORDER BY id DESC LIMIT 1")->fetch();
+check('token verifikasi hanya hash yang disimpan dan tautan memakai fragment',
+    $verifToken !== '' && $verifRow['token_hash'] === hash('sha256', $verifToken)
+    && $verifRow['token_hash'] !== $verifToken
+    && (int)$verifRow['expires_at'] > time() + 23 * 3600);
+check('kirim ulang verifikasi langsung ditahan jeda',
+    request_email_verification_resend('belum@test.local', '198.51.100.10') === false);
+$db->prepare("UPDATE email_verifications SET created_at=? WHERE account_id=?")
+    ->execute([date('c', time() - 120), $belumId]);
+check('kirim ulang verifikasi sesudah jeda menerbitkan token baru',
+    request_email_verification_resend('belum@test.local', '198.51.100.10') === true);
+$verifTokenBaru = token_dari_outbox($db, 'belum@test.local', 'email_verification');
+check('token verifikasi lama gugur sesudah kirim ulang',
+    $verifTokenBaru !== '' && $verifTokenBaru !== $verifToken
+    && consume_email_verification($verifToken)['ok'] === false);
+$verifHasil = consume_email_verification($verifTokenBaru);
+$belumSesudah = account_by_id_auth($belumId);
+check('verifikasi memulai trial 7 hari sejak hari verifikasi',
+    $verifHasil['ok'] && $verifHasil['trial_started']
+    && !empty($belumSesudah['email_verified_at']) && !empty($belumSesudah['trial_started_at'])
+    && $belumSesudah['sub_until'] === date('Y-m-d', strtotime('+7 days')));
+check('token verifikasi tidak bisa dipakai dua kali',
+    consume_email_verification($verifTokenBaru)['ok'] === false);
+$outboxVerif = $db->query("SELECT COUNT(*) c FROM email_outbox WHERE recipient='belum@test.local'
+    AND kind='email_verification' AND status IN ('pending','failed') AND body LIKE '%#token=%'")->fetch()['c'];
+check('isi email verifikasi pending dihapus sesudah token terpakai', (int)$outboxVerif === 0);
+check('kirim ulang untuk email tidak terdaftar tidak menerbitkan apa pun',
+    request_email_verification_resend('tidak-ada@test.local', '198.51.100.11') === false);
+check('kirim ulang untuk email sudah terverifikasi tidak menerbitkan apa pun',
+    request_email_verification_resend('belum@test.local', '198.51.100.12') === false);
+
+// Batas laju kirim ulang per email.
+$rateId = buat_tenant_belum_verifikasi($db, 'rate@test.local');
+$rateHasil = [];
+for ($i = 0; $i < 4; $i++) {
+    $rateHasil[] = request_email_verification_resend('rate@test.local', '198.51.100.' . (20 + $i));
+    $db->prepare("UPDATE email_verifications SET created_at=? WHERE account_id=?")
+        ->execute([date('c', time() - 120), $rateId]);
+}
+check('kirim ulang verifikasi dibatasi 3 kali per jam per email',
+    $rateHasil === [true, true, true, false]);
+
+// Token kedaluwarsa dan pembersihan outbox sensitif.
+$expId = buat_tenant_belum_verifikasi($db, 'kedaluwarsa-token@test.local');
+issue_email_verification(account_by_id_auth($expId), 'uji');
+$expToken = token_dari_outbox($db, 'kedaluwarsa-token@test.local', 'email_verification');
+$db->prepare("UPDATE email_verifications SET expires_at=? WHERE account_id=?")
+    ->execute([time() - 60, $expId]);
+$db->prepare("UPDATE email_outbox SET sensitive_expires_at=? WHERE recipient='kedaluwarsa-token@test.local' AND kind='email_verification'")
+    ->execute([time() - 60]);
+check('token verifikasi kedaluwarsa ditolak', consume_email_verification($expToken)['ok'] === false);
+purge_sensitive_email_outbox();
+$expOutbox = $db->query("SELECT status, body FROM email_outbox WHERE recipient='kedaluwarsa-token@test.local'
+    AND kind='email_verification' ORDER BY id DESC LIMIT 1")->fetch();
+check('outbox token kedaluwarsa dimatikan dan isinya dihapus',
+    $expOutbox['status'] === 'dead' && !str_contains($expOutbox['body'], $expToken));
+$db->prepare("INSERT INTO email_outbox(recipient,subject,body,status,available_at,created_at,sent_at,kind,sensitive_expires_at)
+    VALUES(?,?,?,?,?,?,?,?,?)")
+    ->execute(['terkirim@test.local', 'Reset kata sandi Mikhmon', 'tautan #token=' . str_repeat('a', 64),
+        'sent', time(), date('c'), date('c'), 'password_reset', time() + 1800]);
+purge_sensitive_email_outbox();
+$sentOutbox = $db->query("SELECT body FROM email_outbox WHERE recipient='terkirim@test.local'")->fetch();
+check('isi email bertoken yang sudah terkirim dihapus dari outbox',
+    !str_contains($sentOutbox['body'], str_repeat('a', 64)));
+
+// Pendaftaran duplikat memberi tahu pemilik email tanpa akun baru.
+$dupOutboxSebelum = (int)$db->query("SELECT COUNT(*) c FROM email_outbox WHERE recipient='a@test.local'")->fetch()['c'];
+notify_duplicate_registration(account_by_id_auth($a), '198.51.100.30');
+$dupMail = $db->query("SELECT body FROM email_outbox WHERE recipient='a@test.local' ORDER BY id DESC LIMIT 1")->fetch();
+check('pendaftaran duplikat memberi tahu pemilik email tanpa token',
+    (int)$db->query("SELECT COUNT(*) c FROM email_outbox WHERE recipient='a@test.local'")->fetch()['c'] === $dupOutboxSebelum + 1
+    && str_contains($dupMail['body'], 'Tidak ada akun baru')
+    && !str_contains($dupMail['body'], '#token='));
+
+// Reset kata sandi, pencabutan sesi, dan verifikasi sekalian.
+$resetId = buat_tenant_belum_verifikasi($db, 'reset-belum@test.local');
+check('reset untuk email tidak terdaftar tidak menerbitkan apa pun',
+    request_password_reset('tidak-ada-reset@test.local', '198.51.100.40') === false);
+check('reset untuk akun belum terverifikasi diterbitkan',
+    request_password_reset('reset-belum@test.local', '198.51.100.40') === true);
+$resetToken = token_dari_outbox($db, 'reset-belum@test.local', 'password_reset');
+$resetRow = $db->query("SELECT * FROM password_resets WHERE account_id=$resetId ORDER BY id DESC LIMIT 1")->fetch();
+check('token reset hash saja, fragment, dan berlaku 30 menit',
+    $resetToken !== '' && $resetRow['token_hash'] === hash('sha256', $resetToken)
+    && (int)$resetRow['expires_at'] <= time() + 1800
+    && (int)$resetRow['expires_at'] > time() + 1500);
+$versiSebelumReset = (int)account_by_id_auth($resetId)['session_version'];
+$resetHasil = consume_password_reset($resetToken, 'kata-sandi-baru-panjang');
+$resetSesudah = account_by_id_auth($resetId);
+check('reset mengganti kata sandi, mencabut sesi lain, memverifikasi, dan memulai trial',
+    $resetHasil['ok'] && password_verify('kata-sandi-baru-panjang', $resetSesudah['pass_hash'])
+    && (int)$resetSesudah['session_version'] === $versiSebelumReset + 1
+    && !empty($resetSesudah['email_verified_at']) && !empty($resetSesudah['trial_started_at'])
+    && $resetSesudah['sub_until'] === date('Y-m-d', strtotime('+7 days')));
+check('token reset tidak bisa dipakai dua kali',
+    consume_password_reset($resetToken, 'kata-sandi-lain-panjang')['ok'] === false);
+$outboxReset = $db->query("SELECT COUNT(*) c FROM email_outbox WHERE recipient='reset-belum@test.local'
+    AND kind='password_reset' AND status IN ('pending','failed') AND body LIKE '%#token=%'")->fetch()['c'];
+check('isi email reset pending dihapus sesudah token terpakai', (int)$outboxReset === 0);
+
+// Ganti kata sandi mencabut sesi lain dan menggugurkan token reset lama.
+issue_password_reset(account_by_id_auth($resetId));
+$resetTokenLama = token_dari_outbox($db, 'reset-belum@test.local', 'password_reset');
+$versiSebelumGanti = (int)account_by_id_auth($resetId)['session_version'];
+$versiBaru = change_account_password($resetId, 'kata-sandi-ganti-panjang');
+check('ganti kata sandi menaikkan versi sesi',
+    $versiBaru === $versiSebelumGanti + 1
+    && (int)account_by_id_auth($resetId)['session_version'] === $versiBaru);
+check('token reset lama gugur sesudah kata sandi diganti',
+    consume_password_reset($resetTokenLama, 'kata-sandi-lain-panjang')['ok'] === false);
+
+// Base URL production terkunci, header Host tidak dipakai.
+putenv('MIKHMON_ENV=production');
+putenv('MIKHMON_BASE_URL=https://penyerang.example');
+$_SERVER['HTTP_HOST'] = 'penyerang.example';
+$baseDitolak = false;
+try { public_base_url(); } catch (RuntimeException $ex) { $baseDitolak = true; }
+putenv('MIKHMON_BASE_URL=https://mikhmon.vandiza.com');
+check('base URL production menolak domain lain dan mengabaikan header Host',
+    $baseDitolak && public_base_url() === 'https://mikhmon.vandiza.com');
+putenv('MIKHMON_ENV=testing');
+putenv('MIKHMON_BASE_URL=');
+unset($_SERVER['HTTP_HOST']);
+
+
 // Manajemen Pelanggan admin.
 $trialId = buat_tenant($db, 'trial@test.local', date('Y-m-d', strtotime('+5 days')));
 $paidId = buat_tenant($db, 'paid@test.local', date('Y-m-d', strtotime('+40 days')));
@@ -258,10 +557,10 @@ $soonId = buat_tenant($db, 'soon@test.local', date('Y-m-d', strtotime('+3 days')
 $expiredId = buat_tenant($db, 'expired@test.local', date('Y-m-d', strtotime('-2 days')));
 foreach ([$paidId, $soonId] as $pid) {
     $db->prepare("INSERT INTO payment_orders(account_id,reference,plan,amount,months,provider,status,paid_at,created_at,updated_at) VALUES(?,?,?,?,1,'manual_qris_shopeepay','paid',?,?,?)")
-        ->execute([$pid, 'MIK-TEST-' . $pid, 'standar', 10000, date('c'), date('c'), date('c')]);
+        ->execute([$pid, 'MIK-TEST-' . $pid, 'standar', 10123, date('c'), date('c'), date('c')]);
 }
 $db->prepare("INSERT INTO payment_orders(account_id,reference,plan,amount,months,provider,status,created_at,updated_at) VALUES(?,?,?,?,1,'manual_qris_shopeepay','awaiting_verification',?,?)")
-    ->execute([$trialId, 'MIK-TEST-WAIT', 'standar', 10000, date('c'), date('c')]);
+    ->execute([$trialId, 'MIK-TEST-WAIT', 'standar', 10456, date('c'), date('c')]);
 check('status trial dibedakan dari berbayar', customer_status(customer_by_id($trialId))['key'] === 'trial'
     && customer_status(customer_by_id($paidId))['key'] === 'aktif');
 check('status berakhir segera dan kedaluwarsa', customer_status(customer_by_id($soonId))['key'] === 'berakhir_segera'
@@ -295,8 +594,391 @@ $resetSend = admin_send_customer_reset($paidId, (int)$admin['id']);
 $resetRow = $db->query("SELECT COUNT(*) c FROM password_resets WHERE account_id=$paidId AND used_at IS NULL")->fetch()['c'];
 $resetMail = $db->query("SELECT COUNT(*) c FROM email_outbox WHERE recipient='paid@test.local' AND subject LIKE 'Reset kata sandi%'")->fetch()['c'];
 check('admin kirim tautan reset kata sandi', $resetSend['ok'] && (int)$resetRow === 1 && (int)$resetMail >= 1);
+$adminVerifId = buat_tenant_belum_verifikasi($db, 'admin-verif@test.local');
+$adminVerif = admin_send_customer_verification($adminVerifId, (int)$admin['id']);
+$adminVerifMail = $db->query("SELECT COUNT(*) c FROM email_outbox WHERE recipient='admin-verif@test.local' AND kind='email_verification'")->fetch()['c'];
+check('admin kirim tautan verifikasi email', $adminVerif['ok'] && (int)$adminVerifMail === 1
+    && customer_status(customer_by_id($adminVerifId))['key'] === 'belum_verifikasi');
+check('ringkasan dan filter belum verifikasi email bekerja',
+    customer_summary()['belum_verifikasi'] >= 1
+    && customer_list('admin-verif@test', 'belum_verifikasi', '', 1)['total'] === 1);
 $expire = admin_expire_customer($soonId, (int)$admin['id']);
 check('tandai kedaluwarsa dari detail', $expire['ok'] && customer_status(customer_by_id($soonId))['key'] === 'kedaluwarsa');
+
+
+
+// Gerbang trusted proxy, rate limit endpoint mahal, dan pengerasan admin.
+putenv('MIKHMON_TRUSTED_PROXIES=172.30.77.1/32,127.0.0.1/32,::1/128');
+$_SERVER['REMOTE_ADDR'] = '203.0.113.9';
+$_SERVER['HTTP_X_FORWARDED_FOR'] = '198.51.100.7';
+$_SERVER['HTTP_X_FORWARDED_PROTO'] = 'https';
+unset($_SERVER['HTTPS']);
+check('proxy tidak tepercaya tidak bisa memalsukan IP klien dan HTTPS',
+    client_ip() === '203.0.113.9' && request_is_https() === false);
+$_SERVER['REMOTE_ADDR'] = '172.30.77.1';
+check('gateway Caddy tepercaya meneruskan IP klien dan HTTPS',
+    client_ip() === '198.51.100.7' && request_is_https() === true);
+$_SERVER['HTTP_X_FORWARDED_FOR'] = '1.2.3.4, 198.51.100.7';
+check('alamat palsu di kiri rantai forwarded diabaikan',
+    client_ip() === '198.51.100.7');
+$_SERVER['HTTP_X_FORWARDED_FOR'] = '198.51.100.7, 127.0.0.1';
+check('rantai proxy tepercaya dibaca sampai klien pertama',
+    client_ip() === '198.51.100.7');
+$_SERVER['HTTP_X_FORWARDED_FOR'] = 'bukan-ip';
+check('header forwarded rusak jatuh ke alamat TCP langsung',
+    client_ip() === '172.30.77.1');
+$_SERVER['HTTP_X_FORWARDED_FOR'] = '198.51.100.7';
+
+$bucketUji = 'uji-batas-' . bin2hex(random_bytes(4));
+check('rate limit atomik menolak sesudah batas',
+    rate_limit_allow([[$bucketUji, 2, 3600]])
+    && rate_limit_allow([[$bucketUji, 2, 3600]])
+    && !rate_limit_allow([[$bucketUji, 2, 3600]]));
+$bucketBobot = 'uji-bobot-' . bin2hex(random_bytes(4));
+check('rate limit berbobot untuk jumlah voucher',
+    rate_limit_allow([[$bucketBobot, 10, 3600, 7]])
+    && !rate_limit_allow([[$bucketBobot, 10, 3600, 4]])
+    && rate_limit_allow([[$bucketBobot, 10, 3600, 3]]));
+check('rate limit endpoint mahal per akun dan IP',
+    expensive_rate_allow('uji-mahal', 424242, 1, 3600, 10, 3600)
+    && !expensive_rate_allow('uji-mahal', 424242, 1, 3600, 10, 3600));
+
+check('generate voucher dibatasi jumlah voucher per jam',
+    generate_voucher_rate_allow(987654, 15000)
+    && !generate_voucher_rate_allow(987654, 1));
+
+$_SESSION = [];
+$adminSegar = account_by_id_auth((int)$admin['id']);
+check('konfirmasi kata sandi admin salah ditolak',
+    !admin_step_up_confirm($adminSegar, 'kata-sandi-salah-panjang')
+    && !admin_step_up_fresh($adminSegar));
+check('konfirmasi kata sandi admin membuka jendela aksi sensitif',
+    admin_step_up_confirm($adminSegar, 'kata-sandi-admin-uji-panjang')
+    && admin_step_up_fresh($adminSegar));
+$_SESSION['admin_step_up_until'] = time() - 1;
+check('jendela konfirmasi admin kedaluwarsa',
+    !admin_step_up_fresh($adminSegar));
+check('faktor kedua admin mode off darurat siap',
+    admin_access_mode() === 'off' && admin_second_factor_ready()
+    && admin_second_factor_satisfied($adminSegar));
+
+$versiSebelumSuspend = (int)customer_by_id($paidId)['session_version'];
+admin_set_customer_suspend($paidId, true, (int)$admin['id']);
+check('suspend mencabut sesi berjalan lewat versi sesi',
+    (int)customer_by_id($paidId)['session_version'] === $versiSebelumSuspend + 1
+    && customer_by_id($paidId)['status'] === 'suspended');
+admin_set_customer_suspend($paidId, false, (int)$admin['id']);
+check('aktifkan kembali tidak menghidupkan sesi lama',
+    (int)customer_by_id($paidId)['session_version'] === $versiSebelumSuspend + 1
+    && customer_by_id($paidId)['status'] === 'active');
+
+$godKey1 = base64_encode(str_repeat("\x01", 32));
+$godKey2 = base64_encode(str_repeat("\x02", 32));
+$godSidik1 = vpn_public_key_fingerprint($godKey1);
+check('sidik kunci god berbentuk SHA-256 berkelompok',
+    strlen($godSidik1) === 79 && str_contains($godSidik1, ':'));
+$godPending = false;
+try { vpn_set_god_public_key($godKey1, (int)$admin['id']); }
+catch (Throwable $ex) { $godPending = true; }
+$auditGod = $db->query("SELECT detail FROM audit_log WHERE action='vpn_god_rotate_pending' ORDER BY id DESC LIMIT 1")->fetch();
+check('rotasi god tanpa agent teraudit sidik lama dan baru',
+    $godPending && $auditGod && str_contains((string)$auditGod['detail'], 'sidik lama belum ada')
+    && str_contains((string)$auditGod['detail'], 'sidik baru ' . $godSidik1));
+$godSamaDitolak = false;
+try { vpn_set_god_public_key($godKey1, (int)$admin['id']); }
+catch (InvalidArgumentException $ex) { $godSamaDitolak = true; }
+check('rotasi god dengan kunci yang sama ditolak', $godSamaDitolak);
+try { vpn_set_god_public_key($godKey2, (int)$admin['id']); } catch (Throwable $ex) {}
+$auditGod2 = $db->query("SELECT detail FROM audit_log WHERE action='vpn_god_rotate_pending' ORDER BY id DESC LIMIT 1")->fetch();
+check('rotasi god kedua mencatat sidik lama dan baru',
+    $auditGod2 && str_contains((string)$auditGod2['detail'], 'sidik lama ' . $godSidik1)
+    && str_contains((string)$auditGod2['detail'], 'sidik baru ' . vpn_public_key_fingerprint($godKey2)));
+
+// Rotasi admin lewat environment tidak meninggalkan admin lama.
+$adminLamaId = (int)$admin['id'];
+$versiAdminLama = (int)account_by_id_auth($adminLamaId)['session_version'];
+putenv('MIKHMON_ADMIN_EMAIL=admin-baru@test.local');
+putenv('MIKHMON_ADMIN_PASSWORD=kata-sandi-admin-baru-panjang');
+ensure_admin_from_env($db);
+$adminLama = account_by_id_auth($adminLamaId);
+$adminBaru = account_by_email('admin-baru@test.local');
+check('rotasi email admin menonaktifkan admin lama',
+    $adminBaru && $adminBaru['role'] === 'admin' && $adminBaru['status'] === 'active'
+    && $adminLama['role'] === 'tenant' && $adminLama['status'] === 'suspended'
+    && (int)$adminLama['session_version'] === $versiAdminLama + 1
+    && (int)$db->query("SELECT COUNT(*) c FROM accounts WHERE role='admin' AND status='active'")->fetch()['c'] === 1);
+$versiAdminBaru = (int)$adminBaru['session_version'];
+putenv('MIKHMON_ADMIN_PASSWORD=kata-sandi-admin-rotasi-panjang');
+ensure_admin_from_env($db);
+$adminBaru2 = account_by_email('admin-baru@test.local');
+check('rotasi kata sandi admin environment mencabut sesi lama',
+    password_verify('kata-sandi-admin-rotasi-panjang', (string)$adminBaru2['pass_hash'])
+    && (int)$adminBaru2['session_version'] === $versiAdminBaru + 1);
+putenv('MIKHMON_ADMIN_EMAIL=trial@test.local');
+$tenantJadiAdminDitolak = false;
+try { ensure_admin_from_env($db); }
+catch (RuntimeException $ex) { $tenantJadiAdminDitolak = true; }
+check('email tenant tidak dinaikkan menjadi admin lewat environment',
+    $tenantJadiAdminDitolak && customer_by_id($trialId)['role'] === 'tenant');
+putenv('MIKHMON_ADMIN_EMAIL=admin@test.local');
+putenv('MIKHMON_ADMIN_PASSWORD=kata-sandi-admin-uji-panjang');
+ensure_admin_from_env($db);
+$adminPulih = account_by_id_auth($adminLamaId);
+$adminBaruTurun = account_by_email('admin-baru@test.local');
+check('rotasi balik memulihkan admin lama dan menonaktifkan penggantinya',
+    $adminPulih['role'] === 'admin' && $adminPulih['status'] === 'active'
+    && password_verify('kata-sandi-admin-uji-panjang', (string)$adminPulih['pass_hash'])
+    && $adminBaruTurun['role'] === 'tenant' && $adminBaruTurun['status'] === 'suspended'
+    && (int)$db->query("SELECT COUNT(*) c FROM accounts WHERE role='admin' AND status='active'")->fetch()['c'] === 1);
+
+
+// Faktor kedua admin TOTP, keputusan Bagus 27 Desember 2026.
+// Secret dan recovery codes uji tidak pernah dicetak ke keluaran test.
+putenv('MIKHMON_ADMIN_ACCESS_MODE=totp');
+$_SESSION = [];
+$_SERVER['REMOTE_ADDR'] = '198.51.100.77';
+unset($_SERVER['HTTP_X_FORWARDED_FOR'], $_SERVER['HTTP_X_FORWARDED_PROTO']);
+$adminTotp = account_by_id_auth((int)$admin['id']);
+$sensitifUji = [];
+check('mode totp siap dan admin tanpa TOTP tidak satisfied',
+    admin_access_mode() === 'totp' && admin_second_factor_ready()
+    && !admin_totp_is_active((int)$adminTotp['id'])
+    && !admin_second_factor_satisfied($adminTotp));
+check('TOTP sesuai vektor RFC 6238 SHA1',
+    admin_totp_code('12345678901234567890', 59) === '287082'
+    && admin_totp_code('12345678901234567890', 1111111109) === '081804'
+    && admin_totp_base32_encode('12345678901234567890') === 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ'
+    && admin_totp_base32_decode('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ') === '12345678901234567890');
+$t0 = intdiv(time(), 30) * 30;
+$pending1 = admin_totp_begin_pending($adminTotp, false, $t0);
+$sensitifUji[] = $pending1['secret_base32'] ?? '';
+$secretRaw1 = admin_totp_base32_decode($pending1['secret_base32'] ?? '');
+$rowPending1 = admin_totp_row((int)$adminTotp['id']);
+check('pending TOTP secret 20 byte terenkripsi bukan plaintext',
+    $pending1['ok'] && strlen($secretRaw1) === 20
+    && strlen($pending1['secret_base32']) === 32
+    && str_starts_with((string)$rowPending1['pending_secret_enc'], 'gcm:')
+    && !str_contains((string)$rowPending1['pending_secret_enc'], $pending1['secret_base32'])
+    && !str_contains((string)$rowPending1['pending_secret_enc'], $secretRaw1)
+    && decrypt_secret((string)$rowPending1['pending_secret_enc']) === $secretRaw1
+    && str_contains($pending1['otpauth_uri'], 'otpauth://totp/')
+    && (int)$rowPending1['pending_expires_at'] === $t0 + 600);
+$db->prepare("UPDATE admin_totp SET pending_expires_at=? WHERE account_id=?")
+    ->execute([$t0 - 1, (int)$adminTotp['id']]);
+check('pending TOTP kedaluwarsa ditolak dan dibersihkan',
+    !admin_totp_confirm_pending($adminTotp, admin_totp_code($secretRaw1, $t0), $t0)['ok']
+    && empty(admin_totp_row((int)$adminTotp['id'])['pending_secret_enc'])
+    && !admin_totp_is_active((int)$adminTotp['id']));
+$pending2 = admin_totp_begin_pending($adminTotp, false, $t0);
+$sensitifUji[] = $pending2['secret_base32'] ?? '';
+$secretRaw = admin_totp_base32_decode($pending2['secret_base32'] ?? '');
+$kodeBenar = admin_totp_code($secretRaw, $t0);
+$kodeSalah = $kodeBenar === '000000' ? '111111' : '000000';
+foreach ([-30, 0, 30] as $geser) {
+    if (admin_totp_code($secretRaw, $t0 + $geser) === $kodeSalah) $kodeSalah = '222222';
+}
+check('aktivasi TOTP kode salah ditolak',
+    !admin_totp_confirm_pending($adminTotp, $kodeSalah, $t0)['ok']
+    && !admin_totp_is_active((int)$adminTotp['id']));
+$aktivasi = admin_totp_confirm_pending($adminTotp, $kodeBenar, $t0);
+$recoveryCodes = $aktivasi['recovery_codes'] ?? [];
+$sensitifUji = array_merge($sensitifUji, $recoveryCodes);
+$rowAktif = admin_totp_row((int)$adminTotp['id']);
+$hashRecoveryDb = array_column($db->query(
+    "SELECT code_hash FROM admin_recovery_codes WHERE account_id=" . (int)$adminTotp['id']
+)->fetchAll(), 'code_hash');
+$recoveryPlainDiDb = false;
+foreach ($recoveryCodes as $codeUji) {
+    if (in_array($codeUji, $hashRecoveryDb, true)
+        || in_array(admin_recovery_code_normalize($codeUji), $hashRecoveryDb, true)) {
+        $recoveryPlainDiDb = true;
+    }
+}
+check('aktivasi TOTP benar membuat 10 recovery codes hash HMAC saja',
+    $aktivasi['ok'] && count($recoveryCodes) === 10
+    && count(array_unique($recoveryCodes)) === 10
+    && admin_totp_is_active((int)$adminTotp['id'])
+    && str_starts_with((string)$rowAktif['secret_enc'], 'gcm:')
+    && !str_contains((string)$rowAktif['secret_enc'], $pending2['secret_base32'])
+    && !str_contains((string)$rowAktif['secret_enc'], $secretRaw)
+    && !$recoveryPlainDiDb
+    && in_array(admin_recovery_code_hash($recoveryCodes[0]), $hashRecoveryDb, true)
+    && admin_recovery_codes_remaining((int)$adminTotp['id']) === 10);
+$_SESSION = [];
+admin_totp_mark_session_verified($adminTotp, $t0);
+check('sesi TOTP terikat akun dan versi sesi satisfied',
+    admin_second_factor_satisfied($adminTotp));
+$_SESSION['admin_totp_version'] = (int)$adminTotp['session_version'] + 99;
+check('sesi TOTP versi sesi lain tidak satisfied',
+    !admin_second_factor_satisfied($adminTotp));
+admin_totp_mark_session_verified($adminTotp, $t0);
+check('replay kode aktivasi untuk login ditolak',
+    !admin_totp_login_verify($adminTotp, $kodeBenar, $t0)['ok']);
+check('login TOTP kode benar diterima',
+    admin_totp_login_verify($adminTotp, admin_totp_code($secretRaw, $t0 + 30), $t0 + 30)['ok']);
+check('replay kode login yang sama ditolak',
+    !admin_totp_login_verify($adminTotp, admin_totp_code($secretRaw, $t0 + 30), $t0 + 30)['ok']);
+check('kode langkah tetangga plus satu diterima',
+    admin_totp_login_verify($adminTotp, admin_totp_code($secretRaw, $t0 + 120), $t0 + 90)['ok']);
+check('kode langkah lebih lama sesudah tetangga ditolak',
+    !admin_totp_login_verify($adminTotp, admin_totp_code($secretRaw, $t0 + 90), $t0 + 90)['ok']);
+$kodeSalahLogin = '000000';
+foreach ([120, 150, 180] as $geser) {
+    if (admin_totp_code($secretRaw, $t0 + $geser) === $kodeSalahLogin) $kodeSalahLogin = '111111';
+}
+check('login TOTP kode salah ditolak',
+    !admin_totp_login_verify($adminTotp, $kodeSalahLogin, $t0 + 150)['ok']);
+$recoveryDipakai = admin_totp_login_verify($adminTotp, $recoveryCodes[0], $t0 + 150);
+check('recovery code benar diterima sekali dan secret lama masih ada sebelum aktivasi baru',
+    $recoveryDipakai['ok'] && $recoveryDipakai['kind'] === 'recovery'
+    && admin_recovery_codes_remaining((int)$adminTotp['id']) === 9
+    && admin_totp_is_active((int)$adminTotp['id']));
+check('recovery code dipakai ulang gagal',
+    !admin_totp_login_verify($adminTotp, $recoveryCodes[0], $t0 + 150)['ok']);
+$pendingBaru = admin_totp_begin_pending($adminTotp, true, $t0 + 180);
+$sensitifUji[] = $pendingBaru['secret_base32'] ?? '';
+$secretRawBaru = admin_totp_base32_decode($pendingBaru['secret_base32'] ?? '');
+$aktivasiBaru = admin_totp_confirm_pending(
+    $adminTotp, admin_totp_code($secretRawBaru, $t0 + 180), $t0 + 180);
+$recoveryBaru = $aktivasiBaru['recovery_codes'] ?? [];
+$sensitifUji = array_merge($sensitifUji, $recoveryBaru);
+check('aktivasi sesudah recovery menggugurkan secret dan recovery lama',
+    $aktivasiBaru['ok'] && count($recoveryBaru) === 10
+    && admin_recovery_codes_remaining((int)$adminTotp['id']) === 10
+    && decrypt_secret((string)admin_totp_row((int)$adminTotp['id'])['secret_enc']) === $secretRawBaru);
+check('recovery lama gugur sesudah aktivasi baru terkonfirmasi',
+    !admin_totp_login_verify($adminTotp, $recoveryCodes[1], $t0 + 180)['ok']);
+
+// Rotasi god dan regenerasi recovery meminta kata sandi dan TOTP segar.
+$_SESSION = [];
+admin_totp_mark_session_verified($adminTotp);
+$kodeGod = admin_totp_code($secretRawBaru, $t0 + 210);
+check('rotasi god butuh kata sandi dan kode TOTP segar',
+    admin_password_fresh_confirm($adminTotp, 'kata-sandi-admin-uji-panjang', $kodeGod, $t0 + 210));
+check('rotasi god replay kode TOTP yang sama ditolak',
+    !admin_password_fresh_confirm($adminTotp, 'kata-sandi-admin-uji-panjang', $kodeGod, $t0 + 210));
+check('rotasi god tanpa kode TOTP ditolak pada mode totp',
+    !admin_password_fresh_confirm($adminTotp, 'kata-sandi-admin-uji-panjang', '', $t0 + 240));
+check('rotasi god kata sandi salah tidak menghabiskan kode segar',
+    !admin_password_fresh_confirm($adminTotp, 'kata-sandi-salah-panjang',
+        admin_totp_code($secretRawBaru, $t0 + 240), $t0 + 240)
+    && admin_password_fresh_confirm($adminTotp, 'kata-sandi-admin-uji-panjang',
+        admin_totp_code($secretRawBaru, $t0 + 240), $t0 + 240));
+$regen = admin_totp_regenerate_recovery($adminTotp, 'kata-sandi-admin-uji-panjang',
+    admin_totp_code($secretRawBaru, $t0 + 270), $t0 + 270);
+$recoveryRegen = $regen['recovery_codes'] ?? [];
+$sensitifUji = array_merge($sensitifUji, $recoveryRegen);
+check('regenerasi recovery dengan kata sandi dan TOTP segar',
+    $regen['ok'] && count($recoveryRegen) === 10
+    && admin_recovery_codes_remaining((int)$adminTotp['id']) === 10);
+check('regenerasi recovery replay kode ditolak',
+    !admin_totp_regenerate_recovery($adminTotp, 'kata-sandi-admin-uji-panjang',
+        admin_totp_code($secretRawBaru, $t0 + 270), $t0 + 270)['ok']);
+check('regenerasi recovery kata sandi salah ditolak',
+    !admin_totp_regenerate_recovery($adminTotp, 'kata-sandi-salah-panjang',
+        admin_totp_code($secretRawBaru, $t0 + 300), $t0 + 300)['ok']);
+
+// Batas laju verifikasi per akun dan IP.
+$dibatasi = false;
+for ($i = 0; $i < 15; $i++) {
+    $hasilBatas = admin_totp_login_verify($adminTotp, 'XXXX-XXXX-XXXX', $t0 + 330);
+    if (!$hasilBatas['ok'] && str_contains($hasilBatas['message'], 'dibatasi')) {
+        $dibatasi = true;
+        break;
+    }
+}
+check('verifikasi TOTP dan recovery dibatasi laju', $dibatasi);
+
+// Audit ada dan tidak memuat secret atau kode.
+$auditTotp = $db->query("SELECT action, detail FROM audit_log
+    WHERE account_id=" . (int)$adminTotp['id'] . " AND action LIKE 'admin_totp%'")->fetchAll();
+$auditActionsTotp = array_column($auditTotp, 'action');
+$auditBocor = false;
+foreach ($auditTotp as $barisAudit) {
+    foreach ($sensitifUji as $sensitif) {
+        if ($sensitif !== '' && str_contains((string)$barisAudit['detail'], (string)$sensitif)) {
+            $auditBocor = true;
+        }
+    }
+}
+check('audit TOTP lengkap tanpa secret dan tanpa kode',
+    in_array('admin_totp_aktivasi', $auditActionsTotp, true)
+    && in_array('admin_totp_login_berhasil', $auditActionsTotp, true)
+    && in_array('admin_totp_login_gagal', $auditActionsTotp, true)
+    && in_array('admin_totp_recovery_dipakai', $auditActionsTotp, true)
+    && in_array('admin_totp_recovery_regenerasi', $auditActionsTotp, true)
+    && !$auditBocor);
+
+// Mode tidak valid gagal tertutup, mode off hanya darurat.
+putenv('MIKHMON_ADMIN_ACCESS_MODE=mode-aneh');
+check('mode faktor kedua tidak valid fail closed',
+    !admin_second_factor_ready() && !admin_second_factor_satisfied($adminTotp)
+    && !admin_totp_login_verify($adminTotp, admin_totp_code($secretRawBaru, $t0 + 360), $t0 + 360)['ok']
+    && !admin_totp_begin_pending($adminTotp, true, $t0 + 360)['ok']);
+putenv('MIKHMON_ADMIN_ACCESS_MODE=off');
+$_SESSION = [];
+check('mode off darurat satisfied hanya dengan kata sandi admin',
+    admin_second_factor_ready() && admin_second_factor_satisfied($adminTotp));
+putenv('MIKHMON_ADMIN_ACCESS_MODE=totp');
+
+// Reset darurat menghapus TOTP dan mencabut sesi.
+$versiSebelumResetTotp = (int)account_by_id_auth((int)$adminTotp['id'])['session_version'];
+check('reset darurat TOTP menghapus secret recovery dan menaikkan versi sesi',
+    admin_totp_reset_account((int)$adminTotp['id'], 'uji cli lokal')
+    && admin_totp_row((int)$adminTotp['id']) === null
+    && admin_recovery_codes_remaining((int)$adminTotp['id']) === 0
+    && (int)account_by_id_auth((int)$adminTotp['id'])['session_version'] === $versiSebelumResetTotp + 1
+    && (int)$db->query("SELECT COUNT(*) c FROM audit_log WHERE account_id="
+        . (int)$adminTotp['id'] . " AND action='admin_totp_reset_darurat'")->fetch()['c'] === 1);
+$adminTotp = account_by_id_auth((int)$adminTotp['id']);
+
+// Rotasi email menghapus TOTP lama dan tujuan, rotasi kata sandi email
+// sama mempertahankan TOTP tetapi sesi lama tetap gugur.
+$pendingRotasi = admin_totp_begin_pending($adminTotp, false, $t0 + 600);
+$sensitifUji[] = $pendingRotasi['secret_base32'] ?? '';
+$secretRotasi = admin_totp_base32_decode($pendingRotasi['secret_base32'] ?? '');
+$aktivasiRotasi = admin_totp_confirm_pending(
+    $adminTotp, admin_totp_code($secretRotasi, $t0 + 600), $t0 + 600);
+$sensitifUji = array_merge($sensitifUji, $aktivasiRotasi['recovery_codes'] ?? []);
+check('aktivasi ulang sesudah reset darurat', $aktivasiRotasi['ok']
+    && admin_totp_is_active((int)$adminTotp['id']));
+putenv('MIKHMON_ADMIN_EMAIL=admin-totp-rotasi@test.local');
+putenv('MIKHMON_ADMIN_PASSWORD=kata-sandi-admin-totp-rotasi');
+ensure_admin_from_env($db);
+$adminRotasi = account_by_email('admin-totp-rotasi@test.local');
+check('rotasi email admin menghapus TOTP admin lama dan akun tujuan',
+    $adminRotasi && $adminRotasi['role'] === 'admin'
+    && admin_totp_row((int)$adminTotp['id']) === null
+    && admin_recovery_codes_remaining((int)$adminTotp['id']) === 0
+    && admin_totp_row((int)$adminRotasi['id']) === null
+    && !admin_totp_is_active((int)$adminRotasi['id']));
+$pendingAdminRotasi = admin_totp_begin_pending($adminRotasi, false, $t0 + 630);
+$sensitifUji[] = $pendingAdminRotasi['secret_base32'] ?? '';
+$secretAdminRotasi = admin_totp_base32_decode($pendingAdminRotasi['secret_base32'] ?? '');
+$aktivasiAdminRotasi = admin_totp_confirm_pending(
+    $adminRotasi, admin_totp_code($secretAdminRotasi, $t0 + 630), $t0 + 630);
+$sensitifUji = array_merge($sensitifUji, $aktivasiAdminRotasi['recovery_codes'] ?? []);
+$versiAdminRotasi = (int)account_by_id_auth((int)$adminRotasi['id'])['session_version'];
+putenv('MIKHMON_ADMIN_PASSWORD=kata-sandi-admin-totp-rotasi-baru');
+ensure_admin_from_env($db);
+$adminRotasi2 = account_by_email('admin-totp-rotasi@test.local');
+check('rotasi kata sandi email sama mempertahankan TOTP dan menggugurkan sesi lama',
+    $aktivasiAdminRotasi['ok']
+    && admin_totp_is_active((int)$adminRotasi['id'])
+    && admin_recovery_codes_remaining((int)$adminRotasi['id']) === 10
+    && (int)$adminRotasi2['session_version'] === $versiAdminRotasi + 1
+    && password_verify('kata-sandi-admin-totp-rotasi-baru', (string)$adminRotasi2['pass_hash']));
+putenv('MIKHMON_ADMIN_EMAIL=admin@test.local');
+putenv('MIKHMON_ADMIN_PASSWORD=kata-sandi-admin-uji-panjang');
+ensure_admin_from_env($db);
+$adminAkhir = account_by_email('admin@test.local');
+check('rotasi balik menghapus TOTP pengganti dan admin yang dipulihkan wajib aktivasi',
+    $adminAkhir && $adminAkhir['role'] === 'admin'
+    && admin_totp_row((int)$adminRotasi['id']) === null
+    && admin_totp_row((int)$adminAkhir['id']) === null
+    && !admin_totp_is_active((int)$adminAkhir['id']));
+putenv('MIKHMON_ADMIN_ACCESS_MODE=off');
+$_SESSION = [];
 
 
 echo "\nHasil: $pass lulus, $fail gagal\n";

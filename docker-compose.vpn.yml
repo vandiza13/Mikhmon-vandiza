@@ -22,6 +22,8 @@ services:
       - "${MIKHMON_VPN_BIND:-127.0.0.1}:${MIKHMON_VPN_OPENVPN_PORT:-1195}:${MIKHMON_VPN_OPENVPN_PORT:-1195}/tcp"
     volumes:
       - mikhmon_vpn_state:/var/lib/mikhmon-vpn
+    networks:
+      - mikhmon_net
     cap_add:
       - NET_ADMIN
     devices:
@@ -41,6 +43,7 @@ services:
       start_period: 20s
   mikhmon:
     ports: !override []
+    networks: !override []
     network_mode: service:vpn-agent
     depends_on:
       vpn-agent:
@@ -48,6 +51,7 @@ services:
     environment:
       MIKHMON_VPN_AGENT_URL: http://127.0.0.1:8797
   worker:
+    networks: !override []
     network_mode: service:vpn-agent
     depends_on:
       vpn-agent:

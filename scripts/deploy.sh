@@ -1,12 +1,14 @@
 #!/usr/bin/env sh
 # Deploy Mikhmon pada host khusus Mikhmon.
 # Pakai: ./scripts/deploy.sh
-# Nilai MIKHMON_VPN_ENABLED dan MIKHMON_PORT dibaca dari .env bila belum
-# diatur di shell. Skrip ini tidak membeli host, tidak mengubah DNS, dan
-# tidak menyentuh layanan lain.
+# Gerbang: backup sebelum deploy gagal tertutup bila aplikasi sudah ada,
+# antrean ditahan selama deploy, tag image per commit, smoke test, dan
+# rollback otomatis ke image sebelumnya bila smoke gagal. Skrip ini tidak
+# membeli host, tidak mengubah DNS, dan tidak menyentuh layanan lain.
 set -eu
 cd "$(dirname "$0")/.."
 test -f .env
+STATE_DIR="deploy-state"
 
 env_value() {
   # Ambil nilai sederhana KEY=value dari .env tanpa menjalankan isinya.
@@ -20,24 +22,120 @@ if [ -z "${MIKHMON_PORT:-}" ]; then
   MIKHMON_PORT="$(env_value MIKHMON_PORT)"
 fi
 MIKHMON_PORT="${MIKHMON_PORT:-8323}"
+export MIKHMON_PORT
 
 if grep -Eq '^(MIKHMON_ADMIN_PASSWORD|MIKHMON_APP_KEY|MIKHMON_VPN_AGENT_TOKEN)=ganti-' .env; then
   echo "Deploy ditolak: secret contoh di .env belum diganti." >&2
   exit 1
 fi
-if [ "$(env_value MIKHMON_ENV)" = "production" ] && [ -z "$(env_value MIKHMON_SMTP_HOST)" ]; then
-  echo "Peringatan: SMTP masih kosong. Email reset dan notifikasi belum bisa terkirim." >&2
+if [ "$(env_value MIKHMON_ENV)" = "production" ] && [ "$(env_value MIKHMON_BASE_URL)" != "https://mikhmon.vandiza.com" ]; then
+  echo "Deploy ditolak: MIKHMON_BASE_URL production wajib persis https://mikhmon.vandiza.com agar tautan verifikasi dan reset tidak bisa diarahkan ke domain lain." >&2
+  exit 1
 fi
+if [ "$(env_value MIKHMON_ENV)" = "production" ] && [ -z "$(env_value MIKHMON_TRUSTED_PROXIES)" ]; then
+  echo "Deploy ditolak: MIKHMON_TRUSTED_PROXIES production wajib diisi eksplisit, contoh 172.30.77.1/32,127.0.0.1/32,::1/128. Konfigurasi lama MIKHMON_TRUST_PROXY tidak lagi dipercaya." >&2
+  exit 1
+fi
+case "$(env_value MIKHMON_TRUSTED_PROXIES)" in
+  *0.0.0.0/0*|*::/0*)
+    echo "Deploy ditolak: MIKHMON_TRUSTED_PROXIES tidak boleh mempercayai semua alamat." >&2
+    exit 1
+    ;;
+esac
+if [ -z "${MIKHMON_ADMIN_ACCESS_MODE:-}" ]; then
+  MIKHMON_ADMIN_ACCESS_MODE="$(env_value MIKHMON_ADMIN_ACCESS_MODE)"
+fi
+ADMIN_ACCESS_MODE="$(printf '%s' "$MIKHMON_ADMIN_ACCESS_MODE" | tr '[:upper:]' '[:lower:]')"
+case "$ADMIN_ACCESS_MODE" in
+  ""|totp)
+    ;;
+  off)
+    echo "Peringatan: MIKHMON_ADMIN_ACCESS_MODE=off adalah mode darurat tanpa TOTP admin. Kembalikan ke totp sesudah masalah selesai." >&2
+    ;;
+  *)
+    echo "Deploy ditolak: MIKHMON_ADMIN_ACCESS_MODE hanya boleh totp untuk mode normal atau off untuk darurat." >&2
+    exit 1
+    ;;
+esac
+if [ "$(env_value MIKHMON_ENV)" = "production" ] && [ -z "$(env_value MIKHMON_SMTP_HOST)" ]; then
+  echo "Peringatan: SMTP masih kosong. Email verifikasi, reset, dan notifikasi belum bisa terkirim, akun baru tidak bisa mengaktifkan trial." >&2
+fi
+
+# Tag image per commit agar image lama tidak tertimpa dan rollback nyata.
+VERSION="$(cat VERSION)"
+GIT_COMMIT="tidak tercatat"
+if command -v git >/dev/null 2>&1 && git rev-parse --short=12 HEAD >/dev/null 2>&1; then
+  GIT_COMMIT="$(git rev-parse --short=12 HEAD)"
+fi
+if [ -z "${MIKHMON_IMAGE_TAG:-}" ]; then
+  if [ "$GIT_COMMIT" != "tidak tercatat" ]; then
+    MIKHMON_IMAGE_TAG="${VERSION}-${GIT_COMMIT}"
+  else
+    MIKHMON_IMAGE_TAG="$(env_value MIKHMON_IMAGE_TAG)"
+    MIKHMON_IMAGE_TAG="${MIKHMON_IMAGE_TAG:-$VERSION}"
+  fi
+fi
+export MIKHMON_IMAGE_TAG
+export MIKHMON_GIT_COMMIT="$GIT_COMMIT"
+echo "Deploy versi $VERSION commit $GIT_COMMIT image mikhmon-vandiza:$MIKHMON_IMAGE_TAG"
 
 COMPOSE="docker compose"
 if [ "${MIKHMON_VPN_ENABLED:-0}" = "1" ]; then
   COMPOSE="docker compose -f docker-compose.yml -f docker-compose.vpn.yml"
 fi
-
+export MIKHMON_COMPOSE="$COMPOSE"
 $COMPOSE config --quiet
-# Backup sebelum deploy hanya bila container aplikasi memang sudah berjalan.
-# Pada host kosong perintah ini gagal dengan aman dan deploy tetap lanjut.
-$COMPOSE exec -T mikhmon php scripts/backup.php /var/www/html/storage/backup-before-deploy || true
+
+HOLD_OURS=0
+release_hold() {
+  if [ "$HOLD_OURS" = "1" ]; then
+    $COMPOSE exec -T mikhmon php scripts/queue_hold.php off || true
+    HOLD_OURS=0
+  fi
+}
+trap release_hold EXIT INT TERM
+
+# Catat image yang sedang berjalan untuk rollback.
+PREV_TAG=""
+PREV_ID=""
+RUNNING="$($COMPOSE ps --status running -q mikhmon || true)"
+EXISTING="$($COMPOSE ps -aq mikhmon || true)"
+BACKUP_PATH=""
+if [ -n "$RUNNING" ]; then
+  PREV_ID="$(docker inspect -f '{{.Image}}' "$RUNNING")"
+  PREV_IMAGE="$(docker inspect -f '{{.Config.Image}}' "$RUNNING")"
+  case "$PREV_IMAGE" in
+    *@*) PREV_TAG="" ;;
+    *:*) PREV_TAG="${PREV_IMAGE##*:}" ;;
+    *) PREV_TAG="" ;;
+  esac
+  echo "Image berjalan sekarang: $PREV_IMAGE ($PREV_ID)"
+  if $COMPOSE exec -T mikhmon php scripts/queue_hold.php status >/dev/null 2>&1; then
+    echo "Antrean sudah ditahan sebelum deploy, tahan itu tidak dilepas script ini."
+  else
+    $COMPOSE exec -T mikhmon php scripts/queue_hold.php on deploy
+    HOLD_OURS=1
+  fi
+  # Backup gagal tertutup. Tidak ada jalan lanjut tanpa backup terverifikasi.
+  echo "Backup sebelum deploy, kegagalan menghentikan deploy."
+  BACKUP_OUT="$($COMPOSE exec -T mikhmon php scripts/backup.php --label=deploy)"
+  echo "$BACKUP_OUT"
+  BACKUP_PATH="$(printf '%s\n' "$BACKUP_OUT" | sed -n 's/^BACKUP_PATH=//p' | tail -n 1)"
+  if [ -z "$BACKUP_PATH" ]; then
+    echo "Deploy ditolak: backup tidak melaporkan BACKUP_PATH." >&2
+    exit 1
+  fi
+  $COMPOSE exec -T mikhmon php scripts/restore.php --verify "$BACKUP_PATH"
+elif [ -n "$EXISTING" ]; then
+  if [ "${MIKHMON_DEPLOY_ALLOW_NO_BACKUP:-0}" != "1" ]; then
+    echo "Deploy ditolak: container aplikasi ada tetapi tidak berjalan, backup tidak bisa dibuktikan." >&2
+    echo "Nyalakan aplikasi lama lalu ulangi, atau tetapkan MIKHMON_DEPLOY_ALLOW_NO_BACKUP=1 hanya untuk pemasangan pertama yang benar benar kosong." >&2
+    exit 1
+  fi
+  echo "Peringatan: deploy tanpa backup atas izin eksplisit MIKHMON_DEPLOY_ALLOW_NO_BACKUP=1." >&2
+else
+  echo "Pemasangan pertama, belum ada container aplikasi, backup belum diperlukan."
+fi
 
 if [ "${MIKHMON_VPN_ENABLED:-0}" = "1" ]; then
   $COMPOSE build mikhmon worker vpn-agent
@@ -46,17 +144,55 @@ else
   $COMPOSE build mikhmon worker
   $COMPOSE up -d mikhmon worker
 fi
+NEW_ID="$(docker image inspect -f '{{.Id}}' "mikhmon-vandiza:$MIKHMON_IMAGE_TAG")"
+echo "Image baru: mikhmon-vandiza:$MIKHMON_IMAGE_TAG ($NEW_ID)"
 
-for i in $(seq 1 30); do
-  if curl -fsS "http://127.0.0.1:${MIKHMON_PORT}/readyz" >/dev/null; then
-    echo "Deploy sehat di http://127.0.0.1:${MIKHMON_PORT}/readyz"
-    $COMPOSE ps
-    exit 0
+export MIKHMON_EXPECTED_VERSION="$VERSION"
+if ./scripts/smoke.sh; then
+  mkdir -p "$STATE_DIR"
+  if [ -n "$PREV_TAG" ]; then
+    printf 'IMAGE_TAG=%s\nIMAGE_ID=%s\nBACKUP_PATH=%s\nAT=%s\n' \
+      "$PREV_TAG" "$PREV_ID" "$BACKUP_PATH" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$STATE_DIR/previous.env.tmp"
+    mv "$STATE_DIR/previous.env.tmp" "$STATE_DIR/previous.env"
   fi
-  sleep 2
-done
+  printf 'IMAGE_TAG=%s\nIMAGE_ID=%s\nGIT_COMMIT=%s\nVERSION=%s\nBACKUP_PATH=%s\nAT=%s\n' \
+    "$MIKHMON_IMAGE_TAG" "$NEW_ID" "$GIT_COMMIT" "$VERSION" "$BACKUP_PATH" \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$STATE_DIR/current.env.tmp"
+  mv "$STATE_DIR/current.env.tmp" "$STATE_DIR/current.env"
+  release_hold
+  trap - EXIT INT TERM
+  echo "Deploy sehat di http://127.0.0.1:${MIKHMON_PORT}/readyz"
+  $COMPOSE ps
+  exit 0
+fi
 
-echo "Deploy belum sehat, periksa log berikut." >&2
+echo "Smoke test deploy gagal." >&2
 $COMPOSE ps >&2 || true
 $COMPOSE logs --tail=80 mikhmon worker >&2 || true
+
+if [ "${MIKHMON_DEPLOY_AUTO_ROLLBACK:-1}" = "1" ] && [ -n "$PREV_TAG" ] \
+   && [ "$PREV_TAG" != "$MIKHMON_IMAGE_TAG" ] \
+   && docker image inspect "mikhmon-vandiza:$PREV_TAG" >/dev/null 2>&1; then
+  echo "Rollback otomatis ke mikhmon-vandiza:$PREV_TAG" >&2
+  export MIKHMON_IMAGE_TAG="$PREV_TAG"
+  unset MIKHMON_EXPECTED_VERSION
+  if [ "${MIKHMON_VPN_ENABLED:-0}" = "1" ]; then
+    $COMPOSE up -d vpn-agent mikhmon worker
+  else
+    $COMPOSE up -d mikhmon worker
+  fi
+  if ./scripts/smoke.sh; then
+    release_hold
+    trap - EXIT INT TERM
+    echo "Rollback otomatis sehat pada image lama. Deploy dinyatakan gagal." >&2
+  else
+    HOLD_OURS=0
+    trap - EXIT INT TERM
+    echo "Rollback otomatis juga belum sehat. Antrean dibiarkan ditahan, periksa manual sekarang." >&2
+  fi
+else
+  HOLD_OURS=0
+  trap - EXIT INT TERM
+  echo "Tidak ada image lama untuk rollback otomatis. Antrean dibiarkan ditahan bila tadi dipasang script ini." >&2
+fi
 exit 1

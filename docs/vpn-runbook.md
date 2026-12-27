@@ -28,10 +28,20 @@ ditulis sesudah agent mengonfirmasi peer, route, dan firewall terpasang.
 Staging memakai docker-compose.vpn.yml. Aplikasi dan worker berbagi
 namespace jaringan agent supaya koneksi API berasal dari 10.77.0.3.
 Port web, WireGuard, dan OpenVPN staging terikat localhost secara
-bawaan. Produksi Mikhmon memakai endpoint vpn.mikhmon.vandiza.com dengan
-DNS only, MIKHMON_VPN_BIND 0.0.0.0 sesudah firewall aktif, dan UDP 51820
-terbuka. TCP 1195 hanya dibuka bila jalur OpenVPN sudah lulus uji fisik dan
-Bagus mengizinkan menjualnya. Lihat docs/production-runbook.md.
+bawaan. Produksi Mikhmon disiapkan di Vandiza-server-02 yang terisolasi
+dari layanan lain di host itu dan dari Velonix di server-01, memakai
+endpoint vpn.mikhmon.vandiza.com dengan DNS only, MIKHMON_VPN_BIND
+0.0.0.0 hanya sesudah preflight bentrok port dan firewall server-02
+lulus, dan UDP 51820 terbuka. TCP 1195 hanya dibuka bila jalur OpenVPN
+sudah lulus uji fisik dan Bagus mengizinkan menjualnya. Bentrok UDP
+51820 atau TCP 1195 dengan layanan server-02 lain menghentikan deploy,
+port tidak diganti diam diam. Lihat docs/production-runbook.md.
+
+Janji ke pelanggan: satu akun satu router, Standar hanya VPN router
+untuk API, Plus Remote menambah satu akses owner Winbox dan API router
+sendiri. VPN bukan jalur internet umum dan tidak memberi akses router
+pelanggan lain. Jalur yang belum lulus uji fisik tidak dijanjikan di
+halaman publik.
 
 ## Deploy staging
 
@@ -52,6 +62,12 @@ Standar mencabut owner. Rotasi membuat generasi baru dan mencabut kunci
 lama. Revoke menghapus peer WireGuard atau memasukkan sertifikat
 OpenVPN ke CRL dan memutus sesi aktif. Worker melakukan rekonsiliasi
 berkala dan mencoba ulang pekerjaan agent yang gagal.
+
+Permintaan hapus akun: suspend akun lebih dulu, cabut peer router dan
+owner, buktikan sesi aktif terputus dan peer tidak aktif, baru hapus
+alokasi dan secret VPN mengikuti SOP hapus akun di
+docs/production-runbook.md. Sesudah restore state agent atau backup
+lama, akun terhapus tidak boleh hidup lagi.
 
 ## Backup dan rollback
 
