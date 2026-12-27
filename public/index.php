@@ -123,10 +123,21 @@ function admin_no_store_headers(): void {
     header('Referrer-Policy: no-referrer');
     header('Cache-Control: no-store');
 }
+function google_g_logo(): string {
+    return '<svg class="google-g" viewBox="0 0 48 48" aria-hidden="true" focusable="false">'
+        . '<path fill="#FFC107" d="M43.6 20.1H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 8 3l5.7-5.7C34.3 6.1 29.3 4 24 4 13 4 4 13 4 24s9 20 20 20 20-9 20-20c0-1.3-.1-2.7-.4-3.9z"/>'
+        . '<path fill="#FF3D00" d="m6.3 14.7 6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 8 3l5.7-5.7C34.3 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/>'
+        . '<path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/>'
+        . '<path fill="#1976D2" d="M43.6 20.1H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C36.9 39.2 44 34 44 24c0-1.3-.1-2.7-.4-3.9z"/></svg>';
+}
 function google_button_form(string $label, string $action = '/auth/google/mulai'): string {
     if (!google_login_enabled()) return '';
-    return '<form method="post" action="' . e($action) . '">' . csrf_field()
-        . '<p><button class="btn ghost" type="submit">' . e($label) . '</button></p></form>';
+    return '<form method="post" action="' . e($action) . '" class="google-form">' . csrf_field()
+        . '<button class="btn-google" type="submit">' . google_g_logo()
+        . '<span>' . e($label) . '</span></button></form>';
+}
+function auth_divider(): string {
+    return google_login_enabled() ? '<div class="auth-divider" role="separator"><span>atau dengan email</span></div>' : '';
 }
 function google_link_section(array $acc, bool $isAdmin = false): string {
     $identity = google_identity_for_account((int)$acc['id']);
@@ -283,6 +294,12 @@ function layout(string $title, string $body, ?array $acc = null, string $active 
     echo '<!doctype html><html lang="id"><head><meta charset="utf-8">'
         . '<meta name="viewport" content="width=device-width,initial-scale=1">'
         . '<title>' . e($title) . ' | Mikhmon</title>'
+        . '<link rel="icon" href="/favicon.ico" sizes="any">'
+        . '<link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png">'
+        . '<link rel="icon" href="/favicon-16.png" sizes="16x16" type="image/png">'
+        . '<link rel="apple-touch-icon" href="/apple-touch-icon.png">'
+        . '<link rel="manifest" href="/manifest.webmanifest">'
+        . '<meta name="theme-color" content="#087ea4">'
         . '<link rel="stylesheet" href="/assets/app.css?v=' . e(app_version()) . '">'
         . '<script src="/assets/app.js?v=' . e(app_version()) . '"></script></head><body>'
         . '<header class="topbar"><a class="brand" href="/"><span class="brand-mark" aria-hidden="true">M</span>'
@@ -581,21 +598,22 @@ if ($path === '/daftar') {
         flash('Periksa kotak masuk email Anda. Bila pendaftaran bisa diproses, tautan verifikasi sudah dikirim dan berlaku 24 jam.');
         redirect('/verifikasi-email');
     }
-    $body = '<div class="card form-narrow"><h1>Daftar Mikhmon Online</h1>'
-        . '<p class="muted">Gratis 7 hari untuk satu router, tanpa kartu kredit. Masa coba mulai sesudah email Anda terverifikasi. Setelah masa coba, Standar Rp10.000 per bulan dan Plus Remote Rp15.000 per bulan.</p>'
-        . '<form method="post">' . csrf_field()
-        . '<label>Nama Anda</label><input name="name" required maxlength="80" autocomplete="name">'
-        . '<label>Nama usaha atau jaringan</label><input name="business" required maxlength="80">'
-        . '<label>Email aktif</label><input name="email" type="email" required autocomplete="email">'
-        . '<p class="small muted">Tautan verifikasi dikirim ke email ini. Trial, router nyata, VPN, dan pembayaran baru terbuka sesudah email terverifikasi.</p>'
-        . '<label>Kata sandi</label><input name="password" type="password" required minlength="10" autocomplete="new-password">'
-        . '<label>Paket</label><select name="plan"><option value="standar">Standar, Rp10.000 per bulan</option>'
-        . '<option value="plus">Plus Remote, Rp15.000 per bulan</option></select>'
-        . '<p><button class="btn" type="submit">Buat akun saya</button></p></form>'
+    $body = '<div class="card form-narrow auth-card"><p class="auth-eyebrow">Mikhmon Online</p><h1>Buat akun operator</h1>'
+        . '<p class="muted auth-sub">Gratis 7 hari untuk satu router, tanpa kartu kredit. Standar Rp10.000 per bulan, Plus Remote Rp15.000 per bulan.</p>'
         . google_button_form('Daftar dengan Google')
-        . (google_login_enabled() ? '<p class="small muted">Daftar Google memakai email Google terverifikasi dan masa coba 7 hari langsung mulai. Akun lama hanya ditautkan bila emailnya sama persis.</p>' : '')
-        . '<p class="small muted">Dengan membuat akun, Anda menyetujui <a href="/syarat-layanan">syarat layanan</a> dan <a href="/privasi">kebijakan privasi</a> Mikhmon.</p>'
-        . '<p class="small muted">Sudah punya akun? <a href="/masuk">Masuk di sini</a></p></div>';
+        . (google_login_enabled() ? '<p class="small muted auth-note">Email Google terverifikasi, masa coba langsung mulai.</p>' : '')
+        . auth_divider()
+        . '<form method="post" class="auth-form">' . csrf_field()
+        . '<div class="field"><label for="daftar-name">Nama Anda</label><input id="daftar-name" name="name" required maxlength="80" autocomplete="name" placeholder="Nama operator"></div>'
+        . '<div class="field"><label for="daftar-business">Nama usaha atau jaringan</label><input id="daftar-business" name="business" required maxlength="80" placeholder="Contoh: Net Sejahtera"></div>'
+        . '<div class="field"><label for="daftar-email">Email aktif</label><input id="daftar-email" name="email" type="email" required autocomplete="email" placeholder="nama@email.com">'
+        . '<p class="small muted">Tautan verifikasi dikirim ke email ini. Masa coba mulai sesudah email terverifikasi.</p></div>'
+        . '<div class="field"><label for="daftar-password">Kata sandi</label><input id="daftar-password" name="password" type="password" required minlength="10" autocomplete="new-password" placeholder="Minimal 10 karakter"></div>'
+        . '<div class="field"><label for="daftar-plan">Paket</label><select id="daftar-plan" name="plan"><option value="standar">Standar, Rp10.000 per bulan</option>'
+        . '<option value="plus">Plus Remote, Rp15.000 per bulan</option></select></div>'
+        . '<button class="btn auth-submit" type="submit">Buat akun saya</button></form>'
+        . '<p class="small muted auth-legal">Dengan membuat akun, Anda menyetujui <a href="/syarat-layanan">syarat layanan</a> dan <a href="/privasi">kebijakan privasi</a> Mikhmon.</p>'
+        . '<p class="auth-switch">Sudah punya akun? <a href="/masuk">Masuk di sini</a></p></div>';
     layout('Daftar', $body, account());
     exit;
 }
@@ -658,14 +676,16 @@ if ($path === '/masuk') {
     if ($pendingMasuk && !account()) {
         redirect(admin_pending_redirect_path($pendingMasuk[1]));
     }
-    $body = '<div class="card form-narrow"><h1>Masuk</h1>'
-        . '<form method="post">' . csrf_field()
-        . '<label>Email</label><input name="email" type="email" required autocomplete="email">'
-        . '<label>Kata sandi</label><input name="password" type="password" required autocomplete="current-password">'
-        . '<p><button class="btn" type="submit">Masuk</button></p></form>'
+    $body = '<div class="card form-narrow auth-card"><p class="auth-eyebrow">Mikhmon Online</p><h1>Selamat datang kembali</h1>'
+        . '<p class="muted auth-sub">Masuk untuk mengelola hotspot, voucher, dan router Anda.</p>'
         . google_button_form('Masuk dengan Google')
-        . '<p class="small muted"><a href="/lupa-kata-sandi">Lupa kata sandi?</a></p>'
-        . '<p class="small muted">Belum punya akun? <a href="/daftar">Daftar gratis 7 hari</a></p></div>';
+        . auth_divider()
+        . '<form method="post" class="auth-form">' . csrf_field()
+        . '<div class="field"><label for="masuk-email">Email</label><input id="masuk-email" name="email" type="email" required autocomplete="email" placeholder="nama@email.com"></div>'
+        . '<div class="field"><div class="label-row"><label for="masuk-password">Kata sandi</label><a href="/lupa-kata-sandi">Lupa kata sandi?</a></div>'
+        . '<input id="masuk-password" name="password" type="password" required autocomplete="current-password" placeholder="Kata sandi Anda"></div>'
+        . '<button class="btn auth-submit" type="submit">Masuk</button></form>'
+        . '<p class="auth-switch">Belum punya akun? <a href="/daftar">Daftar gratis 7 hari</a></p></div>';
     layout('Masuk', $body, account());
     exit;
 }

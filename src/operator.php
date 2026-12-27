@@ -122,13 +122,6 @@ function op_sim_snapshot(PDO $db, ?array $router): array {
     $names = [];
     foreach ($users as $u) $names[] = ['username' => $u['username'], 'server' => $u['server'] ?: 'hotspot'];
     foreach ($vouchers as $v) $names[] = ['username' => $v['username'], 'server' => $v['server'] ?: 'hotspot'];
-    if (!$names) {
-        $names = [
-            ['username' => 'demo-harian', 'server' => 'hotspot'],
-            ['username' => 'demo-mingguan', 'server' => 'hotspot'],
-            ['username' => 'demo-keluarga', 'server' => 'hotspot'],
-        ];
-    }
     $disconnected = [];
     foreach ($db->query("SELECT username FROM sim_sessions WHERE disconnected_at IS NOT NULL")->fetchAll() as $r) {
         $disconnected[$r['username']] = true;
@@ -169,26 +162,16 @@ function op_sim_snapshot(PDO $db, ?array $router): array {
             'disabled' => $b['disabled'] ? 'yes' : 'no',
         ];
     }
-    if (!$bindings) {
-        $bindings[] = ['.id' => '*BIND0', 'mac-address' => '02:11:22:33:44:55', 'address' => '10.5.50.10',
-            'server' => 'all', 'type' => 'bypassed', 'comment' => 'Contoh perangkat kasir', 'disabled' => 'no'];
-    }
     $logs = [];
     foreach ($db->query("SELECT * FROM activity_log ORDER BY id DESC LIMIT 30")->fetchAll() as $log) {
         $logs[] = ['time' => op_date($log['at']), 'topics' => 'hotspot,info',
             'message' => $log['action'] . ($log['detail'] ? ': ' . $log['detail'] : '')];
     }
-    if (!$logs) {
-        $logs = [
-            ['time' => date('d-m-Y H:i'), 'topics' => 'hotspot,info', 'message' => 'demo-harian login dari 10.5.50.20'],
-            ['time' => date('d-m-Y H:i', time() - 900), 'topics' => 'hotspot,info', 'message' => 'demo-mingguan login dari 10.5.50.21'],
-        ];
-    }
     return [
         'source' => 'simulasi', 'ok' => true,
         'message' => $router ? 'Data simulasi dari aplikasi, bukan router nyata.' : 'Belum ada router, menampilkan data simulasi.',
         'resource' => [
-            'identity' => $router['identity'] ?? $router['name'] ?? 'Router Simulasi',
+            'identity' => $router['identity'] ?? $router['name'] ?? 'Mode simulasi',
             'version' => $router['routeros_version'] ?? '7.x simulasi', 'board-name' => 'Simulasi',
             'cpu-load' => 18, 'free-memory' => 620 * 1024 * 1024, 'total-memory' => 1024 * 1024 * 1024,
             'uptime' => '3 hari 7 jam',
@@ -260,9 +243,16 @@ function op_real_snapshot(PDO $db, array $router): array {
         return $snapshot;
     } finally { $client->close(); }
 }
+function op_empty_snapshot(): array {
+    return ['source' => 'belum-ada-router', 'ok' => true,
+        'message' => 'Belum ada router terhubung. Hubungkan router MikroTik Anda untuk melihat data hotspot nyata.',
+        'resource' => [], 'active' => [], 'hosts' => [], 'leases' => [], 'bindings' => [],
+        'logs' => [], 'interfaces' => [], 'files' => []];
+}
 function op_snapshot(PDO $db, bool $force = false): array {
     $router = op_router($db);
-    if (!$router || ($router['mode'] ?? 'simulasi') === 'simulasi') return op_sim_snapshot($db, $router);
+    if (!$router) return op_empty_snapshot();
+    if (($router['mode'] ?? '') === 'simulasi') return op_sim_snapshot($db, $router);
     $cacheKey = 'operator_snapshot_' . (int)$router['id'];
     if (!$force) {
         $cached = json_decode(setting_get($db, $cacheKey, ''), true);
@@ -319,6 +309,11 @@ function op_page_dashboard(array $acc, PDO $db): void {
         . e($snapshot['message']) . ' Langganan sampai ' . e($acc['sub_until']) . ' (' . $days . ' hari lagi).</p></div>'
         . '<a class="btn ghost" href="/app?refresh=1">Muat ulang router</a></div>';
     if (!$snapshot['ok']) $body .= '<div class="alert err">' . e($snapshot['message']) . '</div>';
+    if (!$router) $body .= '<section class="card empty-state"><h2>Belum ada router terhubung</h2>'
+        . '<p class="muted">Dashboard masih kosong karena router MikroTik Anda belum dihubungkan. '
+        . 'Data hotspot, traffic, dan log akan tampil dari router Anda sendiri.</p>'
+        . '<p class="row"><a class="btn" href="/app/router">Hubungkan router</a>'
+        . '<a class="btn ghost" href="/panduan">Baca panduan mulai</a></p></section>';
     $body .= op_cards([
         [count($snapshot['active'] ?? []), 'Hotspot Active', 'User sedang login'],
         [$users + $voucherUsers, 'Hotspot Users', $users . ' user tetap, ' . $voucherUsers . ' voucher'],

@@ -371,9 +371,14 @@ $userCols = array_column($dba->query("PRAGMA table_info(hotspot_users)")->fetchA
 check('user punya server disable limit MAC batch',
     count(array_intersect(['server','disabled','limit_bytes','mac_address','batch'], $userCols)) === 5);
 $snapshot = op_sim_snapshot($dba, $dba->query("SELECT * FROM routers LIMIT 1")->fetch());
-check('snapshot simulasi punya active host traffic log dhcp binding',
-    count($snapshot['active']) > 0 && count($snapshot['hosts']) > 0 && count($snapshot['interfaces']) >= 3
-    && count($snapshot['logs']) > 0 && count($snapshot['leases']) > 0 && count($snapshot['bindings']) > 0);
+check('snapshot simulasi tanpa data tidak mengarang user demo',
+    $snapshot['active'] === [] && $snapshot['hosts'] === [] && $snapshot['logs'] === []
+    && $snapshot['leases'] === [] && $snapshot['bindings'] === []
+    && !str_contains(json_encode($snapshot), 'demo-'));
+$emptySnap = op_empty_snapshot();
+check('tanpa router snapshot kosong jujur',
+    $emptySnap['active'] === [] && $emptySnap['resource'] === []
+    && str_contains($emptySnap['message'], 'Belum ada router'));
 check('generate code prefix charset panjang bisa diatur',
     strlen(op_generate_code(6, 'angka')) === 6 && ctype_digit(op_generate_code(6, 'angka')));
 $dba->prepare("INSERT INTO vouchers(code,username,password,profile,price,selling_price,validity,batch,comment,server,status,created_at,sold_at)
