@@ -205,6 +205,15 @@ check("compose subnet Docker dipin untuk gateway Caddy",
 vpn_compose = read("docker-compose.vpn.yml")
 check("compose VPN agent pada jaringan dipin yang sama",
       "mikhmon_net" in vpn_compose and "networks: !override []" in vpn_compose)
+prod_vpn = read("docker-compose.production-vpn.yml")
+check("compose VPN production agent berbagi namespace app",
+      "network_mode: service:mikhmon" in prod_vpn
+      and '"51820:51820/udp"' in prod_vpn
+      and '"1195:1195/tcp"' in prod_vpn
+      and "VPN_AGENT_ALLOW_CIDR: 172.30.77.11/32" in prod_vpn
+      and "VPN_APP_ALLOW_CIDR: 172.30.77.1/32" in prod_vpn
+      and "MIKHMON_VPN_AGENT_URL: http://127.0.0.1:8797" in prod_vpn
+      and "MIKHMON_VPN_AGENT_URL: http://172.30.77.10:8797" in prod_vpn)
 check("Caddy menulis ulang header forwarded dari koneksi langsung",
       "header_up X-Forwarded-For {remote_host}" in caddy
       and "header_up X-Forwarded-Proto {scheme}" in caddy)

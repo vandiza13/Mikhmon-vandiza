@@ -28,14 +28,23 @@ ditulis sesudah agent mengonfirmasi peer, route, dan firewall terpasang.
 Staging memakai docker-compose.vpn.yml. Aplikasi dan worker berbagi
 namespace jaringan agent supaya koneksi API berasal dari 10.77.0.3.
 Port web, WireGuard, dan OpenVPN staging terikat localhost secara
-bawaan. Produksi Mikhmon disiapkan di Vandiza-server-02 yang terisolasi
-dari layanan lain di host itu dan dari Velonix di server-01, memakai
-endpoint vpn.mikhmon.vandiza.com dengan DNS only, MIKHMON_VPN_BIND
-0.0.0.0 hanya sesudah preflight bentrok port dan firewall server-02
-lulus, dan UDP 51820 terbuka. TCP 1195 hanya dibuka bila jalur OpenVPN
-sudah lulus uji fisik dan Bagus mengizinkan menjualnya. Bentrok UDP
-51820 atau TCP 1195 dengan layanan server-02 lain menghentikan deploy,
-port tidak diganti diam diam. Lihat docs/production-runbook.md.
+bawaan.
+
+Production Vandiza-server-02 memakai docker-compose.production-vpn.yml
+di atas override production server. Agent berbagi namespace jaringan
+app, bukan sebaliknya, supaya isolasi production yang sudah terbukti
+tetap utuh: jaringan internal 172.30.77.0/24, egress 172.30.78.0/24
+dengan firewall host yang memblokir jaringan privat dan IP host,
+proxy loopback ke app 172.30.77.10:8080, worker 172.30.77.11. Port
+publik yang dibuka hanya WireGuard 51820/udp dan OpenVPN 1195/tcp
+pada service app sebagai pemilik namespace. API agent hanya menerima
+worker 172.30.77.11 dan localhost app, dilindungi HMAC. Firewall nft
+agent membuat input namespace app policy drop selain port VPN, agent
+dari worker, dan app dari gateway proxy 172.30.77.1. Endpoint
+vpn.mikhmon.vandiza.com adalah A record DNS only ke server-02.
+Rollback production adalah melepas lapisan compose ini dan
+mengosongkan MIKHMON_VPN_AGENT_URL, lalu compose up ulang; volume
+state agent dipertahankan agar hub key dan CA tidak berubah.
 
 Janji ke pelanggan: satu akun satu router, Standar hanya VPN router
 untuk API, Plus Remote menambah satu akses owner Winbox dan API router

@@ -1,0 +1,77 @@
+# VPN Plus Remote production Mikhmon di Vandiza-server-02.
+# Lapisan ini dipakai sesudah docker-compose.yml dan override production
+# server (jaringan internal 172.30.77.0/24, egress 172.30.78.0/24, proxy
+# loopback ke app 172.30.77.10:8080, worker 172.30.77.11).
+#
+# Agent berbagi namespace jaringan app supaya koneksi API aplikasi ke
+# router tenant berasal dari 10.77.0.3 dan firewall nft agent berlaku
+# untuk seluruh namespace itu: input policy drop, hanya WireGuard
+# 51820/udp, OpenVPN 1195/tcp, agent dari worker, dan app dari proxy
+# gateway yang diterima. Forward hanya app dan god ke API router,
+# owner Plus hanya ke Winbox dan API router sendiri. Tenant tidak bisa
+# menjangkau tenant lain, host, jaringan privat, atau internet lewat VPN.
+#
+# Token agent wajib ada di .env server, tidak pernah masuk Git.
+services:
+  mikhmon:
+    ports: !override
+      - "51820:51820/udp"
+      - "1195:1195/tcp"
+    environment:
+      MIKHMON_VPN_ENDPOINT: vpn.mikhmon.vandiza.com
+      MIKHMON_VPN_WIREGUARD_PORT: "51820"
+      MIKHMON_VPN_OPENVPN_PORT: "1195"
+      MIKHMON_VPN_AGENT_URL: http://127.0.0.1:8797
+      MIKHMON_VPN_AGENT_TOKEN: ${MIKHMON_VPN_AGENT_TOKEN:?isi token agent VPN minimal 32 karakter}
+  worker:
+    environment:
+      MIKHMON_VPN_ENDPOINT: vpn.mikhmon.vandiza.com
+      MIKHMON_VPN_WIREGUARD_PORT: "51820"
+      MIKHMON_VPN_OPENVPN_PORT: "1195"
+      MIKHMON_VPN_AGENT_URL: http://172.30.77.10:8797
+      MIKHMON_VPN_AGENT_TOKEN: ${MIKHMON_VPN_AGENT_TOKEN:?isi token agent VPN minimal 32 karakter}
+  vpn-agent:
+    build:
+      context: ./agent
+    image: mikhmon-vpn-agent:${MIKHMON_VPN_IMAGE_TAG:-production}
+    container_name: mikhmon-production-vpn-agent
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    network_mode: service:mikhmon
+    depends_on:
+      mikhmon:
+        condition: service_started
+    environment:
+      VPN_AGENT_TOKEN: ${MIKHMON_VPN_AGENT_TOKEN:?isi token agent VPN minimal 32 karakter}
+      VPN_AGENT_LISTEN: 0.0.0.0:8797
+      VPN_AGENT_ALLOW_CIDR: 172.30.77.11/32
+      VPN_APP_PORT: "8080"
+      VPN_APP_ALLOW_CIDR: 172.30.77.1/32
+      VPN_AGENT_STATE: /var/lib/mikhmon-vpn
+    volumes:
+      - mikhmon_vpn_state:/var/lib/mikhmon-vpn
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      net.ipv4.ip_forward: "1"
+      net.ipv4.conf.all.rp_filter: "1"
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8797/healthz >/dev/null"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+volumes:
+  mikhmon_vpn_state:
+    name: mikhmon-production_vpn_state

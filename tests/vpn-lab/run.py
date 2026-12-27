@@ -232,8 +232,10 @@ def main():
     check("owner tidak ke router tenant lain", not can_connect("owner-a", "10.77.0.17", 8728))
     check("router A tidak memulai ke router B", not can_connect("router-a", "10.77.0.17", 8728))
     check("router B tidak memulai ke router A", not can_connect("router-b", "10.77.0.9", 1011))
-    check("router A tidak ke app", exec_service("router-a", "nc -z -w 2 10.77.0.3 8797", check=False).returncode != 0)
-    check("router B tidak ke internet", exec_service("router-b", "nc -z -w 2 1.1.1.1 443", check=False).returncode != 0)
+    # Ikat sumber ke alamat VPN tenant supaya paket benar benar lewat hub,
+    # bukan lewat eth0 jaringan lab yang memang punya jalan internet.
+    check("router A tidak ke app", not can_connect("router-a", "10.77.0.3", 8797, "10.77.0.9"))
+    check("router B tidak ke internet lewat VPN", not can_connect("router-b", "1.1.1.1", 443, "10.77.0.17"))
 
     exec_service("router-a", "ip addr add 10.77.0.2/32 dev wg0 || true")
     check("spoofing god dari router A WireGuard ditolak", not can_connect("router-a", "10.77.0.17", 8728, "10.77.0.2"))
