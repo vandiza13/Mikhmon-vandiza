@@ -980,6 +980,25 @@ check('rotasi balik menghapus TOTP pengganti dan admin yang dipulihkan wajib akt
 putenv('MIKHMON_ADMIN_ACCESS_MODE=off');
 $_SESSION = [];
 
+// Login bersamaan, uji beban 27 Desember 2026. Helper hasil login
+// menutup cursor baca dan menulis dalam transaksi BEGIN IMMEDIATE,
+// batas laju tetap 5 per email dan 20 per IP dalam 15 menit.
+$loginUji = buat_tenant($db, 'login-bersamaan@test.local', date('Y-m-d', strtotime('+30 days')));
+$accLoginUji = account_by_id_auth($loginUji);
+login_record_failure('login-bersamaan@test.local', '203.0.113.10', $loginUji);
+login_record_failure('login-bersamaan@test.local', '203.0.113.10', $loginUji);
+$countsLoginUji = login_attempt_counts('login-bersamaan@test.local', '203.0.113.10', time() - 900);
+check('catatan login gagal terhitung untuk batas laju',
+    $countsLoginUji === ['email' => 2, 'ip' => 2]);
+login_record_success('login-bersamaan@test.local', $accLoginUji, 'login');
+$countsSesudahSukses = login_attempt_counts('login-bersamaan@test.local', '203.0.113.10', time() - 900);
+$accLoginSesudah = account_by_id_auth($loginUji);
+check('login sukses membersihkan catatan gagal dan mencatat login terakhir',
+    $countsSesudahSukses === ['email' => 0, 'ip' => 0]
+    && !empty($accLoginSesudah['last_login_at']));
+check('audit login gagal dan sukses tercatat',
+    (int)$db->query("SELECT COUNT(*) c FROM audit_log WHERE account_id=$loginUji AND action='login_gagal'")->fetch()['c'] === 2
+    && (int)$db->query("SELECT COUNT(*) c FROM audit_log WHERE account_id=$loginUji AND action='login'")->fetch()['c'] === 1);
 
 echo "\nHasil: $pass lulus, $fail gagal\n";
 exit($fail === 0 ? 0 : 1);

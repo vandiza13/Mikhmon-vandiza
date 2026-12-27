@@ -186,7 +186,9 @@ function central_db(): PDO {
         ->execute(['2026.12.21.1', date('c')]);
     $migration = $pdo->prepare("SELECT version FROM schema_migrations WHERE version=?");
     $migration->execute(['2026.12.27.1']);
-    if (!$migration->fetch()) {
+    $migrationRow = $migration->fetch();
+    $migration->closeCursor();
+    if (!$migrationRow) {
         // Pindah dari QR dinamis manual per order ke QRIS statis kode unik.
         // Order manual lama yang masih terbuka tidak punya kode unik, jadi
         // ditutup dan pelanggan membuat order baru. Bukti lama yang berkasnya
@@ -275,11 +277,14 @@ function ensure_admin_from_env(PDO $pdo): void {
     $st = $pdo->prepare("SELECT * FROM accounts WHERE email=?");
     $st->execute([$adminEmail]);
     $settled = $st->fetch() ?: null;
+    $st->closeCursor();
     if ($settled && ($settled['role'] ?? '') === 'admin'
         && hash_equals((string)($settled['admin_env_fingerprint'] ?? ''), $fingerprint)) {
         $stOthers = $pdo->prepare("SELECT COUNT(*) c FROM accounts WHERE role='admin' AND id<>?");
         $stOthers->execute([(int)$settled['id']]);
-        if ((int)$stOthers->fetch()['c'] === 0) return;
+        $otherAdmins = (int)($stOthers->fetch()['c'] ?? 0);
+        $stOthers->closeCursor();
+        if ($otherAdmins === 0) return;
     }
     $pdo->exec('BEGIN IMMEDIATE');
     try {

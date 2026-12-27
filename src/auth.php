@@ -38,12 +38,82 @@ function password_reset_ttl_seconds(): int { return 30 * 60; }
 function account_by_email(string $email): ?array {
     $st = central_db()->prepare("SELECT * FROM accounts WHERE email=?");
     $st->execute([strtolower(trim($email))]);
-    return $st->fetch() ?: null;
+    $account = $st->fetch() ?: null;
+    // Cursor SELECT yang belum ditutup menahan snapshot baca SQLite.
+    // Bila koneksi yang sama kemudian menulis sesudah koneksi lain
+    // commit, SQLite menolak upgrade lock dengan SQLITE_BUSY_SNAPSHOT
+    // dan busy_timeout tidak menolong. Tutup cursor sebelum pemanggil
+    // memverifikasi kata sandi atau menulis hasil login.
+    $st->closeCursor();
+    return $account;
 }
 function account_by_id_auth(int $id): ?array {
     $st = central_db()->prepare("SELECT * FROM accounts WHERE id=?");
     $st->execute([$id]);
-    return $st->fetch() ?: null;
+    $account = $st->fetch() ?: null;
+    $st->closeCursor();
+    return $account;
+}
+
+/**
+ * Hitung percobaan masuk gagal untuk batas laju login. Kedua cursor
+ * ditutup sebelum kembali, jadi tidak ada snapshot baca yang tertahan
+ * selama password_verify yang lama atau penulisan hasil login.
+ *
+ * @return array{email:int,ip:int}
+ */
+function login_attempt_counts(string $email, string $ip, int $since): array {
+    $db = central_db();
+    $st = $db->prepare("SELECT COUNT(*) c FROM login_attempts WHERE email=? AND at>?");
+    $st->execute([$email, $since]);
+    $emailCount = (int)($st->fetch()['c'] ?? 0);
+    $st->closeCursor();
+    $stIp = $db->prepare("SELECT COUNT(*) c FROM login_attempts WHERE ip=? AND at>?");
+    $stIp->execute([$ip, $since]);
+    $ipCount = (int)($stIp->fetch()['c'] ?? 0);
+    $stIp->closeCursor();
+    return ['email' => $emailCount, 'ip' => $ipCount];
+}
+
+/**
+ * Catat hasil login dalam satu transaksi tulis. BEGIN IMMEDIATE
+ * mengambil lock tulis di awal dan menunggu lewat busy_timeout bila
+ * login lain sedang menulis, bukan gagal di tengah jalan. Audit ditulis
+ * dalam transaksi yang sama agar tidak ada hasil login tanpa audit.
+ */
+function login_record_failure(string $email, string $ip, ?int $accountId): void {
+    $db = central_db();
+    $db->exec('BEGIN IMMEDIATE');
+    try {
+        $db->prepare("INSERT INTO login_attempts(email,ip,at) VALUES(?,?,?)")
+            ->execute([$email, $ip, time()]);
+        $db->prepare("INSERT INTO audit_log(account_id,action,detail,at) VALUES(?,?,?,?)")
+            ->execute([$accountId, 'login_gagal', mb_substr($email, 0, 500), date('c')]);
+        $db->exec('COMMIT');
+    } catch (Throwable $ex) {
+        try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
+        throw $ex;
+    }
+}
+
+function login_record_success(string $email, array $account, string $auditAction,
+        string $auditDetail = '', bool $updateLastLogin = true): void {
+    $db = central_db();
+    $db->exec('BEGIN IMMEDIATE');
+    try {
+        $db->prepare("DELETE FROM login_attempts WHERE email=?")->execute([$email]);
+        if ($updateLastLogin) {
+            $db->prepare("UPDATE accounts SET last_login_at=? WHERE id=?")
+                ->execute([date('c'), (int)$account['id']]);
+        }
+        $db->prepare("INSERT INTO audit_log(account_id,action,detail,at) VALUES(?,?,?,?)")
+            ->execute([(int)$account['id'], $auditAction,
+                mb_substr($auditDetail, 0, 500), date('c')]);
+        $db->exec('COMMIT');
+    } catch (Throwable $ex) {
+        try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
+        throw $ex;
+    }
 }
 
 /**

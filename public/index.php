@@ -406,26 +406,22 @@ if ($path === '/masuk') {
         check_csrf();
         $email = strtolower(trim((string)($_POST['email'] ?? '')));
         $pass = (string)($_POST['password'] ?? '');
-        $db = central_db();
-        $since = time() - 900;
-        $st = $db->prepare("SELECT COUNT(*) c FROM login_attempts WHERE email=? AND at>?");
-        $st->execute([$email, $since]);
-        $ipCount = (int)$st->fetch()['c'];
-        $stIp = $db->prepare("SELECT COUNT(*) c FROM login_attempts WHERE ip=? AND at>?");
-        $stIp->execute([client_ip(), $since]);
-        if ($ipCount >= 5 || (int)$stIp->fetch()['c'] >= 20) {
+        // Semua cursor baca ditutup di dalam helper sebelum
+        // password_verify. Snapshot baca yang tertahan selama verifikasi
+        // membuat penulisan hasil login gagal SQLITE_BUSY_SNAPSHOT saat
+        // login lain commit lebih dulu, terbukti pada uji beban
+        // 27 Desember 2026.
+        $counts = login_attempt_counts($email, client_ip(), time() - 900);
+        if ($counts['email'] >= 5 || $counts['ip'] >= 20) {
             flash('Terlalu banyak percobaan masuk. Tunggu 15 menit lalu coba lagi.', 'err'); redirect('/masuk');
         }
-        $st = $db->prepare("SELECT * FROM accounts WHERE email=?"); $st->execute([$email]);
-        $acc = $st->fetch();
+        $acc = account_by_email($email);
         $hash = $acc['pass_hash'] ?? '$2y$10$usesomesillystringfore7hnbRJHxXVLeakoG8K30oukPsA.ztMG';
         if (!$acc || !password_verify($pass, $hash) || ($acc['status'] ?? 'active') !== 'active') {
-            $db->prepare("INSERT INTO login_attempts(email,ip,at) VALUES(?,?,?)")
-                ->execute([$email, client_ip(), time()]);
-            audit($acc['id'] ?? null, 'login_gagal', $email);
+            login_record_failure($email, client_ip(),
+                isset($acc['id']) ? (int)$acc['id'] : null);
             flash('Email atau kata sandi salah.', 'err'); redirect('/masuk');
         }
-        $db->prepare("DELETE FROM login_attempts WHERE email=?")->execute([$email]);
         if ($acc['role'] === 'admin') {
             $mode = admin_access_mode();
             if ($mode === 'totp') {
@@ -434,7 +430,8 @@ if ($path === '/masuk') {
                 // yang sudah aktif masuk sesi terbatas verifikasi 5
                 // menit. Sesi penuh baru dibuat sesudah faktor kedua
                 // terbukti.
-                audit((int)$acc['id'], 'admin_login_kata_sandi', 'ip ' . client_ip());
+                login_record_success($email, $acc, 'admin_login_kata_sandi',
+                    'ip ' . client_ip(), false);
                 if (admin_totp_is_active((int)$acc['id'])) {
                     admin_pending_session_start($acc, 'verify',
                         admin_totp_verify_session_ttl_seconds());
@@ -445,19 +442,17 @@ if ($path === '/masuk') {
                 redirect('/admin/aktivasi-totp');
             }
             if ($mode !== 'off') {
-                audit((int)$acc['id'], 'admin_totp_login_gagal',
-                    'mode akses tidak valid ip ' . client_ip());
+                login_record_success($email, $acc, 'admin_totp_login_gagal',
+                    'mode akses tidak valid ip ' . client_ip(), false);
                 flash('Panel admin ditutup. Mode faktor kedua admin tidak valid pada environment server.', 'err');
                 redirect('/masuk');
             }
+            login_record_success($email, $acc, 'login');
             start_account_session($acc);
-            central_db()->prepare("UPDATE accounts SET last_login_at=? WHERE id=?")->execute([date('c'), (int)$acc['id']]);
-            audit((int)$acc['id'], 'login');
             redirect('/admin');
         }
+        login_record_success($email, $acc, 'login');
         start_account_session($acc);
-        central_db()->prepare("UPDATE accounts SET last_login_at=? WHERE id=?")->execute([date('c'), (int)$acc['id']]);
-        audit((int)$acc['id'], 'login');
         redirect(account_email_verified($acc) ? '/app' : '/verifikasi-email');
     }
     $pendingMasuk = admin_pending_session();
