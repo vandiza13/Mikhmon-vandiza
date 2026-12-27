@@ -2,6 +2,22 @@
 
 ## Belum rilis
 
+- Login Google authorization code dengan PKCE S256, state, nonce,
+  verifikasi ID token RS256 memakai JWKS Google, issuer, audience,
+  masa berlaku, email terverifikasi, dan at_hash bila ada. Akun baru
+  Google terverifikasi mulai trial 7 hari. Akun lama hanya ditautkan
+  bila email sama persis, penautan otomatis hanya Gmail dan Google
+  Workspace dengan hd cocok, email domain lain wajib masuk kata sandi
+  dulu lalu menautkan dari halaman Akun. Login email kata sandi tetap
+  cadangan, reset kata sandi menghapus tautan Google lama, admin
+  Google tetap wajib TOTP dan penautan admin hanya dari sesi penuh.
+  Client secret hanya environment aplikasi, worker tidak menerimanya,
+  access token tidak disimpan, audit dan log tidak memuat code, token,
+  secret, atau subject polos. Fitur nonaktif aman selama kredensial
+  Google kosong. Langkah Bagus membuat OAuth client ada di
+  docs/login-google.md. Teks publik naik ke versi legal
+  2026.12.27.2 dan menunggu kunci Bagus sebelum fitur diaktifkan
+  untuk publik. Belum membuka publik.
 - Faktor kedua admin TOTP di aplikasi, keputusan Bagus 27 Desember
   2026. Mode MIKHMON_ADMIN_ACCESS_MODE=totp adalah mode normal, off
   hanya darurat dari environment server, mode lain ditolak deploy dan

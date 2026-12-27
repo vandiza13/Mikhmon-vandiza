@@ -25,7 +25,14 @@ Belum ada yang dideploy dari working tree ini.
    berlaku 24 jam dan token reset berlaku 30 menit, keduanya hanya
    disimpan sebagai hash, sekali pakai, dan tautannya memakai fragment
    URL agar tidak tercatat pada access log. Ganti atau reset kata sandi
-   mengeluarkan semua sesi lain.
+   mengeluarkan semua sesi lain. Login Google authorization code
+   dengan PKCE, state, nonce, dan verifikasi ID token sudah disiapkan,
+   tetapi nonaktif aman sampai OAuth client Google dibuat Bagus dan
+   client ID serta client secret dipasang hanya pada environment
+   server. Akun baru Google terverifikasi mulai trial, akun lama
+   hanya ditautkan bila email sama persis, login kata sandi tetap
+   cadangan, dan admin Google tetap wajib TOTP. Langkah kredensial
+   ada di docs/login-google.md.
 2. Langganan kedaluwarsa mengunci aplikasi, data pelanggan tetap aman.
 3. Pembayaran satu QRIS statis ShopeePay Merchant untuk semua order. Total
    transfer adalah harga paket ditambah kode unik Rp1 sampai Rp999 yang unik
@@ -92,6 +99,9 @@ meminta kata sandi segar, kode TOTP segar pada mode totp, dan
 persetujuan eksplisit dengan sidik kunci lama dan baru pada audit.
 Reset TOTP darurat hanya lewat CLI lokal
 scripts/admin_totp_reset.php oleh Bagus atau operator berwenang.
+Login Google admin berhenti pada sesi terbatas TOTP yang sama,
+penautan Google admin hanya dari sesi penuh sesudah TOTP, dan rotasi
+admin lewat environment menghapus tautan Google terkait.
 Di belakang Caddy, alamat IP klien dan
 skema HTTPS hanya dipercaya dari proxy eksplisit pada
 MIKHMON_TRUSTED_PROXIES, dan endpoint mahal dibatasi laju per akun dan

@@ -102,6 +102,7 @@ Checklist ini dipakai reviewer akhir sebelum produk dinyatakan siap. Setiap buti
 55. ☐ Ganti dan reset kata sandi mencabut sesi lain. Cara uji: masuk dari dua peramban, ganti kata sandi dari peramban pertama, lalu reset kata sandi dari email. Bukti diterima: sesi kedua dikeluarkan pada kedua kejadian, sesi yang mengganti tetap masuk, sesudah reset masuk lagi dengan kata sandi baru.
 56. ☐ Base URL production terkunci. Cara uji: pada staging production, atur base URL ke domain lain dan kirim permintaan dengan header Host palsu. Bukti diterima: deploy atau pembuatan tautan email ditolak, tautan yang sah selalu memakai mikhmon.vandiza.com.
 
+57. ☐ Login Google aman dan tidak melewati gerbang akun. Cara uji: dengan kredensial kosong periksa tombol tidak tampil dan route Google menolak tanpa sesi, lalu sesudah OAuth client uji dipasang coba akun baru Google, akun lama Gmail email sama, akun lama email domain lain, email Google berbeda, admin Google, dan reset kata sandi. Bukti diterima: trial akun baru mulai, akun lama domain lain tidak tertaut otomatis tetapi bisa menautkan sesudah masuk kata sandi, email berbeda ditolak, panel admin tetap tertutup sebelum TOTP, reset menghapus tautan lama, audit dan log tidak memuat code, token, secret, atau subject polos.
 
 ## Legal dan dokumen operasi
 

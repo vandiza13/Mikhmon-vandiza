@@ -15,8 +15,8 @@ function public_page(string $path): ?array {
 <div class="card">
 <h2>Urutan yang aman</h2>
 <ol class="steps">
-<li><strong>Buat akun dengan email aktif.</strong> Pilih Standar Rp10.000 per bulan atau Plus Remote Rp15.000 per bulan. Paket bisa diganti saat perpanjang.</li>
-<li><strong>Verifikasi email Anda.</strong> Buka tautan verifikasi yang kami kirim, lalu tekan tombol verifikasi pada halaman yang terbuka. Tautan berlaku 24 jam dan hanya bisa dipakai sekali. Masa coba 7 hari mulai pada hari email terverifikasi, jadi waktu menunggu email tidak memotong masa coba Anda. Sebelum terverifikasi, trial, router nyata, VPN, dan pembayaran masih terkunci.</li>
+<li><strong>Buat akun dengan email aktif atau Google.</strong> Pilih Standar Rp10.000 per bulan atau Plus Remote Rp15.000 per bulan. Paket bisa diganti saat perpanjang. Daftar Google memakai email Google terverifikasi dan masa coba langsung mulai.</li>
+<li><strong>Verifikasi email Anda.</strong> Bila daftar dengan email dan kata sandi, buka tautan verifikasi yang kami kirim, lalu tekan tombol verifikasi pada halaman yang terbuka. Tautan berlaku 24 jam dan hanya bisa dipakai sekali. Masa coba 7 hari mulai pada hari email terverifikasi, jadi waktu menunggu email tidak memotong masa coba Anda. Sebelum terverifikasi, trial, router nyata, VPN, dan pembayaran masih terkunci. Akun lama yang ingin memakai Google harus memakai email Google yang sama persis. Bila email akun Anda bukan Gmail atau Google Workspace, masuk dulu dengan kata sandi lalu tautkan Google dari halaman Akun.</li>
 <li><strong>Coba mode simulasi dulu.</strong> Kenali menu profil, voucher, laporan, dan tema tanpa menyentuh router yang sedang dipakai pelanggan.</li>
 <li><strong>Siapkan router Anda.</strong> Simpan salinan konfigurasi router sebelum mengubah apa pun. Buat user API khusus untuk Mikhmon dan pertahankan port API yang sudah Anda pakai. Jangan membuka API router ke internet tanpa pembatasan sumber yang aman.</li>
 <li><strong>Tambahkan satu router lalu uji koneksi.</strong> Pastikan identitas router terbaca benar. Bila uji koneksi gagal, berhenti dulu dan periksa alamat, port, user API, dan jalur jaringan. Jangan membuat voucher dalam jumlah besar sebelum uji ini lulus.</li>
@@ -58,12 +58,13 @@ HTML],
         '/syarat-layanan' => ['Syarat Layanan', <<<'HTML'
 <section class="public-page">
 <h1>Syarat layanan Mikhmon</h1>
-<p class="muted">Versi legal 2026.12.27.1, terakhir diperbarui 27 Desember 2026. Layanan ini disediakan oleh Vandiza Tech melalui mikhmon.vandiza.com.</p>
+<p class="muted">Versi legal 2026.12.27.2, terakhir diperbarui 27 Desember 2026. Layanan ini disediakan oleh Vandiza Tech melalui mikhmon.vandiza.com.</p>
 <div class="card">
 <h2>Layanan dan akun</h2>
 <p>Mikhmon membantu operator hotspot mengelola satu router, profil user, voucher, user hotspot, tema voucher, tema login hotspot, dan laporan penjualan. Plus Remote menambah akses owner untuk membuka Winbox router Anda sendiri melalui VPN Remote.</p>
 <p>Anda wajib memberi data akun yang benar dan menjaga kata sandi akun, kata sandi API router, serta berkas konfigurasi VPN Anda. Tautan verifikasi email dan tautan reset kata sandi hanya untuk Anda, jangan bagikan ke siapa pun. Aktivitas dari akun Anda menjadi tanggung jawab Anda. Segera hubungi kami bila Anda menduga akun dipakai orang lain.</p>
 <p>Akun baru wajib memverifikasi email sebelum masa coba, router nyata, VPN, dan pembayaran dibuka. Tautan verifikasi berlaku 24 jam dan hanya bisa dipakai sekali. Bila tautan kedaluwarsa, minta tautan baru dari halaman verifikasi. Meminta tautan baru menggugurkan tautan lama.</p>
+<p>Anda dapat daftar dan masuk memakai Google bila email Google Anda terverifikasi. Akun lama hanya ditautkan ke Google bila emailnya sama persis. Demi keamanan, akun lama dengan email bukan Gmail atau Google Workspace wajib masuk dulu dengan email dan kata sandi, lalu menautkan Google dari halaman Akun. Masuk email dan kata sandi tetap tersedia sebagai cadangan. Reset kata sandi lewat email menghapus tautan Google lama, Anda dapat menautkannya lagi sesudah masuk dengan kata sandi baru.</p>
 <p>Satu akun mencakup satu router. Bila Anda butuh router tambahan, hubungi kami sebelum membeli paket lain agar datanya tidak tercampur.</p>
 <p>Standar mencakup VPN router untuk mencapai API satu router Anda. Plus Remote menambah satu akses owner untuk membuka Winbox dan API router Anda sendiri. VPN tidak memberi akses ke router pelanggan lain, tidak menjadi jalur internet umum, dan dibekukan bila masa aktif berakhir atau akun ditangguhkan. Kami dapat mencabut atau mengganti akses VPN yang diduga bocor atau disalahgunakan.</p>
 </div>
@@ -104,11 +105,12 @@ HTML],
         '/privasi' => ['Kebijakan Privasi', <<<'HTML'
 <section class="public-page">
 <h1>Kebijakan privasi Mikhmon</h1>
-<p class="muted">Versi legal 2026.12.27.1, terakhir diperbarui 27 Desember 2026. Kebijakan ini menjelaskan data yang diproses Vandiza Tech saat Anda memakai Mikhmon di mikhmon.vandiza.com.</p>
+<p class="muted">Versi legal 2026.12.27.2, terakhir diperbarui 27 Desember 2026. Kebijakan ini menjelaskan data yang diproses Vandiza Tech saat Anda memakai Mikhmon di mikhmon.vandiza.com.</p>
 <div class="card">
 <h2>Data yang kami proses</h2>
 <ul>
 <li>Nama, nama usaha, alamat email, dan kata sandi akun dalam bentuk hash.</li>
+<li>Bila Anda memilih masuk Google, penanda identitas Google, alamat email Google terakhir, status email terverifikasi, nama dari Google saat akun dibuat, waktu penautan, dan waktu login Google terakhir. Kami tidak menerima kata sandi Google Anda dan tidak menyimpan token akses Google.</li>
 <li>Status verifikasi email dan catatan token verifikasi serta token reset dalam bentuk hash. Token aslinya hanya ada pada tautan di email Anda dan tidak kami simpan dalam bentuk polos.</li>
 <li>Data operasional yang Anda masukkan, seperti router, profil, voucher, user hotspot, laporan penjualan, tema, dan catatan aktivitas.</li>
 <li>Alamat router, port API, username API, dan kata sandi API router. Kata sandi API disimpan dalam bentuk terenkripsi di aplikasi.</li>
@@ -120,12 +122,12 @@ HTML],
 </div>
 <div class="card">
 <h2>Tujuan pemrosesan</h2>
-<p>Data dipakai untuk membuat akun, memverifikasi email, menjalankan masa coba dan langganan, menyinkronkan voucher ke router Anda, membuat order dan memverifikasi pembayaran, mencegah bukti dan transaksi yang sama dipakai ulang, mengirim email akun, menjaga keamanan, membuat salinan cadangan, dan menjawab permintaan bantuan.</p>
+<p>Data dipakai untuk membuat akun, memverifikasi email, menjalankan masa coba dan langganan, menyinkronkan voucher ke router Anda, membuat order dan memverifikasi pembayaran, mencegah bukti dan transaksi yang sama dipakai ulang, mengirim email akun, menjaga keamanan, membuat salinan cadangan, dan menjawab permintaan bantuan. Penanda identitas Google dipakai hanya untuk mengenali akun Mikhmon yang Anda tautkan saat Anda memilih masuk Google.</p>
 <p>Kami tidak menjual data pribadi Anda.</p>
 </div>
 <div class="card">
 <h2>Pihak yang membantu layanan</h2>
-<p>Data dapat diproses oleh penyedia server tempat Mikhmon berjalan, Resend untuk mengirim email akun dari mikhmon@vandiza.com, dan penyedia pembayaran QRIS untuk menerima pembayaran. Tiap pihak hanya menerima data yang dibutuhkan untuk tugasnya. Data juga dapat dibuka bila diwajibkan hukum atau untuk melindungi keamanan layanan dan penggunanya.</p>
+<p>Data dapat diproses oleh penyedia server tempat Mikhmon berjalan, Resend untuk mengirim email akun dari mikhmon@vandiza.com, Google untuk proses masuk Google yang Anda pilih, dan penyedia pembayaran QRIS untuk menerima pembayaran. Tiap pihak hanya menerima data yang dibutuhkan untuk tugasnya. Data juga dapat dibuka bila diwajibkan hukum atau untuk melindungi keamanan layanan dan penggunanya.</p>
 </div>
 <div class="card">
 <h2>Keamanan dan salinan cadangan</h2>
@@ -149,7 +151,7 @@ HTML],
         '/refund' => ['Pengembalian Dana', <<<'HTML'
 <section class="public-page">
 <h1>Pengembalian dana</h1>
-<p class="muted">Versi legal 2026.12.27.1, terakhir diperbarui 27 Desember 2026.</p>
+<p class="muted">Versi legal 2026.12.27.2, terakhir diperbarui 27 Desember 2026.</p>
 <div class="card">
 <h2>Uji dulu pada masa coba</h2>
 <p>Setiap akun baru mendapat masa coba gratis 7 hari yang mulai sesudah email terverifikasi. Gunakan masa itu untuk menguji router, voucher, cetak, dan halaman login di jaringan Anda sebelum membayar. Karena masa coba tersedia, pembayaran yang sudah terverifikasi dan masa aktifnya sudah berjalan pada dasarnya tidak dapat dikembalikan.</p>

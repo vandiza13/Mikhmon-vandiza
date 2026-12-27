@@ -4,6 +4,7 @@ require dirname(__DIR__) . '/src/bootstrap.php';
 require dirname(__DIR__) . '/src/routeros.php';
 require dirname(__DIR__) . '/src/mailer.php';
 require dirname(__DIR__) . '/src/auth.php';
+require dirname(__DIR__) . '/src/google_auth.php';
 require dirname(__DIR__) . '/src/payments.php';
 require dirname(__DIR__) . '/src/sync.php';
 require dirname(__DIR__) . '/src/vpn.php';
@@ -24,7 +25,7 @@ $_SESSION['last_seen'] = time();
 header('X-Content-Type-Options: nosniff');
 header('X-Frame-Options: SAMEORIGIN');
 header('Referrer-Policy: same-origin');
-header("Content-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'");
+header("Content-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'self'; base-uri 'self'; form-action 'self' https://accounts.google.com; frame-ancestors 'self'");
 header('Permissions-Policy: camera=(), microphone=(), geolocation=()');
 if ($isHttps) header('Strict-Transport-Security: max-age=31536000; includeSubDomains');
 
@@ -121,6 +122,55 @@ function promote_admin_full_session(array $acc, ?int $totpVerifiedAt = null,
 function admin_no_store_headers(): void {
     header('Referrer-Policy: no-referrer');
     header('Cache-Control: no-store');
+}
+function google_button_form(string $label, string $action = '/auth/google/mulai'): string {
+    if (!google_login_enabled()) return '';
+    return '<form method="post" action="' . e($action) . '">' . csrf_field()
+        . '<p><button class="btn ghost" type="submit">' . e($label) . '</button></p></form>';
+}
+function google_link_section(array $acc, bool $isAdmin = false): string {
+    $identity = google_identity_for_account((int)$acc['id']);
+    $title = $isAdmin ? 'Login Google admin' : 'Login Google';
+    if ($identity) {
+        $last = !empty($identity['last_login_at'])
+            ? date('d M Y H:i', strtotime((string)$identity['last_login_at'])) . ' WIB'
+            : 'belum pernah dipakai masuk';
+        return '<div class="card"><h2>' . e($title) . '</h2>'
+            . '<p class="muted">Sudah tertaut ke <strong>' . e($identity['email_snapshot'])
+            . '</strong>. Terakhir dipakai: ' . e($last) . '. '
+            . ($isAdmin
+                ? 'Masuk Google tetap wajib verifikasi TOTP sebelum panel dibuka.'
+                : 'Masuk email dan kata sandi tetap bisa dipakai sebagai cadangan.')
+            . '</p></div>';
+    }
+    if (!google_login_enabled()) {
+        if (!$isAdmin) return '';
+        return '<div class="card"><h2>' . e($title) . '</h2>'
+            . '<p class="muted">Belum aktif. Client ID dan client secret Google belum lengkap '
+            . 'pada environment server, jadi tombol Google tidak tampil dan route Google menolak aman. '
+            . 'Login kata sandi dan TOTP tetap berjalan.</p></div>';
+    }
+    return '<div class="card"><h2>' . e($title) . '</h2>'
+        . '<p class="muted">Tautkan akun Google yang emailnya sama persis dengan '
+        . '<strong>' . e($acc['email']) . '</strong>. Sesudah tertaut, Anda bisa masuk dengan Google. '
+        . ($isAdmin
+            ? 'Panel tetap hanya terbuka sesudah verifikasi TOTP.'
+            : 'Masuk email dan kata sandi tetap bisa dipakai sebagai cadangan.')
+        . '</p>'
+        . google_button_form('Tautkan akun Google', '/auth/google/tautkan')
+        . '</div>';
+}
+function google_unavailable(): never {
+    http_response_code(503);
+    header('Referrer-Policy: no-referrer');
+    header('Cache-Control: no-store');
+    layout('Login Google belum aktif',
+        '<div class="card form-narrow"><h1>Login Google belum aktif</h1>'
+        . '<p class="muted">Login Google belum diaktifkan pada server ini. '
+        . 'Silakan masuk dengan email dan kata sandi.</p>'
+        . '<p><a class="btn" href="/masuk">Masuk dengan email</a></p></div>',
+        account());
+    exit;
 }
 function require_admin_full(): array {
     if (!admin_second_factor_ready()) {
@@ -331,6 +381,153 @@ if (in_array($method, ['GET','HEAD'], true) && ($publicPage = public_page($path)
     exit;
 }
 
+// ---------- Login Google ----------
+if ($path === '/auth/google/mulai' || $path === '/auth/google/tautkan') {
+    header('Referrer-Policy: no-referrer');
+    header('Cache-Control: no-store');
+    if (!google_login_enabled()) google_unavailable();
+    if ($method !== 'POST') {
+        http_response_code(405);
+        flash('Mulai login Google dari tombol pada halaman masuk.', 'err');
+        redirect('/masuk');
+    }
+    check_csrf();
+    $linkAccount = null;
+    if ($path === '/auth/google/tautkan') {
+        // Penautan hanya dari sesi penuh. Tenant belum terverifikasi
+        // boleh menautkan karena ia sudah membuktikan kata sandi akun
+        // yang sama, admin hanya boleh sesudah TOTP terpenuhi karena
+        // account() menolak sesi admin yang faktor keduanya belum sah.
+        $linkAccount = account();
+        if (!$linkAccount) {
+            flash('Masuk dulu dengan email dan kata sandi, lalu tautkan Google dari halaman akun.', 'err');
+            redirect('/masuk');
+        }
+        if (!expensive_rate_allow('google-tautkan', (int)$linkAccount['id'], 10, 3600, 30, 3600)) {
+            flash('Penautan Google sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
+            redirect($linkAccount['role'] === 'admin' ? '/admin' : '/app/akun');
+        }
+    } else {
+        $current = account();
+        if ($current) {
+            redirect($current['role'] === 'admin' ? '/admin' : '/app');
+        }
+        $pending = admin_pending_session();
+        if ($pending) redirect(admin_pending_redirect_path($pending[1]));
+        if (!rate_limit_allow([['google-mulai:ip:' . hash('sha256', client_ip()), 30, 3600]])) {
+            flash('Login Google sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
+            redirect('/masuk');
+        }
+    }
+    redirect(google_oauth_begin_session($linkAccount));
+}
+
+if ($path === '/auth/google/callback') {
+    header('Referrer-Policy: no-referrer');
+    header('Cache-Control: no-store');
+    if (!google_login_enabled()) google_unavailable();
+    if ($method !== 'GET') {
+        http_response_code(405);
+        exit('Permintaan ditolak.');
+    }
+    if (!rate_limit_allow([['google-callback:ip:' . hash('sha256', client_ip()), 60, 3600]])) {
+        flash('Login Google sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
+        redirect('/masuk');
+    }
+    $oauth = google_oauth_consume_session((string)($_GET['state'] ?? ''));
+    $linkIntent = $oauth['link_intent'];
+    $failRedirect = '/masuk';
+    if ($linkIntent) {
+        $currentForRedirect = account();
+        if ($currentForRedirect && (int)$currentForRedirect['id'] === (int)$linkIntent['account_id']) {
+            $failRedirect = $currentForRedirect['role'] === 'admin' ? '/admin' : '/app/akun';
+        }
+    }
+    if (!$oauth['ok']) {
+        flash($oauth['message'], 'err');
+        redirect($failRedirect);
+    }
+    if (isset($_GET['iss']) && (string)$_GET['iss'] !== 'https://accounts.google.com') {
+        flash('Login Google belum berhasil. Coba lagi, atau masuk dengan email dan kata sandi.', 'err');
+        redirect($failRedirect);
+    }
+    if (!empty($_GET['error'])) {
+        flash((string)$_GET['error'] === 'access_denied'
+            ? 'Login Google dibatalkan. Anda tetap bisa masuk dengan email dan kata sandi.'
+            : 'Login Google belum berhasil. Coba lagi, atau masuk dengan email dan kata sandi.', 'err');
+        redirect($failRedirect);
+    }
+    $exchange = google_exchange_code((string)($_GET['code'] ?? ''),
+        $oauth['code_verifier'], $oauth['nonce']);
+    if (!$exchange['ok'] || !$exchange['claims']) {
+        flash($exchange['message'], 'err');
+        redirect($failRedirect);
+    }
+    $claims = $exchange['claims'];
+    if ($linkIntent) {
+        $current = account();
+        if (!$current || (int)$current['id'] !== (int)$linkIntent['account_id']
+            || (int)($current['session_version'] ?? 1) !== (int)$linkIntent['session_version']) {
+            flash('Sesi akun berubah. Masuk lagi dengan email dan kata sandi, lalu tautkan Google dari halaman akun.', 'err');
+            redirect('/masuk');
+        }
+    } elseif (account()) {
+        // Login Google biasa dimulai saat belum masuk. Bila sesi penuh
+        // muncul di tengah jalan, jangan tukar akun diam diam.
+        flash('Anda sudah masuk. Keluar dulu bila ingin masuk memakai akun Google lain.', 'err');
+        redirect('/app');
+    } elseif (google_account_would_be_new($claims)
+        && !rate_limit_allow([['daftar:ip:' . hash('sha256', client_ip()), 5, 3600]])) {
+        flash('Pendaftaran dari alamat ini sedang dibatasi. Coba lagi nanti.', 'err');
+        redirect('/daftar');
+    }
+    $result = google_resolve_identity($claims, $linkIntent, client_ip());
+    if (!$result['ok'] || !$result['account']) {
+        flash($result['message'], 'err');
+        redirect($failRedirect);
+    }
+    $acc = $result['account'];
+    if ($linkIntent) {
+        session_regenerate_id(true);
+        $_SESSION['csrf'] = bin2hex(random_bytes(24));
+        flash($result['trial_started']
+            ? 'Akun Google sudah tertaut, email terverifikasi, dan masa coba 7 hari mulai berjalan.'
+            : 'Akun Google sudah tertaut. Anda bisa masuk dengan Google atau email dan kata sandi.');
+        redirect($acc['role'] === 'admin' ? '/admin' : '/app/akun');
+    }
+    if ($acc['role'] === 'admin') {
+        $mode = admin_access_mode();
+        if ($mode === 'totp') {
+            if (admin_totp_is_active((int)$acc['id'])) {
+                admin_pending_session_start($acc, 'verify',
+                    admin_totp_verify_session_ttl_seconds());
+                flash('Google terverifikasi. Masukkan kode TOTP untuk membuka panel admin.');
+                redirect('/admin/verifikasi-totp');
+            }
+            admin_pending_session_start($acc, 'setup',
+                admin_totp_setup_session_ttl_seconds(), 'awal');
+            flash('Google terverifikasi. Aktifkan TOTP untuk membuka panel admin.');
+            redirect('/admin/aktivasi-totp');
+        }
+        if ($mode !== 'off') {
+            flash('Panel admin ditutup. Mode faktor kedua admin tidak valid pada environment server.', 'err');
+            redirect('/masuk');
+        }
+        start_account_session($acc);
+        central_db()->prepare("UPDATE accounts SET last_login_at=? WHERE id=?")
+            ->execute([date('c'), (int)$acc['id']]);
+        audit((int)$acc['id'], 'login', 'google mode_off_darurat');
+        redirect('/admin');
+    }
+    start_account_session($acc);
+    if ($result['action'] === 'daftar') {
+        flash('Akun Mikhmon Anda sudah dibuat dan masa coba gratis 7 hari mulai berjalan. Selamat mencoba.');
+    } elseif ($result['trial_started']) {
+        flash('Email terverifikasi lewat Google dan masa coba gratis 7 hari mulai berjalan.');
+    }
+    redirect(account_email_verified($acc) ? '/app' : '/verifikasi-email');
+}
+
 if ($path === '/daftar') {
     if ($method === 'POST') {
         check_csrf();
@@ -395,6 +592,8 @@ if ($path === '/daftar') {
         . '<label>Paket</label><select name="plan"><option value="standar">Standar, Rp10.000 per bulan</option>'
         . '<option value="plus">Plus Remote, Rp15.000 per bulan</option></select>'
         . '<p><button class="btn" type="submit">Buat akun saya</button></p></form>'
+        . google_button_form('Daftar dengan Google')
+        . (google_login_enabled() ? '<p class="small muted">Daftar Google memakai email Google terverifikasi dan masa coba 7 hari langsung mulai. Akun lama hanya ditautkan bila emailnya sama persis.</p>' : '')
         . '<p class="small muted">Dengan membuat akun, Anda menyetujui <a href="/syarat-layanan">syarat layanan</a> dan <a href="/privasi">kebijakan privasi</a> Mikhmon.</p>'
         . '<p class="small muted">Sudah punya akun? <a href="/masuk">Masuk di sini</a></p></div>';
     layout('Daftar', $body, account());
@@ -464,6 +663,7 @@ if ($path === '/masuk') {
         . '<label>Email</label><input name="email" type="email" required autocomplete="email">'
         . '<label>Kata sandi</label><input name="password" type="password" required autocomplete="current-password">'
         . '<p><button class="btn" type="submit">Masuk</button></p></form>'
+        . google_button_form('Masuk dengan Google')
         . '<p class="small muted"><a href="/lupa-kata-sandi">Lupa kata sandi?</a></p>'
         . '<p class="small muted">Belum punya akun? <a href="/daftar">Daftar gratis 7 hari</a></p></div>';
     layout('Masuk', $body, account());
@@ -1097,6 +1297,7 @@ if ($path === '/admin' || $path === '/admin/pelanggan') {
     $body = '<h1>Panel Admin Vandiza</h1><p class="muted">Kelola pelanggan, pembayaran, dan VPN tenant Mikhmon Online.</p>'
         . admin_step_up_section($acc)
         . $totpSection
+        . google_link_section($acc, true)
         . admin_customers_section($_GET)
         . '<div class="card"><h2>Order pembayaran</h2>' . $qrStatus . '<p class="muted">Satu QRIS statis untuk semua order. Cocokkan nominal persis, nama pembayar, waktu, dan bukti terhadap riwayat ShopeePay Merchant sebelum menyetujui. Nominal tidak cocok masuk pemeriksaan manual dan tidak mengaktifkan masa aktif.</p><div class="table-wrap"><table><tr><th>Referensi</th><th>Paket dan total</th><th>Status</th><th>Aksi</th></tr>' . $payRows . '</table></div></div>'
         . '<div class="card"><h2>God VPN Vandiza</h2><p class="muted">God hanya Bagus, alamat 10.77.0.2, hanya Winbox dan API tiap router. Private key god tidak pernah masuk aplikasi. Status agent: ' . e($agentState['status'] ?? 'unknown') . ', versi terpasang ' . (int)($agentState['applied_version'] ?? 0) . '.</p>'
@@ -1706,6 +1907,7 @@ if (str_starts_with($path, '/app')) {
             . '</p>'
             . ($verified ? '' : '<p><a class="btn" href="/verifikasi-email">Verifikasi email saya</a></p>')
             . '</div>'
+            . google_link_section($acc)
             . '<div class="card form-narrow"><h2>Ganti kata sandi</h2>'
             . '<p class="muted">Sesudah kata sandi diganti, semua sesi masuk lain akan dikeluarkan. Sesi ini tetap masuk.</p>'
             . '<form method="post">' . csrf_field()

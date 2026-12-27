@@ -57,6 +57,34 @@ case "$ADMIN_ACCESS_MODE" in
     exit 1
     ;;
 esac
+GOOGLE_CLIENT_ID="$(env_value MIKHMON_GOOGLE_CLIENT_ID)"
+GOOGLE_CLIENT_SECRET="$(env_value MIKHMON_GOOGLE_CLIENT_SECRET)"
+if [ -z "$GOOGLE_CLIENT_ID" ] && [ -z "$GOOGLE_CLIENT_SECRET" ]; then
+  echo "Peringatan: login Google belum aktif karena client ID dan client secret kosong. Tombol Google tidak tampil dan login email kata sandi tetap berjalan." >&2
+elif [ -z "$GOOGLE_CLIENT_ID" ] || [ -z "$GOOGLE_CLIENT_SECRET" ]; then
+  echo "Deploy ditolak: MIKHMON_GOOGLE_CLIENT_ID dan MIKHMON_GOOGLE_CLIENT_SECRET wajib sama sama kosong untuk nonaktif aman, atau sama sama terisi untuk aktif." >&2
+  exit 1
+else
+  case "$GOOGLE_CLIENT_ID" in
+    *.apps.googleusercontent.com) ;;
+    *)
+      echo "Deploy ditolak: MIKHMON_GOOGLE_CLIENT_ID tidak berbentuk client ID Google Web application." >&2
+      exit 1
+      ;;
+  esac
+  case "$GOOGLE_CLIENT_SECRET" in
+    ganti-*|*" "*)
+      echo "Deploy ditolak: MIKHMON_GOOGLE_CLIENT_SECRET masih contoh atau mengandung spasi." >&2
+      exit 1
+      ;;
+  esac
+  if [ "${#GOOGLE_CLIENT_SECRET}" -lt 10 ]; then
+    echo "Deploy ditolak: MIKHMON_GOOGLE_CLIENT_SECRET terlalu pendek." >&2
+    exit 1
+  fi
+fi
+unset GOOGLE_CLIENT_SECRET
+
 if [ "$(env_value MIKHMON_ENV)" = "production" ] && [ -z "$(env_value MIKHMON_SMTP_HOST)" ]; then
   echo "Peringatan: SMTP masih kosong. Email verifikasi, reset, dan notifikasi belum bisa terkirim, akun baru tidak bisa mengaktifkan trial." >&2
 fi

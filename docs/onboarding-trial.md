@@ -6,7 +6,13 @@ dengan halaman publik.
 
 ## Alur pelanggan
 
-1. Pelanggan daftar dengan email aktif. Tautan verifikasi berlaku 24 jam
+1. Pelanggan daftar dengan email aktif atau, sesudah kredensial Google
+   dipasang dan diuji, memakai Daftar dengan Google. Daftar Google
+   memakai email Google terverifikasi dan trial langsung mulai. Akun
+   lama hanya ditautkan bila email Google sama persis. Email bukan
+   Gmail atau Google Workspace wajib masuk kata sandi dulu lalu
+   menautkan Google dari halaman Akun. Untuk daftar email, tautan
+   verifikasi berlaku 24 jam
    dan hanya bisa dipakai sekali. Masa coba gratis 7 hari untuk satu
    router mulai pada hari email terverifikasi, bukan hari pendaftaran.
    Sebelum terverifikasi, pelanggan hanya bisa membuka halaman
@@ -75,7 +81,10 @@ dengan halaman publik.
    mengambil alih akun lewat reset kata sandi dari emailnya sendiri.
    Reset yang berhasil juga memverifikasi email dan memulai masa coba
    bila belum pernah mulai. Ganti atau reset kata sandi mengeluarkan
-   semua sesi masuk lain.
+   semua sesi masuk lain. Reset juga menghapus tautan Google lama,
+   pelanggan menautkan ulang dari halaman Akun sesudah masuk kata
+   sandi baru. Jangan meminta pelanggan mengirim kata sandi Google,
+   kode callback, atau token Google ke admin.
 6. Satu akun satu router. Standar hanya VPN router untuk API, Plus
    Remote menambah satu akses owner Winbox dan API router sendiri.
    Jangan menjanjikan akses owner pada Standar, router tambahan dalam

@@ -99,6 +99,24 @@ function central_db(): PDO {
         code_hash TEXT NOT NULL UNIQUE, used_at INTEGER,
         created_at TEXT NOT NULL)");
     $pdo->exec("CREATE INDEX IF NOT EXISTS idx_admin_recovery_account ON admin_recovery_codes(account_id, used_at)");
+    // Identitas login Google, keputusan Bagus 27 Desember 2026. Subject
+    // Google adalah penanda identitas yang stabil, email hanya snapshot
+    // terakhir dari Google dan tidak pernah mengganti email akun diam
+    // diam. Satu subject hanya boleh menaut ke satu akun, dan satu akun
+    // hanya boleh mempunyai satu identitas Google. Tabel dibuat sebelum
+    // ensure_admin_from_env agar rotasi admin bisa menghapus identitas
+    // lama dan akun tujuan pada transaksi yang sama.
+    $pdo->exec("CREATE TABLE IF NOT EXISTS oauth_identities(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        provider TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        email_snapshot TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        last_login_at TEXT,
+        UNIQUE(provider, subject),
+        UNIQUE(provider, account_id))");
+    $pdo->exec("CREATE INDEX IF NOT EXISTS idx_oauth_identities_account ON oauth_identities(account_id, provider)");
     $pdo->exec("CREATE TABLE IF NOT EXISTS email_outbox(
         id INTEGER PRIMARY KEY AUTOINCREMENT, recipient TEXT NOT NULL, subject TEXT NOT NULL,
         body TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
@@ -251,6 +269,11 @@ function central_db(): PDO {
  *    dan bekas admin tidak menyimpan faktor kedua yang bisa hidup lagi
  *    saat rotasi balik. Rotasi kata sandi untuk email yang sama
  *    mempertahankan TOTP, sesi lama tetap gugur lewat versi sesi.
+ * 7. Rotasi email, pemulihan admin lama, penonaktifan admin lama, dan
+ *    rotasi kata sandi admin lewat environment menghapus tautan Google
+ *    akun terkait. Admin menautkan ulang Google hanya sesudah masuk
+ *    dengan kata sandi dan memenuhi TOTP, jadi jalan pemulihan admin
+ *    tidak bisa dilewati identitas Google lama.
  * Environment kosong tidak menghapus admin yang sudah ada, supaya salah
  * konfigurasi sesaat tidak mengunci panel. Prosedur rotasi aman ada di
  * docs/production-runbook.md.
@@ -259,6 +282,10 @@ function delete_admin_totp_rows(PDO $pdo, int $accountId): void {
     $pdo->prepare("DELETE FROM admin_recovery_codes WHERE account_id=?")
         ->execute([$accountId]);
     $pdo->prepare("DELETE FROM admin_totp WHERE account_id=?")
+        ->execute([$accountId]);
+}
+function delete_oauth_identity_rows(PDO $pdo, int $accountId): void {
+    $pdo->prepare("DELETE FROM oauth_identities WHERE account_id=?")
         ->execute([$accountId]);
 }
 function ensure_admin_from_env(PDO $pdo): void {
@@ -315,6 +342,7 @@ function ensure_admin_from_env(PDO $pdo): void {
                     '2999-12-31', $now, $now, 'active', $now, $fingerprint]);
             $currentId = (int)$pdo->lastInsertId();
             delete_admin_totp_rows($pdo, $currentId);
+            delete_oauth_identity_rows($pdo, $currentId);
             $pdo->prepare("INSERT INTO audit_log(account_id,action,detail,at) VALUES(?,?,?,?)")
                 ->execute([$currentId, 'admin_env_dibuat', $adminEmail, $now]);
         } elseif ($restoreFormerAdmin) {
@@ -322,6 +350,7 @@ function ensure_admin_from_env(PDO $pdo): void {
             // Akun tujuan rotasi email wajib aktivasi TOTP baru. Faktor
             // kedua lama akun ini tidak pernah dihidupkan kembali.
             delete_admin_totp_rows($pdo, $currentId);
+            delete_oauth_identity_rows($pdo, $currentId);
             $pdo->prepare("UPDATE accounts SET role='admin', plan='admin', status='active',
                     sub_until='2999-12-31', pass_hash=?, password_changed_at=?,
                     session_version=session_version+1, admin_env_fingerprint=? WHERE id=?")
@@ -346,6 +375,7 @@ function ensure_admin_from_env(PDO $pdo): void {
                             $fingerprint, $currentId]);
                     $pdo->prepare("UPDATE password_resets SET used_at=? WHERE account_id=? AND used_at IS NULL")
                         ->execute([time(), $currentId]);
+                    delete_oauth_identity_rows($pdo, $currentId);
                     $pdo->prepare("INSERT INTO audit_log(account_id,action,detail,at) VALUES(?,?,?,?)")
                         ->execute([$currentId, 'admin_env_rotasi_kata_sandi',
                             $adminEmail . ' sesi lama dicabut', $now]);
@@ -357,6 +387,7 @@ function ensure_admin_from_env(PDO $pdo): void {
         foreach ($others->fetchAll() as $old) {
             $oldId = (int)$old['id'];
             delete_admin_totp_rows($pdo, $oldId);
+            delete_oauth_identity_rows($pdo, $oldId);
             $pdo->prepare("UPDATE accounts SET role='tenant', plan='standar', status='suspended',
                     sub_until=?, session_version=session_version+1, admin_env_fingerprint=NULL WHERE id=?")
                 ->execute([date('Y-m-d', strtotime('-1 day')), $oldId]);

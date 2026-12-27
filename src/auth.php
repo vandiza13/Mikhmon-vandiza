@@ -967,6 +967,12 @@ function consume_password_reset(string $token, string $newPassword): array {
             ->execute([time(), (int)$account['id']]);
         $db->prepare("UPDATE email_verifications SET used_at=? WHERE account_id=? AND used_at IS NULL")
             ->execute([time(), (int)$account['id']]);
+        // Reset lewat email adalah jalan pemulihan pemilik kotak masuk.
+        // Tautan Google lama ikut dihapus pada transaksi yang sama,
+        // supaya identitas yang sempat ditautkan pihak lain tidak bisa
+        // masuk lagi sesudah pemilik email mengambil alih akun. Pemilik
+        // menautkan ulang Google dari sesi akun sesudah masuk kata sandi.
+        delete_oauth_identity_rows($db, (int)$account['id']);
         $trialStarted = ($account['role'] ?? '') === 'tenant'
             ? mark_email_verified($db, $account) : false;
         $db->exec('COMMIT');
@@ -977,7 +983,9 @@ function consume_password_reset(string $token, string $newPassword): array {
     scrub_pending_sensitive_email((string)$account['email'], 'password_reset');
     scrub_pending_sensitive_email((string)$account['email'], 'email_verification');
     audit((int)$account['id'], 'password_reset_done',
-        $trialStarted ? 'sesi_lain_dicabut email_terverifikasi trial_mulai' : 'sesi_lain_dicabut');
+        $trialStarted
+            ? 'sesi_lain_dicabut tautan_google_dihapus email_terverifikasi trial_mulai'
+            : 'sesi_lain_dicabut tautan_google_dihapus');
     return ['ok' => true, 'account_id' => (int)$account['id'],
         'trial_started' => $trialStarted,
         'message' => 'Kata sandi sudah diganti dan semua sesi lain dikeluarkan. Silakan masuk dengan kata sandi baru.'];

@@ -47,6 +47,8 @@ mikhmon.vandiza.com {
 			fields {
 				request>uri query {
 					delete token
+					delete code
+					delete state
 				}
 			}
 		}

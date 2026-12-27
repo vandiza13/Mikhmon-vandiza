@@ -18,6 +18,7 @@ require dirname(__DIR__) . '/src/voucher_themes.php';
 require dirname(__DIR__) . '/src/hotspot_themes.php';
 require dirname(__DIR__) . '/src/mailer.php';
 require dirname(__DIR__) . '/src/auth.php';
+require dirname(__DIR__) . '/src/google_auth.php';
 require dirname(__DIR__) . '/src/payments.php';
 require dirname(__DIR__) . '/src/sync.php';
 require dirname(__DIR__) . '/src/vpn.php';
@@ -999,6 +1000,271 @@ check('login sukses membersihkan catatan gagal dan mencatat login terakhir',
 check('audit login gagal dan sukses tercatat',
     (int)$db->query("SELECT COUNT(*) c FROM audit_log WHERE account_id=$loginUji AND action='login_gagal'")->fetch()['c'] === 2
     && (int)$db->query("SELECT COUNT(*) c FROM audit_log WHERE account_id=$loginUji AND action='login'")->fetch()['c'] === 1);
+
+// Login Google, keputusan Bagus 27 Desember 2026. Kunci RSA dan
+// kredensial di bawah hanya untuk test lokal, bukan kredensial Google
+// asli, dan transport token serta JWKS diganti fungsi lokal agar test
+// tidak menyentuh jaringan.
+putenv('MIKHMON_GOOGLE_CLIENT_ID=');
+putenv('MIKHMON_GOOGLE_CLIENT_SECRET=');
+check('login Google nonaktif aman saat kredensial kosong',
+    google_config_state() === 'nonaktif' && !google_login_enabled());
+putenv('MIKHMON_GOOGLE_CLIENT_ID=uji-client.apps.googleusercontent.com');
+check('login Google menolak konfigurasi sebagian',
+    google_config_state() === 'sebagian' && !google_login_enabled());
+putenv('MIKHMON_GOOGLE_CLIENT_SECRET=secret-uji-lokal-bukan-asli');
+check('login Google siap hanya bila client ID dan secret lengkap',
+    google_config_state() === 'siap' && google_login_enabled()
+    && google_redirect_uri() === public_base_url() . '/auth/google/callback');
+
+$googleKey = openssl_pkey_new([
+    'private_key_bits' => 2048,
+    'private_key_type' => OPENSSL_KEYTYPE_RSA,
+]);
+$googleKeyDetails = openssl_pkey_get_details($googleKey);
+$base64urlUji = fn(string $value): string =>
+    rtrim(strtr(base64_encode($value), '+/', '-_'), '=');
+$googleJwksUji = ['keys' => [[
+    'kid' => 'kunci-uji-google',
+    'kty' => 'RSA',
+    'use' => 'sig',
+    'alg' => 'RS256',
+    'n' => $base64urlUji($googleKeyDetails['rsa']['n']),
+    'e' => $base64urlUji($googleKeyDetails['rsa']['e']),
+]]];
+$buatIdTokenGoogle = function (array $claims, string $nonce) use ($googleKey, $base64urlUji): string {
+    $now = time();
+    $payload = array_merge([
+        'iss' => 'https://accounts.google.com',
+        'aud' => 'uji-client.apps.googleusercontent.com',
+        'sub' => 'subject-uji-utama',
+        'email' => 'operator.uji@gmail.com',
+        'email_verified' => true,
+        'name' => 'Operator Uji',
+        'iat' => $now,
+        'exp' => $now + 3600,
+        'nonce' => $nonce,
+    ], $claims);
+    $header = $base64urlUji(json_encode(['alg' => 'RS256', 'kid' => 'kunci-uji-google', 'typ' => 'JWT']));
+    $body = $base64urlUji(json_encode($payload));
+    openssl_sign($header . '.' . $body, $signature, $googleKey, OPENSSL_ALGO_SHA256);
+    return $header . '.' . $body . '.' . $base64urlUji($signature);
+};
+$nonceUji = bin2hex(random_bytes(16));
+$idTokenUji = $buatIdTokenGoogle([], $nonceUji);
+$claimsUji = google_verify_id_token($idTokenUji, $nonceUji, $googleJwksUji);
+check('ID token Google RS256 issuer audience nonce dan email terverifikasi lulus',
+    $claimsUji !== null && $claimsUji['email'] === 'operator.uji@gmail.com'
+    && $claimsUji['sub'] === 'subject-uji-utama');
+check('ID token Google nonce salah ditolak',
+    google_verify_id_token($idTokenUji, 'nonce-lain', $googleJwksUji) === null);
+check('ID token Google issuer salah ditolak',
+    google_verify_id_token($buatIdTokenGoogle(['iss' => 'https://penyerang.example'], $nonceUji),
+        $nonceUji, $googleJwksUji) === null);
+check('ID token Google audience salah ditolak',
+    google_verify_id_token($buatIdTokenGoogle(['aud' => 'client-lain.apps.googleusercontent.com'], $nonceUji),
+        $nonceUji, $googleJwksUji) === null);
+check('ID token Google kedaluwarsa ditolak',
+    google_verify_id_token($buatIdTokenGoogle(['iat' => time() - 7200, 'exp' => time() - 3600], $nonceUji),
+        $nonceUji, $googleJwksUji) === null);
+check('ID token Google email belum terverifikasi ditolak',
+    google_verify_id_token($buatIdTokenGoogle(['email_verified' => false], $nonceUji),
+        $nonceUji, $googleJwksUji) === null);
+$tokenRusak = substr($idTokenUji, 0, -2) . 'aa';
+check('ID token Google tanda tangan rusak ditolak',
+    google_verify_id_token($tokenRusak, $nonceUji, $googleJwksUji) === null);
+
+// Authorization URL dan sesi OAuth sekali pakai.
+$_SESSION = [];
+$urlGoogleUji = google_oauth_begin_session();
+parse_str((string)parse_url($urlGoogleUji, PHP_URL_QUERY), $queryGoogleUji);
+$verifierUji = decrypt_secret((string)$_SESSION['google_oauth_verifier_enc']);
+$nonceSesiUji = decrypt_secret((string)$_SESSION['google_oauth_nonce_enc']);
+check('authorization Google memakai code PKCE S256 state nonce dan scope minimal',
+    str_starts_with($urlGoogleUji, 'https://accounts.google.com/o/oauth2/v2/auth?')
+    && ($queryGoogleUji['response_type'] ?? '') === 'code'
+    && ($queryGoogleUji['scope'] ?? '') === 'openid email profile'
+    && ($queryGoogleUji['redirect_uri'] ?? '') === google_redirect_uri()
+    && ($queryGoogleUji['code_challenge_method'] ?? '') === 'S256'
+    && ($queryGoogleUji['code_challenge'] ?? '') === $base64urlUji(hash('sha256', $verifierUji, true))
+    && ($queryGoogleUji['nonce'] ?? '') === $nonceSesiUji
+    && strlen((string)($queryGoogleUji['state'] ?? '')) === 64);
+$stateSalah = google_oauth_consume_session('state-salah');
+check('state Google salah ditolak dan percobaan dihabiskan',
+    !$stateSalah['ok'] && empty($_SESSION['google_oauth_state_hash']));
+$urlGoogleUji = google_oauth_begin_session();
+parse_str((string)parse_url($urlGoogleUji, PHP_URL_QUERY), $queryGoogleUji);
+$oauthUji = google_oauth_consume_session((string)$queryGoogleUji['state']);
+$oauthUjiLagi = google_oauth_consume_session((string)$queryGoogleUji['state']);
+check('state Google benar sekali pakai',
+    $oauthUji['ok'] && !$oauthUjiLagi['ok'] && $oauthUji['code_verifier'] !== '');
+
+// Penukaran code memakai transport lokal, secret hanya dikirim ke
+// endpoint token Google dan tidak masuk hasil atau audit.
+$formTokenUji = [];
+$transportTokenUji = function (string $method, string $url, array $form) use (
+        &$formTokenUji, $buatIdTokenGoogle, $oauthUji): array {
+    $formTokenUji = $form;
+    return ['status' => 200, 'headers' => [], 'body' => json_encode([
+        'access_token' => 'access-token-uji-tidak-disimpan',
+        'token_type' => 'Bearer',
+        'expires_in' => 3600,
+        'scope' => 'openid email profile',
+        'id_token' => $buatIdTokenGoogle([], $oauthUji['nonce']),
+    ])];
+};
+$exchangeUji = google_exchange_code('code-uji-sekali-pakai', $oauthUji['code_verifier'],
+    $oauthUji['nonce'], $transportTokenUji, $googleJwksUji);
+check('penukaran code Google memakai PKCE redirect persis dan ID token terverifikasi',
+    $exchangeUji['ok'] && $exchangeUji['claims']['email'] === 'operator.uji@gmail.com'
+    && ($formTokenUji['grant_type'] ?? '') === 'authorization_code'
+    && ($formTokenUji['code_verifier'] ?? '') === $oauthUji['code_verifier']
+    && ($formTokenUji['redirect_uri'] ?? '') === google_redirect_uri());
+
+// Cache JWKS tidak memanggil jaringan berulang selama belum kedaluwarsa.
+@unlink(google_jwks_cache_path());
+$panggilanJwksUji = 0;
+$transportJwksUji = function () use (&$panggilanJwksUji, $googleJwksUji): array {
+    $panggilanJwksUji++;
+    return ['status' => 200, 'headers' => ['cache-control' => 'public, max-age=3600'],
+        'body' => json_encode($googleJwksUji)];
+};
+$jwksPertama = google_fetch_jwks(false, $transportJwksUji);
+$jwksKedua = google_fetch_jwks(false, $transportJwksUji);
+check('JWKS Google dicache sesuai masa berlaku',
+    $jwksPertama === $googleJwksUji && $jwksKedua === $googleJwksUji
+    && $panggilanJwksUji === 1);
+
+// Akun baru Google terverifikasi mulai trial, login berikutnya memakai
+// subject walau email Google berubah, email akun tidak diganti diam diam.
+$claimsBaru = ['sub' => 'subject-google-baru', 'email' => 'baru.google@gmail.com',
+    'email_verified' => true, 'name' => 'Baru Google', 'hd' => ''];
+$hasilBaru = google_resolve_identity($claimsBaru, null, '203.0.113.20');
+$akunBaruGoogle = $hasilBaru['account'];
+check('akun baru Google terverifikasi dibuat dan trial 7 hari mulai',
+    $hasilBaru['ok'] && $hasilBaru['action'] === 'daftar' && $hasilBaru['trial_started']
+    && $akunBaruGoogle['plan'] === 'standar'
+    && !empty($akunBaruGoogle['email_verified_at'])
+    && !empty($akunBaruGoogle['trial_started_at'])
+    && $akunBaruGoogle['sub_until'] === date('Y-m-d', strtotime('+7 days'))
+    && google_identity_for_account((int)$akunBaruGoogle['id']) !== null);
+$hasilLoginLagi = google_resolve_identity(
+    array_merge($claimsBaru, ['email' => 'baru.google.berubah@gmail.com']),
+    null, '203.0.113.20');
+check('login Google berikutnya memakai subject dan email akun tidak berubah diam diam',
+    $hasilLoginLagi['ok'] && $hasilLoginLagi['action'] === 'login'
+    && (int)$hasilLoginLagi['account']['id'] === (int)$akunBaruGoogle['id']
+    && $hasilLoginLagi['account']['email'] === 'baru.google@gmail.com'
+    && google_identity_for_account((int)$akunBaruGoogle['id'])['email_snapshot']
+        === 'baru.google.berubah@gmail.com');
+
+// Akun lama Gmail belum terverifikasi ditautkan dan trial mulai.
+$lamaGmailId = buat_tenant_belum_verifikasi($db, 'lama.google@gmail.com');
+$hasilLamaGmail = google_resolve_identity(
+    ['sub' => 'subject-lama-gmail', 'email' => 'lama.google@gmail.com',
+     'email_verified' => true, 'name' => 'Lama Gmail', 'hd' => ''],
+    null, '203.0.113.21');
+check('akun lama Gmail sama persis ditautkan dan trial mulai',
+    $hasilLamaGmail['ok'] && $hasilLamaGmail['trial_started']
+    && (int)$hasilLamaGmail['account']['id'] === $lamaGmailId
+    && !empty($hasilLamaGmail['account']['email_verified_at']));
+
+// Akun lama domain lain tidak ditautkan otomatis, tetapi pemilik yang
+// sudah masuk kata sandi ke akun sama boleh menautkan.
+$lamaDomainId = buat_tenant_belum_verifikasi($db, 'operator@usaha-sendiri.example');
+$claimsDomain = ['sub' => 'subject-domain-sendiri', 'email' => 'operator@usaha-sendiri.example',
+    'email_verified' => true, 'name' => 'Operator Domain', 'hd' => ''];
+$hasilDomainDitolak = google_resolve_identity($claimsDomain, null, '203.0.113.22');
+check('akun lama domain lain tidak ditautkan otomatis demi cegah pengambilalihan',
+    !$hasilDomainDitolak['ok'] && google_identity_for_account($lamaDomainId) === null
+    && str_contains($hasilDomainDitolak['message'], 'Masuk dulu dengan email dan kata sandi'));
+$akunDomain = account_by_id_auth($lamaDomainId);
+$hasilDomainTaut = google_resolve_identity($claimsDomain, [
+    'account_id' => $lamaDomainId,
+    'session_version' => (int)$akunDomain['session_version'],
+], '203.0.113.22');
+check('pemilik yang sudah masuk kata sandi boleh menautkan Google email sama',
+    $hasilDomainTaut['ok'] && $hasilDomainTaut['action'] === 'tertaut'
+    && $hasilDomainTaut['trial_started']
+    && google_identity_for_account($lamaDomainId) !== null);
+$hasilDomainSubjekLain = google_resolve_identity(
+    array_merge($claimsDomain, ['sub' => 'subject-domain-lain']), null, '203.0.113.22');
+check('akun yang sudah punya identitas Google menolak subject lain',
+    !$hasilDomainSubjekLain['ok']);
+
+// Google Workspace dengan hd cocok boleh menautkan akun lama.
+$lamaWorkspaceId = buat_tenant_belum_verifikasi($db, 'operator@perusahaan.example');
+$hasilWorkspace = google_resolve_identity(
+    ['sub' => 'subject-workspace', 'email' => 'operator@perusahaan.example',
+     'email_verified' => true, 'name' => 'Operator Workspace', 'hd' => 'perusahaan.example'],
+    null, '203.0.113.23');
+check('akun lama Google Workspace hd cocok ditautkan',
+    $hasilWorkspace['ok'] && (int)$hasilWorkspace['account']['id'] === $lamaWorkspaceId);
+
+// Penautan dari sesi masuk menolak email Google yang tidak sama.
+$akunEmailBedaId = buat_tenant($db, 'email.beda@test.local', date('Y-m-d', strtotime('+30 days')));
+$akunEmailBeda = account_by_id_auth($akunEmailBedaId);
+$hasilEmailBeda = google_resolve_identity(
+    ['sub' => 'subject-email-beda', 'email' => 'lain@gmail.com',
+     'email_verified' => true, 'name' => 'Lain', 'hd' => ''],
+    ['account_id' => $akunEmailBedaId,
+     'session_version' => (int)$akunEmailBeda['session_version']],
+    '203.0.113.24');
+check('penautan Google email tidak sama ditolak',
+    !$hasilEmailBeda['ok'] && google_identity_for_account($akunEmailBedaId) === null);
+
+// Admin menautkan dari sesi penuh, login Google berikutnya hanya
+// menghasilkan akun admin untuk sesi terbatas TOTP di route callback.
+$adminGoogle = account_by_email('admin@test.local');
+$claimsAdminGoogle = ['sub' => 'subject-admin-google', 'email' => 'admin@test.local',
+    'email_verified' => true, 'name' => 'Admin Uji', 'hd' => ''];
+$hasilTautAdmin = google_resolve_identity($claimsAdminGoogle, [
+    'account_id' => (int)$adminGoogle['id'],
+    'session_version' => (int)$adminGoogle['session_version'],
+], '203.0.113.25');
+$hasilLoginAdminGoogle = google_resolve_identity($claimsAdminGoogle, null, '203.0.113.25');
+check('login Google admin dikenali tanpa membuka panel dari modul identitas',
+    $hasilTautAdmin['ok'] && $hasilLoginAdminGoogle['ok']
+    && $hasilLoginAdminGoogle['action'] === 'login_admin'
+    && $hasilLoginAdminGoogle['account']['role'] === 'admin');
+
+// Akun suspend yang sudah tertaut tetap ditolak masuk Google.
+$db->prepare("UPDATE accounts SET status='suspended', session_version=session_version+1 WHERE id=?")
+    ->execute([(int)$akunBaruGoogle['id']]);
+$hasilSuspendGoogle = google_resolve_identity($claimsBaru, null, '203.0.113.20');
+check('akun suspend ditolak masuk Google', !$hasilSuspendGoogle['ok']);
+$db->prepare("UPDATE accounts SET status='active' WHERE id=?")
+    ->execute([(int)$akunBaruGoogle['id']]);
+
+// Reset kata sandi lewat email menghapus tautan Google lama.
+$resetGoogleId = buat_tenant($db, 'reset.google@gmail.com', date('Y-m-d', strtotime('+30 days')));
+$hasilResetTaut = google_resolve_identity(
+    ['sub' => 'subject-reset-google', 'email' => 'reset.google@gmail.com',
+     'email_verified' => true, 'name' => 'Reset Google', 'hd' => ''],
+    null, '203.0.113.26');
+$tokenResetGoogle = bin2hex(random_bytes(32));
+$db->prepare("INSERT INTO password_resets(account_id,token_hash,expires_at,created_at) VALUES(?,?,?,?)")
+    ->execute([$resetGoogleId, hash('sha256', $tokenResetGoogle), time() + 1800, date('c')]);
+$hasilResetGoogle = consume_password_reset($tokenResetGoogle, 'kata-sandi-baru-uji-panjang');
+check('reset kata sandi menghapus tautan Google lama',
+    $hasilResetTaut['ok'] && $hasilResetGoogle['ok']
+    && google_identity_for_account($resetGoogleId) === null);
+
+// Audit Google tidak memuat subject polos, code, access token, atau secret.
+$auditGoogle = $db->query("SELECT detail FROM audit_log WHERE action LIKE '%google%'")->fetchAll();
+$auditGoogleBocor = false;
+foreach ($auditGoogle as $barisAuditGoogle) {
+    foreach (['subject-google-baru', 'subject-admin-google', 'code-uji-sekali-pakai',
+              'access-token-uji-tidak-disimpan', 'secret-uji-lokal-bukan-asli'] as $sensitifGoogle) {
+        if (str_contains((string)$barisAuditGoogle['detail'], $sensitifGoogle)) {
+            $auditGoogleBocor = true;
+        }
+    }
+}
+check('audit Google tanpa subject polos code token dan secret', !$auditGoogleBocor);
+putenv('MIKHMON_GOOGLE_CLIENT_ID=');
+putenv('MIKHMON_GOOGLE_CLIENT_SECRET=');
+$_SESSION = [];
 
 echo "\nHasil: $pass lulus, $fail gagal\n";
 exit($fail === 0 ? 0 : 1);

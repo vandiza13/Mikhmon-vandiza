@@ -101,7 +101,7 @@ for needle in [
     "pemeriksaan manual",
     "08.00 sampai 21.00 WIB",
     "support@vandiza.com",
-    "Versi legal 2026.12.27.1",
+    "Versi legal 2026.12.27.2",
     "mikhmon@vandiza.com",
     "nama penerima yang tampil pada order Anda",
 ]:
@@ -349,6 +349,69 @@ check("checklist gerbang legal lengkap",
       and "Keputusan legal Bagus" in checklist)
 check("env contoh server-02 terisolasi",
       "Vandiza-server-02" in env and "host khusus Mikhmon" not in env)
+
+
+# Gerbang login Google.
+google_auth = read("src/google_auth.php")
+google_doc = read("docs/login-google.md")
+check("env contoh Google kosong aman dan redirect persis",
+      "MIKHMON_GOOGLE_CLIENT_ID=\n" in env
+      and "MIKHMON_GOOGLE_CLIENT_SECRET=\n" in env
+      and "https://mikhmon.vandiza.com/auth/google/callback" in env)
+check("compose Google hanya ke aplikasi bukan worker",
+      compose_text.count("MIKHMON_GOOGLE_CLIENT_ID: ${MIKHMON_GOOGLE_CLIENT_ID:-}") == 1
+      and compose_text.count("MIKHMON_GOOGLE_CLIENT_SECRET: ${MIKHMON_GOOGLE_CLIENT_SECRET:-}") == 1)
+for needle in [
+    "google_oauth_begin_session", "google_oauth_consume_session",
+    "code_challenge_method", "S256", "openid email profile",
+    "https://accounts.google.com/o/oauth2/v2/auth",
+    "https://oauth2.googleapis.com/token",
+    "https://www.googleapis.com/oauth2/v3/certs",
+    "google_verify_id_token", "google_email_authoritative",
+    "google_resolve_identity", "oauth_identities",
+    "https://mikhmon.vandiza.com/auth/google/callback",
+]:
+    check("google auth memuat " + needle, needle in google_auth)
+check("bootstrap skema identitas OAuth dan hapus rotasi admin",
+      "CREATE TABLE IF NOT EXISTS oauth_identities" in bootstrap
+      and "UNIQUE(provider, subject)" in bootstrap
+      and "UNIQUE(provider, account_id)" in bootstrap
+      and bootstrap.count("delete_oauth_identity_rows($pdo") >= 4)
+check("reset kata sandi menghapus tautan Google",
+      "delete_oauth_identity_rows($db" in auth
+      and "tautan_google_dihapus" in auth)
+for needle in [
+    "/auth/google/mulai", "/auth/google/tautkan", "/auth/google/callback",
+    "google_button_form('Masuk dengan Google')",
+    "google_button_form('Daftar dengan Google')",
+    "google_link_section($acc, true)",
+    "admin_pending_session_start($acc, 'verify'",
+    "form-action 'self' https://accounts.google.com",
+]:
+    check("index Google memuat " + needle, needle in index)
+check("Caddy menghapus code dan state Google dari access log",
+      "delete code" in caddy and "delete state" in caddy)
+check("deploy menolak konfigurasi Google sebagian",
+      "wajib sama sama kosong untuk nonaktif aman" in deploy
+      and "apps.googleusercontent.com" in deploy
+      and "login Google belum aktif" in deploy)
+for needle in [
+    "Create client", "Web application", "Mikhmon Vandiza",
+    "https://mikhmon.vandiza.com/auth/google/callback",
+    "support@vandiza.com", "vandiza.com", "External",
+    "openid", "email", "profile", "Secure Vault",
+    "Jangan kirim client secret lewat chat",
+    "versi legal 2026.12.27.2",
+]:
+    check("dokumen login Google memuat " + needle, needle in google_doc)
+check("copy publik Google email sama dan data identitas",
+      "emailnya sama persis" in public
+      and "penanda identitas Google" in public
+      and "tidak menyimpan token akses Google" in public)
+check("runbook dan checklist gerbang login Google",
+      "## Login Google" in runbook
+      and "docs/login-google.md" in runbook
+      and "Login Google aman" in checklist)
 
 if failures:
     print("\nHasil: %d gagal" % len(failures))

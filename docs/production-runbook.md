@@ -79,6 +79,9 @@ Semua butir ini wajib terbukti atau dikunci Bagus sebelum pengumuman publik.
 11. Isi panduan, syarat layanan, privasi, pengembalian dana, dan kontak
     dikunci Bagus pada 27 Desember 2026 pukul 15.44 WIB sebagai versi
     legal 2026.12.27.1, dicatat di docs/legal-terkunci-2026-12-27.md.
+    Login Google menaikkan teks publik ke versi legal 2026.12.27.2.
+    Versi baru itu wajib dikunci Bagus sebelum kredensial Google
+    dipasang untuk publik.
     Copy pelanggan tidak menyebut merchant di balik QR dan tidak
     menjanjikan bantuan 24 jam atau tim besar, jam layanan tetap
     08.00 sampai 21.00 WIB. Mailbox support@vandiza.com tetap wajib
@@ -91,6 +94,16 @@ Semua butir ini wajib terbukti atau dikunci Bagus sebelum pengumuman publik.
     aplikasi, keputusan Bagus 27 Desember 2026, dan
     MIKHMON_ADMIN_ACCESS_MODE=totp terbukti pada staging tertutup
     sebelum tayang publik.
+14. Login Google hanya diaktifkan sesudah Bagus membuat OAuth client
+    Web application, redirect URI persis
+    https://mikhmon.vandiza.com/auth/google/callback terdaftar, client
+    ID dan client secret tersimpan lewat jalur aman dan hanya terpasang
+    pada environment aplikasi, versi legal 2026.12.27.2 dikunci, dan
+    uji akun Google nyata lulus untuk akun baru, akun lama Gmail, akun
+    lama email domain lain, email berbeda, admin TOTP, serta reset kata
+    sandi. Selama kredensial kosong fitur nonaktif aman dan bukan
+    penghalang login email kata sandi. Langkah persis ada di
+    docs/login-google.md.
 
 Catatan jujur saat deploy pack ini dibuat. Menu VPN Remote di dalam aplikasi
 masih menyediakan pilihan jalur lama untuk router versi lama. Jalur itu belum
@@ -376,6 +389,39 @@ antrean email dan bounce penyedia, minta pelanggan memeriksa spam dan
 memakai kirim ulang dari halaman verifikasi, dan jangan meminta
 pelanggan mengirim tautan atau kode verifikasi ke admin. Admin boleh
 mengirim ulang dari detail pelanggan, tautan lama akan gugur.
+
+## Login Google
+
+Keputusan Bagus 27 Desember 2026 pukul 16.28 WIB. Rincian langkah
+OAuth client dan pemasangan kredensial ada di docs/login-google.md.
+
+1. Alur authorization code server side memakai PKCE S256, state,
+   nonce, scope openid email profile, dan redirect URI production
+   persis https://mikhmon.vandiza.com/auth/google/callback. ID token
+   diverifikasi tanda tangan RS256 lewat JWKS Google, issuer,
+   audience, masa berlaku, nonce, email terverifikasi, dan at_hash
+   bila ada. Access token tidak disimpan dan refresh token tidak
+   diminta.
+2. Akun baru Google terverifikasi mulai trial 7 hari. Akun lama hanya
+   ditautkan bila email sama persis. Penautan otomatis hanya Gmail dan
+   Google Workspace dengan hd cocok. Email domain lain wajib masuk
+   kata sandi dulu lalu menautkan dari halaman Akun, demi mencegah
+   pengambilalihan akun. Subject Google adalah penanda identitas,
+   email akun tidak diganti diam diam bila email Google berubah.
+3. Login email kata sandi tetap cadangan. Reset kata sandi menghapus
+   tautan Google lama. Admin Google berhenti pada sesi terbatas TOTP,
+   penautan admin hanya dari sesi penuh sesudah TOTP, dan rotasi admin
+   lewat environment menghapus tautan terkait.
+4. Client secret hanya pada environment aplikasi Mikhmon, worker tidak
+   menerimanya. Jangan commit, jangan kirim lewat chat, dan jangan
+   tampilkan di log atau tangkapan layar. Audit tidak memuat code,
+   token, secret, atau subject polos. Caddy menghapus code dan state
+   dari access log.
+5. Client ID dan client secret sama sama kosong berarti fitur
+   nonaktif aman, tombol tidak tampil, dan route Google menolak tanpa
+   sesi. Konfigurasi sebagian atau tidak valid ditolak skrip deploy.
+   Menonaktifkan darurat cukup mengosongkan keduanya lalu deploy ulang
+   atau restart aplikasi sesuai prosedur, tautan lama tetap tersimpan.
 
 ## Trusted proxy, rate limit, dan pengerasan admin
 
@@ -728,7 +774,9 @@ kontak pada 27 Desember 2026 pukul 15.44 WIB sebagai versi legal
 docs/legal-terkunci-2026-12-27.md. Penguncian ini tidak menyatakan uji
 router fisik atau uji uang nyata lulus dan tidak membuka publik.
 Mailbox support@vandiza.com tetap wajib dibuktikan bisa menerima dan
-dipantau pada jam layanan sebelum tayang.
+dipantau pada jam layanan sebelum tayang. Login Google menaikkan teks
+publik ke versi legal 2026.12.27.2, versi itu belum dikunci dan wajib
+dikunci Bagus sebelum kredensial Google dipasang untuk publik.
 
 ## Backup keluar server
 
