@@ -2,6 +2,14 @@
 
 ## Belum rilis
 
+- Gratis Mikhmon menjadi full 1 bulan (30 hari), keputusan Bagus
+  27 Desember 2026 pukul 22.36 WIB. Akun baru mendapat 30 hari sejak
+  email terverifikasi, akun trial lama yang belum pernah membayar
+  diperpanjang sampai 30 hari sejak trial mulai, akun berbayar tidak
+  diubah. Landing, daftar, masuk, panduan, legal versi 2026.12.27.3,
+  email verifikasi, dan panel langganan diselaraskan. Kuota voucher
+  besar hanya untuk akun yang sudah pernah membayar, bukan trial.
+
 - Login Google authorization code dengan PKCE S256, state, nonce,
   verifikasi ID token RS256 memakai JWKS Google, issuer, audience,
   masa berlaku, email terverifikasi, dan at_hash bila ada. Akun baru

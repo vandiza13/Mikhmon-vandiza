@@ -16,7 +16,7 @@ Jangan pasang Mikhmon pada Vandiza-server-01 produksi Velonix.
    di server-02. Belum dideploy, kapasitas dan bentrok port server-02
    wajib dibuktikan pada preflight sebelum deploy.
 3. Standar Rp10.000 per bulan, Plus Remote Rp15.000 per bulan, masa coba
-   gratis 7 hari mulai sesudah email pendaftaran terverifikasi, satu
+   gratis full 1 bulan (30 hari) mulai sesudah email pendaftaran terverifikasi, satu
    router untuk satu akun. Sebelum terverifikasi hanya halaman
    verifikasi, akun, dan bantuan yang terbuka.
 4. Pembayaran satu QRIS statis ShopeePay Merchant untuk semua order,
@@ -78,8 +78,8 @@ Semua butir ini wajib terbukti atau dikunci Bagus sebelum pengumuman publik.
 10. Monitoring dan kanal alert dipilih, lalu alert uji benar benar diterima.
 11. Isi panduan, syarat layanan, privasi, pengembalian dana, dan kontak
     dikunci Bagus pada 27 Desember 2026 pukul 15.44 WIB sebagai versi
-    legal 2026.12.27.1, dicatat di docs/legal-terkunci-2026-12-27.md.
-    Login Google menaikkan teks publik ke versi legal 2026.12.27.2.
+    legal 2026.12.27.3, dicatat di docs/legal-terkunci-2026-12-27.md.
+    Login Google menaikkan teks publik ke versi legal 2026.12.27.2, lalu gratis full 1 bulan menaikkan ke versi legal 2026.12.27.3.
     Versi baru itu wajib dikunci Bagus sebelum kredensial Google
     dipasang untuk publik.
     Copy pelanggan tidak menyebut merchant di balik QR dan tidak
@@ -98,7 +98,7 @@ Semua butir ini wajib terbukti atau dikunci Bagus sebelum pengumuman publik.
     Web application, redirect URI persis
     https://mikhmon.vandiza.com/auth/google/callback terdaftar, client
     ID dan client secret tersimpan lewat jalur aman dan hanya terpasang
-    pada environment aplikasi, versi legal 2026.12.27.2 dikunci Bagus 27 Desember 2026 pukul 17.06 WIB, dan
+    pada environment aplikasi, versi legal 2026.12.27.3 untuk gratis full 1 bulan keputusan Bagus 27 Desember 2026 pukul 22.36 WIB, dan
     uji akun Google nyata lulus untuk akun baru, akun lama Gmail, akun
     lama email domain lain, email berbeda, admin TOTP, serta reset kata
     sandi. Selama kredensial kosong fitur nonaktif aman dan bukan
@@ -273,7 +273,7 @@ Ini gerbang preflight, bukan izin mengubah host atau belanja.
     menyebut merchant ke pelanggan atau menjanjikan fitur belum
     terbukti. Daftar akun uji internal, buktikan sebelum verifikasi
     menu trial, router, VPN, dan Langganan terkunci, lalu verifikasi
-    dari email dan buktikan trial 7 hari mulai hari itu.
+    dari email dan buktikan trial gratis full 1 bulan (30 hari) mulai hari itu.
 11. Masuk admin, masukkan kunci publik god, buat tenant uji internal,
     dan jalankan gerbang router fisik, VPN, Winbox, berkas login, dan
     cetak.
@@ -337,7 +337,7 @@ Desain yang berlaku di aplikasi:
    router nyata, sinkronisasi router, VPN, membuat order, unggah bukti,
    dan aktivasi pembayaran ditolak untuk akun belum terverifikasi,
    termasuk order lama dari sebelum gerbang ini ada.
-2. Masa coba 7 hari mulai pada hari email terverifikasi. Akun lama yang
+2. Masa coba gratis full 1 bulan (30 hari) mulai pada hari email terverifikasi. Akun lama yang
    masa cobanya sudah pernah berjalan tidak mendapat masa coba kedua
    saat akhirnya memverifikasi email. Akun lama yang belum terverifikasi
    akan terkunci ke halaman verifikasi sesudah deploy gerbang ini, admin
@@ -402,7 +402,7 @@ OAuth client dan pemasangan kredensial ada di docs/login-google.md.
    audience, masa berlaku, nonce, email terverifikasi, dan at_hash
    bila ada. Access token tidak disimpan dan refresh token tidak
    diminta.
-2. Akun baru Google terverifikasi mulai trial 7 hari. Akun lama hanya
+2. Akun baru Google terverifikasi mulai trial gratis full 1 bulan (30 hari). Akun lama hanya
    ditautkan bila email sama persis. Penautan otomatis hanya Gmail dan
    Google Workspace dengan hd cocok. Email domain lain wajib masuk
    kata sandi dulu lalu menautkan dari halaman Akun, demi mencegah
@@ -775,7 +775,7 @@ docs/legal-terkunci-2026-12-27.md. Penguncian ini tidak menyatakan uji
 router fisik atau uji uang nyata lulus dan tidak membuka publik.
 Mailbox support@vandiza.com tetap wajib dibuktikan bisa menerima dan
 dipantau pada jam layanan sebelum tayang. Login Google menaikkan teks
-publik ke versi legal 2026.12.27.2. Versi itu dikunci Bagus
+publik ke versi legal 2026.12.27.2, lalu gratis full 1 bulan menaikkan ke versi legal 2026.12.27.3. Versi sebelumnya dikunci Bagus
 27 Desember 2026 pukul 17.06 WIB.
 
 ## Backup keluar server

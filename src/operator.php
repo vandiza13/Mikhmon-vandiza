@@ -954,7 +954,7 @@ function op_page_voucher(array $acc, PDO $db): void {
         if (!preg_match('/^[A-Za-z0-9_.\-]+$/', $server)) {
             flash('Nama server hotspot tidak valid.', 'err'); redirect('/app/voucher');
         }
-        $quota = subscription_active($acc) && strtotime($acc['sub_until']) > strtotime('+7 days') ? 50000 : 1000;
+        $quota = subscription_active($acc) && account_has_paid((int)$acc['id']) ? 50000 : 1000;
         $existingCount = (int)$db->query("SELECT COUNT(*) c FROM vouchers")->fetch()['c'];
         if ($existingCount + $qty > $quota) {
             flash('Kuota voucher akun ini ' . number_format($quota, 0, ',', '.') . '.', 'err');

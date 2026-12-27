@@ -1,8 +1,8 @@
 # Legal Mikhmon Terkunci
 
-Versi legal: 2026.12.27.2
-Dikunci Bagus: 27 Desember 2026 pukul 17.06 WIB
-Versi sebelumnya: 2026.12.27.1, dikunci 27 Desember 2026 pukul 15.44 WIB
+Versi legal: 2026.12.27.3
+Dikunci Bagus: 27 Desember 2026 pukul 22.36 WIB
+Versi sebelumnya: 2026.12.27.2, dikunci 27 Desember 2026 pukul 17.06 WIB
 
 Dokumen ini mencatat keputusan Bagus untuk mengunci teks pada
 `/panduan`, `/syarat-layanan`, `/privasi`, `/refund`, dan `/kontak`
@@ -12,7 +12,7 @@ menaikkan versi legal dan tanggal terakhir diperbarui.
 ## Fakta yang menjadi dasar teks
 
 1. Standar Rp10.000 per bulan dan Plus Remote Rp15.000 per bulan.
-2. Trial 7 hari mulai sesudah email terverifikasi.
+2. Trial gratis full 1 bulan (30 hari) mulai sesudah email terverifikasi. Akun trial lama yang belum pernah membayar diperpanjang sampai 30 hari sejak trial mulai.
 3. Satu akun mencakup satu router.
 4. Pembayaran memakai QRIS statis ShopeePay dengan kode unik
    Rp1 sampai Rp999 dan verifikasi manual terhadap riwayat merchant.
@@ -29,7 +29,7 @@ menaikkan versi legal dan tanggal terakhir diperbarui.
 ## Keputusan refund yang dikunci
 
 1. Pembayaran terverifikasi yang masa aktifnya sudah berjalan pada
-   dasarnya tidak dapat dikembalikan karena trial 7 hari tersedia
+   dasarnya tidak dapat dikembalikan karena trial gratis full 1 bulan (30 hari) tersedia
    untuk uji router, voucher, cetak, dan halaman login.
 2. Kelebihan bayar dua kali yang terbukti masuk dapat dikembalikan
    atau dipakai untuk perpanjangan berikutnya bila pelanggan setuju.
@@ -92,3 +92,14 @@ Versi 2026.12.27.2 dikunci Bagus pada 27 Desember 2026 pukul 17.06 WIB
 saat memerintahkan perapihan menyeluruh Mikhmon publik. Versi ini adalah
 teks legal yang tampil di publik dan selaras dengan login Google yang
 sudah aktif. Versi 2026.12.27.1 tetap catatan versi terkunci sebelumnya.
+
+## Perubahan gratis full 1 bulan, versi legal 2026.12.27.3
+
+Bagus memutuskan pada 27 Desember 2026 pukul 22.36 WIB gratis Mikhmon
+tidak hanya 7 hari, tetapi full 1 bulan. Satu bulan dihitung 30 hari,
+sama dengan hitungan satu bulan langganan berbayar. Akun baru mendapat
+30 hari sejak email terverifikasi. Akun trial yang sedang berjalan dan
+belum pernah membayar diperpanjang sampai 30 hari sejak trial mulai,
+termasuk yang trial 7 harinya baru berakhir. Akun yang sudah pernah
+membayar tidak diubah masa aktif berbayarnya. Versi legal publik naik
+ke 2026.12.27.3.

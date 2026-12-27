@@ -691,7 +691,7 @@ function google_resolve_identity(array $claims, ?array $linkIntent, string $ip):
         }
         if (mb_strlen($name) < 2) $name = 'Operator Mikhmon';
         if (mb_strlen($name) > 80) $name = mb_substr($name, 0, 80);
-        $trialUntil = date('Y-m-d', strtotime('+7 days'));
+        $trialUntil = trial_until_date();
         $db->prepare("INSERT INTO accounts(name,business,email,pass_hash,role,plan,sub_until,created_at,email_verified_at,status,trial_started_at,last_login_at,password_changed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")
             ->execute([$name, $name, $email,
                 password_hash(bin2hex(random_bytes(32)), PASSWORD_DEFAULT),

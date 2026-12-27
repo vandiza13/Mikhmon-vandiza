@@ -92,7 +92,7 @@ for route in ["/panduan", "/syarat-layanan", "/privasi", "/refund", "/kontak"]:
 for needle in [
     "Rp10.000",
     "Rp15.000",
-    "7 hari",
+    "full 1 bulan (30 hari)",
     "satu router",
     "kode unik Rp1 sampai Rp999",
     "Jangan dibulatkan, tiga digit terakhir adalah penanda order Anda",
@@ -101,7 +101,7 @@ for needle in [
     "pemeriksaan manual",
     "08.00 sampai 21.00 WIB",
     "support@vandiza.com",
-    "Versi legal 2026.12.27.2",
+    "Versi legal 2026.12.27.3",
     "mikhmon@vandiza.com",
     "nama penerima yang tampil pada order Anda",
 ]:
@@ -410,7 +410,7 @@ for needle in [
     "support@vandiza.com", "vandiza.com", "External",
     "openid", "email", "profile", "Secure Vault",
     "Jangan kirim client secret lewat chat",
-    "versi legal 2026.12.27.2",
+    "versi legal 2026.12.27.3",
 ]:
     check("dokumen login Google memuat " + needle, needle in google_doc)
 check("copy publik Google email sama dan data identitas",

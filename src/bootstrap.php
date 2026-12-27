@@ -7,6 +7,19 @@ function envv(string $k, string $d = ''): string {
     return $v === false || $v === '' ? $d : $v;
 }
 function app_env(): string { return envv('MIKHMON_ENV', 'production'); }
+function trial_free_days(): int { return 30; }
+function trial_until_date(?string $startedAt = null): string {
+    $start = $startedAt ? strtotime($startedAt) : time();
+    if ($start === false) $start = time();
+    return date('Y-m-d', strtotime('+' . trial_free_days() . ' days', strtotime(date('Y-m-d', $start))));
+}
+function account_has_paid(int $accountId): bool {
+    $st = central_db()->prepare("SELECT 1 FROM payment_orders WHERE account_id=? AND status='paid' LIMIT 1");
+    $st->execute([$accountId]);
+    $found = (bool)$st->fetch();
+    $st->closeCursor();
+    return $found;
+}
 function app_version(): string {
     $f = dirname(__DIR__) . '/VERSION';
     return is_file($f) ? trim((string)file_get_contents($f)) : '0.0.0';
@@ -241,6 +254,46 @@ function central_db(): PDO {
         }
         $pdo->prepare("INSERT INTO schema_migrations(version, applied_at) VALUES(?,?)")
             ->execute(['2026.12.27.1', $now]);
+    }
+
+    $migration = $pdo->prepare("SELECT version FROM schema_migrations WHERE version=?");
+    $migration->execute(['2026.12.27.2']);
+    $migrationRow = $migration->fetch();
+    $migration->closeCursor();
+    if (!$migrationRow) {
+        // Keputusan Bagus 27 Desember 2026 pukul 22.36 WIB: gratis full
+        // 1 bulan, bukan 7 hari. Akun trial yang belum pernah membayar
+        // diperpanjang sampai 30 hari sejak trial mulai, termasuk yang
+        // trial 7 harinya baru berakhir, supaya perlakuan adil. Akun yang
+        // sudah pernah membayar tidak diubah masa aktif berbayarnya.
+        $now = date('c');
+        $pdo->exec('BEGIN IMMEDIATE');
+        try {
+            $rows = $pdo->query("SELECT id, trial_started_at, sub_until FROM accounts
+                WHERE role='tenant' AND trial_started_at IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM payment_orders p
+                    WHERE p.account_id=accounts.id AND p.status='paid')")->fetchAll();
+            foreach ($rows as $row) {
+                $until = trial_until_date((string)$row['trial_started_at']);
+                if ((string)$row['sub_until'] >= $until) continue;
+                $days = (int)floor((strtotime($until) - strtotime((string)$row['sub_until'])) / 86400);
+                $pdo->prepare("UPDATE accounts SET sub_until=? WHERE id=?")
+                    ->execute([$until, (int)$row['id']]);
+                $pdo->prepare("INSERT INTO subscription_events(account_id,kind,days,until_date,note,actor_id,at) VALUES(?,?,?,?,?,?,?)")
+                    ->execute([(int)$row['id'], 'trial_1_bulan', $days, $until,
+                        'Gratis full 1 bulan keputusan Bagus 27 Desember 2026. Trial lama diperpanjang sampai 30 hari sejak trial mulai.',
+                        null, $now]);
+                $pdo->prepare("INSERT INTO audit_log(account_id,action,detail,at) VALUES(?,?,?,?)")
+                    ->execute([(int)$row['id'], 'trial_1_bulan',
+                        'sub_until ' . $row['sub_until'] . ' menjadi ' . $until, $now]);
+            }
+            $pdo->prepare("INSERT INTO schema_migrations(version, applied_at) VALUES(?,?)")
+                ->execute(['2026.12.27.2', $now]);
+            $pdo->exec('COMMIT');
+        } catch (Throwable $ex) {
+            try { $pdo->exec('ROLLBACK'); } catch (Throwable $ignored) {}
+            throw $ex;
+        }
     }
 
     ensure_admin_from_env($pdo);

@@ -9,7 +9,7 @@ declare(strict_types=1);
  *    Akun seperti itu hanya boleh membuka halaman verifikasi, halaman
  *    akun, dan bantuan. Trial penuh, router nyata, VPN, dan pembayaran
  *    baru terbuka sesudah email terverifikasi.
- * 2. Masa coba 7 hari mulai pada hari email terverifikasi, bukan hari
+ * 2. Masa coba gratis full 1 bulan (30 hari) mulai pada hari email terverifikasi, bukan hari
  *    pendaftaran, supaya pelanggan tidak kehilangan masa coba selagi
  *    menunggu email. Akun lama yang masa cobanya sudah pernah berjalan
  *    tidak mendapat masa coba kedua saat akhirnya memverifikasi email.
@@ -754,7 +754,7 @@ function mark_email_verified(PDO $db, array $account): bool {
     $now = date('c');
     $trialStarted = false;
     if (empty($account['trial_started_at'])) {
-        $trialUntil = date('Y-m-d', strtotime('+7 days'));
+        $trialUntil = trial_until_date();
         $until = max((string)$account['sub_until'], $trialUntil);
         $db->prepare("UPDATE accounts SET email_verified_at=?, trial_started_at=?, sub_until=? WHERE id=?")
             ->execute([$now, $now, $until, (int)$account['id']]);
@@ -785,7 +785,7 @@ function issue_email_verification(array $account, string $reason = 'daftar'): bo
     queue_email((string)$account['email'], 'Verifikasi email Mikhmon',
         "Halo {$account['name']},\n\n"
         . "Buka tautan ini lalu tekan tombol verifikasi untuk mengaktifkan akun Mikhmon Anda. "
-        . "Tautan berlaku 24 jam dan hanya bisa dipakai sekali. Masa coba gratis 7 hari mulai sesudah email terverifikasi.\n\n"
+        . "Tautan berlaku 24 jam dan hanya bisa dipakai sekali. Masa coba gratis full 1 bulan (30 hari) mulai sesudah email terverifikasi.\n\n"
         . "$link\n\n"
         . "Bila Anda tidak merasa mendaftar, abaikan email ini. Akun tidak bisa memakai trial, router, VPN, atau pembayaran sebelum email terverifikasi.\n\n"
         . "Vandiza Tech",
@@ -858,7 +858,7 @@ function consume_email_verification(string $token): array {
     return ['ok' => true, 'account_id' => (int)$account['id'],
         'trial_started' => $trialStarted,
         'message' => $trialStarted
-            ? 'Email terverifikasi. Masa coba gratis 7 hari Anda mulai hari ini.'
+            ? 'Email terverifikasi. Masa coba gratis full 1 bulan (30 hari) Anda mulai hari ini.'
             : 'Email terverifikasi.'];
 }
 

@@ -5,7 +5,7 @@ Setiap pelanggan mendaftar sendiri, mendapat akses sendiri, dan datanya
 disimpan pada database SQLite terpisah per pelanggan.
 
 Harga: Standar Rp10.000 per bulan dan Plus Remote Rp15.000 per bulan.
-Masa coba gratis 7 hari untuk satu router, mulai sesudah email
+Masa coba gratis full 1 bulan (30 hari) untuk satu router, mulai sesudah email
 pendaftaran terverifikasi.
 Alamat produksi yang disiapkan adalah https://mikhmon.vandiza.com dengan
 endpoint VPN vpn.mikhmon.vandiza.com. Host yang disiapkan adalah
@@ -21,7 +21,7 @@ Belum ada yang dideploy dari working tree ini.
    sandi, dan panel admin Vandiza. Akun yang emailnya belum terverifikasi
    hanya bisa membuka halaman verifikasi, akun, dan bantuan. Trial penuh,
    router nyata, VPN, dan pembayaran terkunci sampai email terverifikasi,
-   dan masa coba 7 hari mulai pada hari verifikasi. Token verifikasi
+   dan masa coba gratis full 1 bulan (30 hari) mulai pada hari verifikasi. Token verifikasi
    berlaku 24 jam dan token reset berlaku 30 menit, keduanya hanya
    disimpan sebagai hash, sekali pakai, dan tautannya memakai fragment
    URL agar tidak tercatat pada access log. Ganti atau reset kata sandi

@@ -11,12 +11,12 @@ function public_page(string $path): ?array {
         '/panduan' => ['Panduan Mulai', <<<'HTML'
 <section class="public-page">
 <h1>Panduan mulai Mikhmon</h1>
-<p class="lead">Masa coba gratis berjalan 7 hari sejak email Anda terverifikasi. Satu akun mencakup satu router. Pakai masa coba untuk membuktikan Mikhmon di jaringan Anda sendiri sebelum membayar.</p>
+<p class="lead">Masa coba gratis full 1 bulan (30 hari) berjalan sejak email Anda terverifikasi. Satu akun mencakup satu router. Pakai masa coba untuk membuktikan Mikhmon di jaringan Anda sendiri sebelum membayar.</p>
 <div class="card">
 <h2>Urutan yang aman</h2>
 <ol class="steps">
 <li><strong>Buat akun dengan email aktif atau Google.</strong> Pilih Standar Rp10.000 per bulan atau Plus Remote Rp15.000 per bulan. Paket bisa diganti saat perpanjang. Daftar Google memakai email Google terverifikasi dan masa coba langsung mulai.</li>
-<li><strong>Verifikasi email Anda.</strong> Bila daftar dengan email dan kata sandi, buka tautan verifikasi yang kami kirim, lalu tekan tombol verifikasi pada halaman yang terbuka. Tautan berlaku 24 jam dan hanya bisa dipakai sekali. Masa coba 7 hari mulai pada hari email terverifikasi, jadi waktu menunggu email tidak memotong masa coba Anda. Sebelum terverifikasi, trial, router nyata, VPN, dan pembayaran masih terkunci. Akun lama yang ingin memakai Google harus memakai email Google yang sama persis. Bila email akun Anda bukan Gmail atau Google Workspace, masuk dulu dengan kata sandi lalu tautkan Google dari halaman Akun.</li>
+<li><strong>Verifikasi email Anda.</strong> Bila daftar dengan email dan kata sandi, buka tautan verifikasi yang kami kirim, lalu tekan tombol verifikasi pada halaman yang terbuka. Tautan berlaku 24 jam dan hanya bisa dipakai sekali. Masa coba gratis full 1 bulan (30 hari) mulai pada hari email terverifikasi, jadi waktu menunggu email tidak memotong masa coba Anda. Sebelum terverifikasi, trial, router nyata, VPN, dan pembayaran masih terkunci. Akun lama yang ingin memakai Google harus memakai email Google yang sama persis. Bila email akun Anda bukan Gmail atau Google Workspace, masuk dulu dengan kata sandi lalu tautkan Google dari halaman Akun.</li>
 <li><strong>Coba mode simulasi dulu.</strong> Kenali menu profil, voucher, laporan, dan tema tanpa menyentuh router yang sedang dipakai pelanggan.</li>
 <li><strong>Siapkan router Anda.</strong> Simpan salinan konfigurasi router sebelum mengubah apa pun. Buat user API khusus untuk Mikhmon dan pertahankan port API yang sudah Anda pakai. Jangan membuka API router ke internet tanpa pembatasan sumber yang aman.</li>
 <li><strong>Tambahkan satu router lalu uji koneksi.</strong> Pastikan identitas router terbaca benar. Bila uji koneksi gagal, berhenti dulu dan periksa alamat, port, user API, dan jalur jaringan. Jangan membuat voucher dalam jumlah besar sebelum uji ini lulus.</li>
@@ -51,14 +51,14 @@ function public_page(string $path): ?array {
 <p>Buat order di menu Langganan. Total order adalah harga paket ditambah kode unik Rp1 sampai Rp999, contohnya Standar satu bulan menjadi Rp10.001 sampai Rp10.999. Pindai kode QRIS pada order Anda, periksa nama penerima yang tampil pada order Anda, lalu transfer persis total itu. Jangan dibulatkan, tiga digit terakhir adalah penanda order Anda. Order berlaku 24 jam. Sesudah membayar, wajib isi nama pembayar persis seperti pada aplikasi pembayaran Anda dan unggah bukti bayar di menu Langganan. Masa aktif bertambah sesudah pembayaran cocok dan disetujui admin.</p>
 <p>Bila nominal yang Anda transfer tidak sama dengan total order, pembayaran masuk pemeriksaan manual dan masa aktif belum bertambah. Jangan menambah kekurangan, jangan membayar lagi, dan jangan membuat pembayaran pengganti sebelum kami kabari hasil pemeriksaannya. Hal yang sama berlaku bila Anda terlanjur membayar dua kali atau membayar order yang sudah kedaluwarsa. Kirim nama pembayar, total persis tiap pembayaran, tanggal dan jam bayar, serta bukti tiap pembayaran melalui kontak bantuan agar riwayat penerimaan bisa diperiksa.</p>
 <p>Verifikasi pembayaran dan bantuan tersedia pukul 08.00 sampai 21.00 WIB. Order atau bukti yang masuk di luar jam itu diperiksa pada jam layanan berikutnya.</p>
-<p class="row"><a class="btn" href="/daftar">Coba gratis 7 hari</a> <a class="btn ghost" href="/kontak">Hubungi bantuan</a></p>
+<p class="row"><a class="btn" href="/daftar">Coba gratis full 1 bulan</a> <a class="btn ghost" href="/kontak">Hubungi bantuan</a></p>
 </div>
 </section>
 HTML],
         '/syarat-layanan' => ['Syarat Layanan', <<<'HTML'
 <section class="public-page">
 <h1>Syarat layanan Mikhmon</h1>
-<p class="muted">Versi legal 2026.12.27.2, terakhir diperbarui 27 Desember 2026. Layanan ini disediakan oleh Vandiza Tech melalui mikhmon.vandiza.com.</p>
+<p class="muted">Versi legal 2026.12.27.3, terakhir diperbarui 27 Desember 2026. Layanan ini disediakan oleh Vandiza Tech melalui mikhmon.vandiza.com.</p>
 <div class="card">
 <h2>Layanan dan akun</h2>
 <p>Mikhmon membantu operator hotspot mengelola satu router, profil user, voucher, user hotspot, tema voucher, tema login hotspot, dan laporan penjualan. Plus Remote menambah akses owner untuk membuka Winbox router Anda sendiri melalui VPN Remote.</p>
@@ -70,7 +70,7 @@ HTML],
 </div>
 <div class="card">
 <h2>Masa coba, harga, dan masa aktif</h2>
-<p>Akun baru mendapat masa coba gratis 7 hari yang mulai pada hari email terverifikasi. Masa coba ditujukan untuk pengguna baru dan penyalahgunaan masa coba dapat kami batasi.</p>
+<p>Akun baru mendapat masa coba gratis full 1 bulan (30 hari) yang mulai pada hari email terverifikasi. Masa coba ditujukan untuk pengguna baru dan penyalahgunaan masa coba dapat kami batasi.</p>
 <p>Standar berharga Rp10.000 per bulan. Plus Remote berharga Rp15.000 per bulan. Satu bulan yang dibeli menambah masa aktif 30 hari. Harga untuk periode berikutnya dapat berubah dan akan kami tampilkan sebelum Anda membuat order baru. Order yang sudah diterbitkan mengikuti nominal pada order itu.</p>
 <p>Bila masa aktif berakhir, akses aplikasi dikunci dan VPN dibekukan. Data Anda tidak langsung dihapus karena masa aktif berakhir. Anda tetap bisa masuk untuk membuat order perpanjang.</p>
 <p>Mengganti atau mereset kata sandi akan mengeluarkan semua sesi masuk lain pada akun Anda. Sesi yang sedang mengganti kata sandi dari halaman akun tetap masuk, sedangkan sesudah reset Anda masuk lagi dengan kata sandi baru.</p>
@@ -105,7 +105,7 @@ HTML],
         '/privasi' => ['Kebijakan Privasi', <<<'HTML'
 <section class="public-page">
 <h1>Kebijakan privasi Mikhmon</h1>
-<p class="muted">Versi legal 2026.12.27.2, terakhir diperbarui 27 Desember 2026. Kebijakan ini menjelaskan data yang diproses Vandiza Tech saat Anda memakai Mikhmon di mikhmon.vandiza.com.</p>
+<p class="muted">Versi legal 2026.12.27.3, terakhir diperbarui 27 Desember 2026. Kebijakan ini menjelaskan data yang diproses Vandiza Tech saat Anda memakai Mikhmon di mikhmon.vandiza.com.</p>
 <div class="card">
 <h2>Data yang kami proses</h2>
 <ul>
@@ -151,10 +151,10 @@ HTML],
         '/refund' => ['Pengembalian Dana', <<<'HTML'
 <section class="public-page">
 <h1>Pengembalian dana</h1>
-<p class="muted">Versi legal 2026.12.27.2, terakhir diperbarui 27 Desember 2026.</p>
+<p class="muted">Versi legal 2026.12.27.3, terakhir diperbarui 27 Desember 2026.</p>
 <div class="card">
 <h2>Uji dulu pada masa coba</h2>
-<p>Setiap akun baru mendapat masa coba gratis 7 hari yang mulai sesudah email terverifikasi. Gunakan masa itu untuk menguji router, voucher, cetak, dan halaman login di jaringan Anda sebelum membayar. Karena masa coba tersedia, pembayaran yang sudah terverifikasi dan masa aktifnya sudah berjalan pada dasarnya tidak dapat dikembalikan.</p>
+<p>Setiap akun baru mendapat masa coba gratis full 1 bulan (30 hari) yang mulai sesudah email terverifikasi. Gunakan masa itu untuk menguji router, voucher, cetak, dan halaman login di jaringan Anda sebelum membayar. Karena masa coba tersedia, pembayaran yang sudah terverifikasi dan masa aktifnya sudah berjalan pada dasarnya tidak dapat dikembalikan.</p>
 </div>
 <div class="card">
 <h2>Keadaan yang dapat kami kembalikan</h2>

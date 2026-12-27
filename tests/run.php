@@ -468,10 +468,10 @@ check('token verifikasi lama gugur sesudah kirim ulang',
     && consume_email_verification($verifToken)['ok'] === false);
 $verifHasil = consume_email_verification($verifTokenBaru);
 $belumSesudah = account_by_id_auth($belumId);
-check('verifikasi memulai trial 7 hari sejak hari verifikasi',
+check('verifikasi memulai trial gratis full 1 bulan sejak hari verifikasi',
     $verifHasil['ok'] && $verifHasil['trial_started']
     && !empty($belumSesudah['email_verified_at']) && !empty($belumSesudah['trial_started_at'])
-    && $belumSesudah['sub_until'] === date('Y-m-d', strtotime('+7 days')));
+    && $belumSesudah['sub_until'] === trial_until_date());
 check('token verifikasi tidak bisa dipakai dua kali',
     consume_email_verification($verifTokenBaru)['ok'] === false);
 $outboxVerif = $db->query("SELECT COUNT(*) c FROM email_outbox WHERE recipient='belum@test.local'
@@ -544,7 +544,7 @@ check('reset mengganti kata sandi, mencabut sesi lain, memverifikasi, dan memula
     $resetHasil['ok'] && password_verify('kata-sandi-baru-panjang', $resetSesudah['pass_hash'])
     && (int)$resetSesudah['session_version'] === $versiSebelumReset + 1
     && !empty($resetSesudah['email_verified_at']) && !empty($resetSesudah['trial_started_at'])
-    && $resetSesudah['sub_until'] === date('Y-m-d', strtotime('+7 days')));
+    && $resetSesudah['sub_until'] === trial_until_date());
 check('token reset tidak bisa dipakai dua kali',
     consume_password_reset($resetToken, 'kata-sandi-lain-panjang')['ok'] === false);
 $outboxReset = $db->query("SELECT COUNT(*) c FROM email_outbox WHERE recipient='reset-belum@test.local'
@@ -1166,12 +1166,12 @@ $claimsBaru = ['sub' => 'subject-google-baru', 'email' => 'baru.google@gmail.com
     'email_verified' => true, 'name' => 'Baru Google', 'hd' => ''];
 $hasilBaru = google_resolve_identity($claimsBaru, null, '203.0.113.20');
 $akunBaruGoogle = $hasilBaru['account'];
-check('akun baru Google terverifikasi dibuat dan trial 7 hari mulai',
+check('akun baru Google terverifikasi dibuat dan trial gratis full 1 bulan mulai',
     $hasilBaru['ok'] && $hasilBaru['action'] === 'daftar' && $hasilBaru['trial_started']
     && $akunBaruGoogle['plan'] === 'standar'
     && !empty($akunBaruGoogle['email_verified_at'])
     && !empty($akunBaruGoogle['trial_started_at'])
-    && $akunBaruGoogle['sub_until'] === date('Y-m-d', strtotime('+7 days'))
+    && $akunBaruGoogle['sub_until'] === trial_until_date()
     && google_identity_for_account((int)$akunBaruGoogle['id']) !== null);
 $hasilLoginLagi = google_resolve_identity(
     array_merge($claimsBaru, ['email' => 'baru.google.berubah@gmail.com']),

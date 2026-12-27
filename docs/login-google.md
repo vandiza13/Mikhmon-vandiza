@@ -19,7 +19,7 @@ dipasang. Publik mikhmon.vandiza.com belum dibuka oleh tahap ini.
    JWKS Google, issuer, audience, masa berlaku, nonce, email
    terverifikasi, dan at_hash bila claim itu ada.
 4. Akun baru dengan email Google terverifikasi dibuat sebagai tenant
-   Standar dan masa coba 7 hari langsung mulai.
+   Standar dan masa coba gratis full 1 bulan (30 hari) langsung mulai.
 5. Akun lama hanya ditautkan bila email Google sama persis dan
    terverifikasi. Penautan otomatis hanya untuk Gmail dan Google
    Workspace dengan claim hd yang cocok dengan domain email. Akun lama
@@ -129,7 +129,7 @@ secret sudah tersimpan aman:
    - reset kata sandi menghapus tautan Google lama.
 5. Periksa audit dan log tidak memuat authorization code, ID token,
    access token, client secret, atau subject polos.
-6. versi legal 2026.12.27.2 yang memuat data login Google sudah
+6. versi legal 2026.12.27.3 yang memuat data login Google sudah
    dikunci Bagus 27 Desember 2026 pukul 17.06 WIB. Versi legal
    2026.12.27.1 adalah versi terkunci sebelumnya.
 7. Publik tetap hanya dibuka sesudah gerbang lain yang masih terbuka

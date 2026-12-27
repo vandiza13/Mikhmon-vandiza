@@ -377,7 +377,7 @@ if ($path === '/' && in_array($method, ['GET','HEAD'], true)) {
         . '<p class="landing-kicker"><img src="/logo-mikhmon.png" alt="" width="28" height="28"> Mikhmon Online oleh Vandiza Tech</p>'
         . '<h1>Voucher hotspot beres dari HP, tanpa PC menyala terus</h1>'
         . '<p class="landing-lead">Buat voucher, atur profil dan user hotspot, cetak kartu, lalu baca laporan penjualan dari satu panel yang familiar untuk operator Mikhmon.</p>'
-        . '<p class="landing-actions"><a class="btn landing-cta" href="/daftar">Coba gratis 7 hari</a> <a class="btn ghost landing-cta" href="/panduan">Lihat cara mulai</a></p>'
+        . '<p class="landing-actions"><a class="btn landing-cta" href="/daftar">Coba gratis full 1 bulan</a> <a class="btn ghost landing-cta" href="/panduan">Lihat cara mulai</a></p>'
         . '<ul class="landing-points"><li>Satu router pada masa coba</li><li>Masuk dengan Google atau email</li><li>Tanpa kartu kredit</li></ul>'
         . '</div><div class="operator-panel" aria-label="Contoh tampilan panel operator">'
         . '<div class="operator-head"><span><img src="/logo-mikhmon.png" alt="" width="24" height="24"> Panel operator</span><span class="status-pill">Contoh tampilan</span></div>'
@@ -393,7 +393,7 @@ if ($path === '/' && in_array($method, ['GET','HEAD'], true)) {
         . '<article><h3>Data Anda terpisah</h3><p>Setiap pelanggan punya akses dan database sendiri. Pelanggan lain tidak bisa melihat router, voucher, dan laporan Anda.</p></article>'
         . '</div></section>'
         . '<section class="landing-section steps-section"><div class="section-head"><h2>Mulai dari satu router dulu</h2><p>Masa coba memang untuk membuktikan koneksi di jaringan Anda sendiri sebelum membayar.</p></div>'
-        . '<ol class="start-steps"><li><strong>Daftar akun</strong><span>Masuk dengan Google atau email, lalu verifikasi email untuk memulai masa coba 7 hari.</span></li>'
+        . '<ol class="start-steps"><li><strong>Daftar akun</strong><span>Masuk dengan Google atau email, lalu verifikasi email untuk memulai masa coba gratis full 1 bulan (30 hari).</span></li>'
         . '<li><strong>Hubungkan router</strong><span>Ikuti panduan, buat user API khusus, dan pertahankan port API yang sudah Anda pakai.</span></li>'
         . '<li><strong>Uji voucher nyata</strong><span>Buat profil dan voucher, lalu buktikan pelanggan bisa login dari jaringan Anda.</span></li></ol></section>'
         . '<section class="landing-section" id="harga"><div class="section-head"><h2>Harga sederhana per bulan</h2><p>Satu akun untuk satu router. Bayar lewat QRIS dengan total persis seperti pada order, jangan dibulatkan karena tiga digit terakhir adalah penanda order. Masa aktif bertambah sesudah pembayaran terverifikasi.</p></div>'
@@ -401,7 +401,7 @@ if ($path === '/' && in_array($method, ['GET','HEAD'], true)) {
         . '<article class="price-card featured"><p class="plan-name">Standar</p><div class="price">Rp10.000<span> per bulan</span></div><ul><li>Satu router</li><li>Voucher dan user hotspot</li><li>Profil, batch, dan tema voucher</li><li>Tema login hotspot</li><li>Laporan penjualan</li></ul><a class="btn landing-cta" href="/daftar">Coba Standar gratis</a></article>'
         . '<article class="price-card"><p class="plan-name">Plus Remote</p><div class="price">Rp15.000<span> per bulan</span></div><ul><li>Semua fitur Standar</li><li>Akses owner ke Winbox router sendiri</li><li>Melalui VPN Remote</li></ul><p class="honest-note">Jalur Plus Remote sudah disiapkan, tetapi belum terbukti pada router fisik. Buktikan dulu pada router Anda selama masa coba sebelum mengandalkannya.</p><a class="btn ghost landing-cta" href="/daftar">Coba Plus Remote</a></article>'
         . '</div></section>'
-        . '<section class="landing-close"><div><h2>Buktikan di router Anda sendiri</h2><p>Gratis 7 hari sesudah email terverifikasi. Bantuan dan verifikasi pembayaran pukul 08.00 sampai 21.00 WIB melalui support@vandiza.com.</p></div><a class="btn landing-cta" href="/daftar">Daftar dan mulai</a></section>';
+        . '<section class="landing-close"><div><h2>Buktikan di router Anda sendiri</h2><p>Gratis full 1 bulan sesudah email terverifikasi. Bantuan dan verifikasi pembayaran pukul 08.00 sampai 21.00 WIB melalui support@vandiza.com.</p></div><a class="btn landing-cta" href="/daftar">Daftar dan mulai</a></section>';
     layout('Mikhmon Online', $body, account());
     exit;
 }
@@ -521,7 +521,7 @@ if ($path === '/auth/google/callback') {
         session_regenerate_id(true);
         $_SESSION['csrf'] = bin2hex(random_bytes(24));
         flash($result['trial_started']
-            ? 'Akun Google sudah tertaut, email terverifikasi, dan masa coba 7 hari mulai berjalan.'
+            ? 'Akun Google sudah tertaut, email terverifikasi, dan masa coba gratis full 1 bulan (30 hari) mulai berjalan.'
             : 'Akun Google sudah tertaut. Anda bisa masuk dengan Google atau email dan kata sandi.');
         redirect($acc['role'] === 'admin' ? '/admin' : '/app/akun');
     }
@@ -551,9 +551,9 @@ if ($path === '/auth/google/callback') {
     }
     start_account_session($acc);
     if ($result['action'] === 'daftar') {
-        flash('Akun Mikhmon Anda sudah dibuat dan masa coba gratis 7 hari mulai berjalan. Selamat mencoba.');
+        flash('Akun Mikhmon Anda sudah dibuat dan masa coba gratis full 1 bulan (30 hari) mulai berjalan. Selamat mencoba.');
     } elseif ($result['trial_started']) {
-        flash('Email terverifikasi lewat Google dan masa coba gratis 7 hari mulai berjalan.');
+        flash('Email terverifikasi lewat Google dan masa coba gratis full 1 bulan (30 hari) mulai berjalan.');
     }
     redirect(account_email_verified($acc) ? '/app' : '/verifikasi-email');
 }
@@ -612,7 +612,7 @@ if ($path === '/daftar') {
         redirect('/verifikasi-email');
     }
     $body = '<div class="card form-narrow auth-card"><p class="auth-eyebrow">Mikhmon Online</p><h1>Buat akun operator</h1>'
-        . '<p class="muted auth-sub">Gratis 7 hari untuk satu router, tanpa kartu kredit. Standar Rp10.000 per bulan, Plus Remote Rp15.000 per bulan.</p>'
+        . '<p class="muted auth-sub">Gratis full 1 bulan untuk satu router, tanpa kartu kredit. Standar Rp10.000 per bulan, Plus Remote Rp15.000 per bulan.</p>'
         . google_button_form('Daftar dengan Google')
         . (google_login_enabled() ? '<p class="small muted auth-note">Email Google terverifikasi, masa coba langsung mulai.</p>' : '')
         . auth_divider()
@@ -698,7 +698,7 @@ if ($path === '/masuk') {
         . '<div class="field"><div class="label-row"><label for="masuk-password">Kata sandi</label><a href="/lupa-kata-sandi">Lupa kata sandi?</a></div>'
         . '<input id="masuk-password" name="password" type="password" required autocomplete="current-password" placeholder="Kata sandi Anda"></div>'
         . '<button class="btn auth-submit" type="submit">Masuk</button></form>'
-        . '<p class="auth-switch">Belum punya akun? <a href="/daftar">Daftar gratis 7 hari</a></p></div>';
+        . '<p class="auth-switch">Belum punya akun? <a href="/daftar">Daftar gratis full 1 bulan</a></p></div>';
     layout('Masuk', $body, account());
     exit;
 }
@@ -914,7 +914,7 @@ if ($path === '/verifikasi-email') {
     }
     $token = (string)($_GET['token'] ?? '');
     $body = '<div class="card form-narrow"><h1>Verifikasi email Anda</h1>'
-        . '<p class="muted">Masa coba gratis 7 hari mulai sesudah email terverifikasi. '
+        . '<p class="muted">Masa coba gratis full 1 bulan (30 hari) mulai sesudah email terverifikasi. '
         . 'Sebelum itu, trial penuh, router nyata, VPN, dan pembayaran masih terkunci agar akun tidak disalahgunakan.</p>'
         . ($sessionVerified
             ? '<p>Email sesi yang sedang masuk, <strong>' . e($acc['email']) . '</strong>, sudah terverifikasi. '
@@ -1620,7 +1620,7 @@ if (str_starts_with($path, '/app')) {
             $st = $db->prepare("SELECT * FROM profiles WHERE name=?"); $st->execute([$profileName]);
             $profile = $st->fetch();
             if (!$profile) { flash('Pilih profil dulu. Buat profil di menu Profil User.', 'err'); redirect('/app/voucher'); }
-            $quota = subscription_active($acc) && strtotime($acc['sub_until']) > strtotime('+7 days') ? 50000 : 1000;
+            $quota = subscription_active($acc) && account_has_paid((int)$acc['id']) ? 50000 : 1000;
             $existingCount = (int)$db->query("SELECT COUNT(*) c FROM vouchers")->fetch()['c'];
             if ($existingCount + $qty > $quota) {
                 flash('Kuota voucher akun ini ' . number_format($quota, 0, ',', '.') . '. Hapus voucher lama atau perpanjang langganan.', 'err');
@@ -2080,6 +2080,7 @@ if (str_starts_with($path, '/app')) {
             . '<div class="card"><h2>Standar</h2><div class="price">Rp10.000<span class="small muted"> per bulan</span></div><p class="muted">Satu router, voucher, user hotspot, laporan, semua tema.</p></div>'
             . '<div class="card"><h2>Plus Remote</h2><div class="price">Rp15.000<span class="small muted"> per bulan</span></div><p class="muted">Semua fitur Standar, VPN router dan remote Winbox terisolasi per pelanggan.</p></div>'
             . '</div>'
+            . '<div class="card"><h2>Masa gratis</h2><p class="muted">Akun baru mendapat gratis full 1 bulan (30 hari) sejak email terverifikasi. Tanggal akhir masa aktif Anda tampil di atas.</p></div>'
             . '<div class="card"><h2>Perpanjang atau ganti paket</h2><form method="post">' . csrf_field()
             . '<label>Paket</label><select name="plan"><option value="standar"' . ($acc['plan'] === 'standar' ? ' selected' : '') . '>Standar, Rp10.000 per bulan</option>'
             . '<option value="plus"' . ($acc['plan'] === 'plus' ? ' selected' : '') . '>Plus Remote, Rp15.000 per bulan</option></select>'

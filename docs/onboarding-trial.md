@@ -13,7 +13,7 @@ dengan halaman publik.
    Gmail atau Google Workspace wajib masuk kata sandi dulu lalu
    menautkan Google dari halaman Akun. Untuk daftar email, tautan
    verifikasi berlaku 24 jam
-   dan hanya bisa dipakai sekali. Masa coba gratis 7 hari untuk satu
+   dan hanya bisa dipakai sekali. Masa coba gratis full 1 bulan (30 hari) untuk satu
    router mulai pada hari email terverifikasi, bukan hari pendaftaran.
    Sebelum terverifikasi, pelanggan hanya bisa membuka halaman
    verifikasi, akun, dan bantuan. Trial penuh, router nyata, VPN, dan
