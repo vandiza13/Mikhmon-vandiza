@@ -16,7 +16,7 @@
   secret, atau subject polos. Fitur nonaktif aman selama kredensial
   Google kosong. Langkah Bagus membuat OAuth client ada di
   docs/login-google.md. Teks publik naik ke versi legal
-  2026.12.27.2 dan menunggu kunci Bagus sebelum fitur diaktifkan
+  2026.12.27.2, dikunci Bagus 27 Desember 2026 pukul 17.06 WIB
   untuk publik. Belum membuka publik.
 - Faktor kedua admin TOTP di aplikasi, keputusan Bagus 27 Desember
   2026. Mode MIKHMON_ADMIN_ACCESS_MODE=totp adalah mode normal, off

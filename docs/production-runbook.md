@@ -98,7 +98,7 @@ Semua butir ini wajib terbukti atau dikunci Bagus sebelum pengumuman publik.
     Web application, redirect URI persis
     https://mikhmon.vandiza.com/auth/google/callback terdaftar, client
     ID dan client secret tersimpan lewat jalur aman dan hanya terpasang
-    pada environment aplikasi, versi legal 2026.12.27.2 dikunci, dan
+    pada environment aplikasi, versi legal 2026.12.27.2 dikunci Bagus 27 Desember 2026 pukul 17.06 WIB, dan
     uji akun Google nyata lulus untuk akun baru, akun lama Gmail, akun
     lama email domain lain, email berbeda, admin TOTP, serta reset kata
     sandi. Selama kredensial kosong fitur nonaktif aman dan bukan
@@ -775,8 +775,8 @@ docs/legal-terkunci-2026-12-27.md. Penguncian ini tidak menyatakan uji
 router fisik atau uji uang nyata lulus dan tidak membuka publik.
 Mailbox support@vandiza.com tetap wajib dibuktikan bisa menerima dan
 dipantau pada jam layanan sebelum tayang. Login Google menaikkan teks
-publik ke versi legal 2026.12.27.2, versi itu belum dikunci dan wajib
-dikunci Bagus sebelum kredensial Google dipasang untuk publik.
+publik ke versi legal 2026.12.27.2. Versi itu dikunci Bagus
+27 Desember 2026 pukul 17.06 WIB.
 
 ## Backup keluar server
 

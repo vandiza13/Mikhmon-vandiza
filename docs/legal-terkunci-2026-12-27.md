@@ -1,7 +1,8 @@
 # Legal Mikhmon Terkunci
 
-Versi legal: 2026.12.27.1
-Dikunci Bagus: 27 Desember 2026 pukul 15.44 WIB
+Versi legal: 2026.12.27.2
+Dikunci Bagus: 27 Desember 2026 pukul 17.06 WIB
+Versi sebelumnya: 2026.12.27.1, dikunci 27 Desember 2026 pukul 15.44 WIB
 
 Dokumen ini mencatat keputusan Bagus untuk mengunci teks pada
 `/panduan`, `/syarat-layanan`, `/privasi`, `/refund`, dan `/kontak`
@@ -77,7 +78,7 @@ legal ini tidak menyatakan kedua uji itu lulus dan tidak membuka
 publik mikhmon.vandiza.com. Gerbang tayang lain di runbook tetap
 berlaku.
 
-## Perubahan login Google, versi legal 2026.12.27.2 belum dikunci
+## Perubahan login Google, versi legal 2026.12.27.2 dikunci
 
 Bagus memutuskan menambah login Google pada 27 Desember 2026 pukul
 16.28 WIB. Panduan, syarat layanan, privasi, dan refund pada kode
@@ -87,8 +88,7 @@ untuk email bukan Gmail atau Google Workspace, reset menghapus tautan
 Google lama, data penanda identitas Google yang disimpan, dan Google
 sebagai pihak proses masuk yang dipilih pelanggan.
 
-Versi 2026.12.27.2 belum dikunci Bagus. Fitur login Google tetap
-nonaktif selama client ID dan client secret kosong. Sebelum kredensial
-Google dipasang untuk publik, Bagus perlu mengunci versi legal
-2026.12.27.2 atau meminta perubahan teksnya. Versi 2026.12.27.1 di
-atas tetap catatan versi terkunci sebelumnya.
+Versi 2026.12.27.2 dikunci Bagus pada 27 Desember 2026 pukul 17.06 WIB
+saat memerintahkan perapihan menyeluruh Mikhmon publik. Versi ini adalah
+teks legal yang tampil di publik dan selaras dengan login Google yang
+sudah aktif. Versi 2026.12.27.1 tetap catatan versi terkunci sebelumnya.

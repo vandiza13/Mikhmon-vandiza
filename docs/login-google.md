@@ -129,9 +129,9 @@ secret sudah tersimpan aman:
    - reset kata sandi menghapus tautan Google lama.
 5. Periksa audit dan log tidak memuat authorization code, ID token,
    access token, client secret, atau subject polos.
-6. Kunci versi legal 2026.12.27.2 yang sudah memuat data login Google
-   sebelum fitur diaktifkan untuk publik. Versi legal 2026.12.27.1
-   tetap versi terkunci sebelumnya sampai Bagus mengunci versi baru.
+6. versi legal 2026.12.27.2 yang memuat data login Google sudah
+   dikunci Bagus 27 Desember 2026 pukul 17.06 WIB. Versi legal
+   2026.12.27.1 adalah versi terkunci sebelumnya.
 7. Publik tetap hanya dibuka sesudah gerbang lain yang masih terbuka
    selesai dan Bagus memberi perintah tayang.
 
