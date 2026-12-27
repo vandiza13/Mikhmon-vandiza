@@ -413,3 +413,64 @@ html[data-theme="dark"] .btn-google:hover{background:#1e1f20}
  .wrap .card form{max-width:none}
  .page-head h1{font-size:24px}
 }
+
+/* Landing Mikhmon, riset MikCloud dan RadiusNest 27 Des 2026 */
+.landing-hero{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(360px,.95fr);gap:44px;align-items:center;padding:54px 0 58px}
+.landing-kicker{display:flex;align-items:center;gap:9px;margin:0 0 20px;color:var(--accent2);font-weight:800;font-size:14px}
+.landing-kicker img{border-radius:8px}
+.landing-copy h1{font-size:52px;line-height:1.04;letter-spacing:-.04em;margin:0 0 20px;max-width:640px}
+.landing-lead{font-size:19px;line-height:1.55;color:var(--muted);max-width:600px;margin:0 0 26px}
+.landing-actions{display:flex;gap:10px;flex-wrap:wrap;margin:0 0 20px}
+.landing-cta{min-height:48px;padding:12px 20px;font-size:15.5px;border-radius:11px}
+.landing-points{display:flex;gap:18px;flex-wrap:wrap;list-style:none;padding:0;margin:0;color:var(--muted);font-size:14px;font-weight:650}
+.landing-points li:before{content:"✓";color:var(--good);font-weight:900;margin-right:6px}
+.operator-panel{background:var(--card);border:1px solid var(--border-strong);border-radius:20px;padding:20px;box-shadow:0 24px 60px rgba(22,35,46,.13)}
+.operator-head{display:flex;justify-content:space-between;align-items:center;gap:12px;padding-bottom:16px;border-bottom:1px solid var(--border);font-weight:850}
+.operator-head span:first-child{display:flex;align-items:center;gap:9px}
+.operator-head img{border-radius:7px}
+.status-pill{padding:5px 10px;border-radius:999px;background:var(--accent-soft);color:var(--accent2);font-size:12px;font-weight:800;white-space:nowrap}
+.operator-menu{display:grid;grid-template-columns:repeat(4,1fr);gap:7px;margin:16px 0}
+.operator-menu span{padding:9px 6px;border:1px solid var(--border);border-radius:10px;text-align:center;font-size:12.5px;font-weight:700;color:var(--muted);background:var(--bg)}
+.operator-menu span.active{background:var(--accent);border-color:var(--accent);color:#fff}
+.voucher-preview{display:flex;justify-content:space-between;align-items:center;gap:18px;padding:20px;border-radius:16px;background:linear-gradient(135deg,var(--accent2),var(--accent));color:#fff}
+.voucher-preview small,.voucher-preview strong,.voucher-preview span{display:block}
+.voucher-preview small{font-size:12px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;opacity:.88}
+.voucher-preview strong{font-size:25px;line-height:1.15;margin:5px 0}
+.voucher-preview span{opacity:.92}
+.voucher-code{flex:0 0 auto;padding:14px 16px;border:1.5px dashed rgba(255,255,255,.75);border-radius:12px;text-align:center;font-family:ui-monospace,Menlo,Consolas,monospace;font-weight:850;letter-spacing:.08em;line-height:1.35}
+.operator-rows{margin-top:8px}
+.operator-rows div{display:flex;justify-content:space-between;gap:18px;padding:13px 2px;border-bottom:1px solid var(--border)}
+.operator-rows div:last-child{border-bottom:0;padding-bottom:2px}
+.operator-rows span{color:var(--muted)}
+.operator-rows strong{text-align:right}
+.landing-section{padding:46px 0;border-top:1px solid var(--border)}
+.section-head{max-width:720px;margin-bottom:26px}
+.section-head h2{font-size:32px;line-height:1.15;letter-spacing:-.03em;margin:0 0 10px}
+.section-head p{font-size:16.5px;color:var(--muted);margin:0}
+.work-grid{display:grid;grid-template-columns:repeat(4,1fr);border:1px solid var(--border);border-radius:18px;overflow:hidden;background:var(--card)}
+.work-grid article{padding:24px;border-right:1px solid var(--border)}
+.work-grid article:last-child{border-right:0}
+.work-grid h3{font-size:17px;margin:0 0 9px}
+.work-grid p{color:var(--muted);margin:0;line-height:1.55}
+.start-steps{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;list-style:none;counter-reset:start;padding:0;margin:0}
+.start-steps li{counter-increment:start;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:22px}
+.start-steps li:before{content:counter(start);display:grid;place-items:center;width:34px;height:34px;margin-bottom:16px;border-radius:50%;background:var(--accent-soft);color:var(--accent2);font-weight:900}
+.start-steps strong,.start-steps span{display:block}
+.start-steps strong{font-size:17px;margin-bottom:7px}
+.start-steps span{color:var(--muted);line-height:1.55}
+.pricing-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;max-width:900px}
+.price-card{background:var(--card);border:1px solid var(--border);border-radius:18px;padding:28px;display:flex;flex-direction:column}
+.price-card.featured{border:2px solid var(--accent);box-shadow:0 16px 42px rgba(8,126,164,.14)}
+.plan-name{margin:0 0 8px;color:var(--accent2);font-weight:900;font-size:15px}
+.price-card .price{font-size:40px;letter-spacing:-.035em;margin-bottom:18px}
+.price-card .price span{font-size:15px;font-weight:650;color:var(--muted);letter-spacing:0}
+.price-card ul{list-style:none;padding:0;margin:0 0 24px;display:grid;gap:10px}
+.price-card li:before{content:"✓";color:var(--good);font-weight:900;margin-right:8px}
+.price-card .btn{margin-top:auto;align-self:flex-start}
+.honest-note{padding:13px 14px;border-radius:12px;background:var(--warn-soft);color:var(--text);line-height:1.5;margin:0 0 22px}
+.landing-close{display:flex;justify-content:space-between;align-items:center;gap:28px;margin:8px 0 10px;padding:34px;border-radius:20px;background:#102a38;color:#fff}
+.landing-close h2{font-size:30px;letter-spacing:-.025em;margin:0 0 9px}
+.landing-close p{color:#c7d8e2;margin:0;max-width:680px;line-height:1.55}
+.landing-close .btn{flex:0 0 auto;background:#fff;color:#0b5f7d}
+@media(max-width:980px){.landing-hero{grid-template-columns:1fr;gap:34px;padding-top:38px}.landing-copy h1{font-size:44px}.work-grid{grid-template-columns:repeat(2,1fr)}.work-grid article:nth-child(2){border-right:0}.work-grid article:nth-child(-n+2){border-bottom:1px solid var(--border)}}
+@media(max-width:700px){.landing-hero{padding:30px 0 42px;gap:28px}.landing-copy h1{font-size:36px}.landing-lead{font-size:17px}.landing-actions .btn{flex:1}.landing-points{display:grid;gap:8px}.operator-panel{padding:16px;border-radius:17px}.operator-menu{grid-template-columns:repeat(2,1fr)}.voucher-preview{align-items:flex-start;padding:17px}.voucher-preview strong{font-size:21px}.voucher-code{padding:11px}.operator-rows div{display:block}.operator-rows strong{display:block;text-align:left;margin-top:2px}.landing-section{padding:36px 0}.section-head h2{font-size:27px}.work-grid,.start-steps,.pricing-grid{grid-template-columns:1fr}.work-grid article{border-right:0;border-bottom:1px solid var(--border)}.work-grid article:last-child{border-bottom:0}.price-card{padding:22px}.price-card .btn{align-self:stretch}.landing-close{display:block;padding:26px}.landing-close h2{font-size:26px}.landing-close .btn{width:100%;margin-top:20px}}
