@@ -302,7 +302,7 @@ function layout(string $title, string $body, ?array $acc = null, string $active 
         . '<meta name="theme-color" content="#087ea4">'
         . '<link rel="stylesheet" href="/assets/app.css?v=' . e(app_version()) . '">'
         . '<script src="/assets/app.js?v=' . e(app_version()) . '"></script></head><body>'
-        . '<header class="topbar"><a class="brand" href="/"><span class="brand-mark" aria-hidden="true">M</span>'
+        . '<header class="topbar"><a class="brand" href="/"><img class="brand-logo" src="/logo-mikhmon.png" alt="" width="38" height="38">'
         . '<span class="brand-text">MIKHMON<small>Online untuk operator hotspot</small></span></a>'
         . '<div class="spacer"></div>' . $authLinks . '</header>'
         . $main . $footer . '</body></html>';
@@ -1314,7 +1314,7 @@ if ($path === '/admin' || $path === '/admin/pelanggan') {
             . 'lalu masuk lagi untuk aktivasi TOTP. Selama mode off, jaga kata sandi admin di password manager '
             . 'dan jangan pakai ulang di layanan lain.</div>';
     }
-    $body = '<h1>Panel Admin Vandiza</h1><p class="muted">Kelola pelanggan, pembayaran, dan VPN tenant Mikhmon Online.</p>'
+    $body = '<div class="page-head"><div><h1>Panel Admin Vandiza</h1><p class="muted">Kelola pelanggan, pembayaran, dan VPN tenant Mikhmon Online.</p></div></div>'
         . admin_step_up_section($acc)
         . $totpSection
         . google_link_section($acc, true)
@@ -1337,7 +1337,7 @@ if ($path === '/admin' || $path === '/admin/pelanggan') {
         . '<label class="row"><input type="checkbox" name="god_confirm" value="1" required> '
         . 'Saya Bagus, sudah memeriksa kunci baru ini milik saya, dan setuju kunci god lama diganti.</label>'
         . '<p><button class="btn" name="action" value="vpn_god">Rotasi god</button></p></form></div>'
-        . '<div class="card"><h2>VPN tenant</h2><table><tr><th>Pelanggan</th><th>Status dan alamat</th><th>Aksi</th></tr>' . $vpnRows . '</table></div>';
+        . '<div class="card"><h2>VPN tenant</h2><div class="table-wrap"><table><tr><th>Pelanggan</th><th>Status dan alamat</th><th>Aksi</th></tr>' . $vpnRows . '</table></div></div>';
     layout('Panel Admin', $body, $acc);
     exit;
 }
