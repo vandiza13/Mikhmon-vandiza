@@ -67,7 +67,7 @@ Salin contoh konfigurasi lalu isi nilai asli pada berkas .env di folder
 proyek Mikhmon yang terisolasi di Vandiza-server-02. Jangan pernah
 membagikan atau mengunggah berkas .env berisi nilai
 asli. Contoh .env sudah memakai mikhmon.vandiza.com,
-vpn.mikhmon.vandiza.com, dan image tag 0.14.2.
+vpn.mikhmon.vandiza.com, dan image tag 0.14.3.
 
     cp .env.example .env
     chmod 600 .env

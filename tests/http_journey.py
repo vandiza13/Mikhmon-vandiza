@@ -182,13 +182,13 @@ status, url, html = request('/app/remote', {
     'csrf': csrf(html), 'action': 'buat_router', 'routeros': '7', 'api_port': '1011'
 })
 # Script router memuat kunci privat, jadi tidak tampil hanya dari sesi
-# login. Halaman sesudah buat router hanya menawarkan formulir kata
-# sandi segar dan peringatan reset menghapus tautan Google.
+# login. Akun email kata sandi hanya ditawarkan formulir kata sandi
+# segar, akun Google tanpa kata sandi memakai verifikasi Google segar.
 check('VPN router aktif tanpa script sebelum kata sandi segar',
       'VPN router aktif' in html and '10.77.' in html
       and 'name="reveal_password"' in html
       and 'vandiza-mikhmon' not in html
-      and 'reset kata sandi menghapus tautan Google' in html)
+      and 'kata sandi akun wajib diisi ulang' in html)
 status, url, html = request('/app/remote', {
     'csrf': csrf(html), 'action': 'lihat_script',
     'reveal_password': 'kata-sandi-salah-123'
@@ -292,7 +292,7 @@ status, url, html = request('/app/akun', {
     'new_password': 'kata-sandi-ganti-123', 'new_password_confirm': 'kata-sandi-ganti-123'
 })
 check('ganti kata sandi sesi utama tetap masuk',
-      'semua sesi masuk lain sudah dikeluarkan' in html)
+      'Semua sesi masuk lain sudah dikeluarkan' in html)
 opener = opener2
 status, url2, html2 = request('/app')
 check('sesi lain dikeluarkan sesudah ganti kata sandi', url2.endswith('/masuk'))

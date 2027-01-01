@@ -1379,6 +1379,61 @@ check('login Google berikutnya memakai subject dan email akun tidak berubah diam
     && google_identity_for_account((int)$akunBaruGoogle['id'])['email_snapshot']
         === 'baru.google.berubah@gmail.com');
 
+// Regresi akun Google tanpa kata sandi: UI tidak boleh meminta kata
+// sandi yang tidak pernah dibuat pemilik. Buat sandi lewat tautan
+// email khusus mempertahankan tautan Google, beda dari reset publik.
+$akunGoogleSegar = account_by_id_auth((int)$akunBaruGoogle['id']);
+check('akun daftar Google ditandai belum punya kata sandi Mikhmon',
+    !account_password_is_set($akunGoogleSegar)
+    && !account_password_fresh_confirm($akunGoogleSegar, 'apa-pun-123456', 'uji_google'));
+check('verifikasi Google segar wajib subject sama dan auth_time segar',
+    google_reauth_fresh_matches($akunGoogleSegar,
+        array_merge($claimsBaru, ['auth_time' => time()]))
+    && !google_reauth_fresh_matches($akunGoogleSegar,
+        array_merge($claimsBaru, ['auth_time' => time() - 3600]))
+    && !google_reauth_fresh_matches($akunGoogleSegar,
+        array_merge($claimsBaru, ['sub' => 'subject-lain', 'auth_time' => time()]))
+    && !google_reauth_fresh_matches($akunGoogleSegar, $claimsBaru));
+check('tautan buat sandi akun Google diterbitkan ke email akun',
+    issue_password_setup($akunGoogleSegar));
+$tokenBuatSandi = token_dari_outbox($db, 'baru.google@gmail.com', 'password_setup');
+$hasilBuatSandi = consume_password_setup($tokenBuatSandi, 'kata-sandi-google-123');
+$akunGoogleBersandi = account_by_id_auth((int)$akunBaruGoogle['id']);
+check('buat sandi lewat tautan email mempertahankan tautan Google',
+    $hasilBuatSandi['ok'] && account_password_is_set($akunGoogleBersandi)
+    && password_verify('kata-sandi-google-123', $akunGoogleBersandi['pass_hash'])
+    && google_identity_for_account((int)$akunBaruGoogle['id']) !== null
+    && !consume_password_setup($tokenBuatSandi, 'kata-sandi-lain-123')['ok']
+    && !issue_password_setup($akunGoogleBersandi));
+$claimsGoogleKedua = ['sub' => 'subject-google-kedua',
+    'email' => 'kedua.google@gmail.com', 'email_verified' => true,
+    'name' => 'Kedua Google', 'hd' => ''];
+$akunGoogleKedua = google_resolve_identity($claimsGoogleKedua, null, '203.0.113.26')['account'];
+$versiGoogleKedua = set_first_password_after_google_reauth(
+    (int)$akunGoogleKedua['id'], 'kata-sandi-kedua-123',
+    (int)$akunGoogleKedua['session_version']);
+$akunGoogleKeduaSegar = account_by_id_auth((int)$akunGoogleKedua['id']);
+check('buat sandi sesudah verifikasi Google segar mempertahankan tautan Google',
+    $versiGoogleKedua === (int)$akunGoogleKedua['session_version'] + 1
+    && account_password_is_set($akunGoogleKeduaSegar)
+    && google_identity_for_account((int)$akunGoogleKedua['id']) !== null
+    && set_first_password_after_google_reauth((int)$akunGoogleKedua['id'],
+        'kata-sandi-lagi-123', $versiGoogleKedua) === 0);
+$urlReauthUji = google_oauth_begin_session(null, [
+    'account_id' => (int)$akunGoogleKedua['id'],
+    'session_version' => $versiGoogleKedua,
+    'purpose' => 'reveal_script',
+    'email' => 'kedua.google@gmail.com',
+]);
+parse_str((string)parse_url($urlReauthUji, PHP_URL_QUERY), $queryReauthUji);
+$oauthReauthUji = google_oauth_consume_session((string)$queryReauthUji['state']);
+check('OAuth verifikasi ulang meminta login segar dan intent sekali pakai',
+    ($queryReauthUji['prompt'] ?? '') === 'login'
+    && ($queryReauthUji['max_age'] ?? '') === '0'
+    && $oauthReauthUji['ok']
+    && ($oauthReauthUji['reauth_intent']['purpose'] ?? '') === 'reveal_script'
+    && !google_oauth_consume_session((string)$queryReauthUji['state'])['ok']);
+
 // Akun lama Gmail belum terverifikasi ditautkan dan trial mulai.
 $lamaGmailId = buat_tenant_belum_verifikasi($db, 'lama.google@gmail.com');
 $hasilLamaGmail = google_resolve_identity(

@@ -177,9 +177,13 @@ function admin_step_up_confirm(array $admin, string $password): bool {
  * reveal itu sendiri. Kegagalan diaudit tanpa kata sandi, keberhasilan
  * diaudit pemanggil per jenis reveal agar jejaknya spesifik.
  */
+function account_password_is_set(array $account): bool {
+    return (int)($account['password_is_set'] ?? 1) === 1;
+}
 function account_password_fresh_confirm(array $account, string $password,
         string $purpose): bool {
     $ok = ($account['status'] ?? 'active') === 'active'
+        && account_password_is_set($account)
         && $password !== ''
         && password_verify($password, (string)($account['pass_hash'] ?? ''));
     if (!$ok) {
@@ -849,6 +853,8 @@ function mark_email_verified(PDO $db, array $account,
             PASSWORD_DEFAULT);
         $sets[] = 'password_changed_at=?';
         $params[] = $now;
+        $sets[] = 'password_is_set=?';
+        $params[] = ($newPassword !== null && $newPassword !== '') ? 1 : 0;
         $sets[] = 'session_version=session_version+1';
     }
     $params[] = (int)$account['id'];
@@ -1041,10 +1047,11 @@ function issue_password_reset(array $account, bool $byAdmin = false): bool {
     $db->prepare("UPDATE password_resets SET used_at=? WHERE account_id=? AND used_at IS NULL")
         ->execute([time(), (int)$account['id']]);
     scrub_pending_sensitive_email((string)$account['email'], 'password_reset');
+    scrub_pending_sensitive_email((string)$account['email'], 'password_setup');
     $token = bin2hex(random_bytes(32));
     $expiresAt = time() + password_reset_ttl_seconds();
-    $db->prepare("INSERT INTO password_resets(account_id,token_hash,expires_at,created_at) VALUES(?,?,?,?)")
-        ->execute([(int)$account['id'], hash('sha256', $token), $expiresAt, date('c')]);
+    $db->prepare("INSERT INTO password_resets(account_id,token_hash,expires_at,created_at,purpose) VALUES(?,?,?,?,?)")
+        ->execute([(int)$account['id'], hash('sha256', $token), $expiresAt, date('c'), 'reset']);
     $link = $baseUrl . '/reset-kata-sandi#token=' . $token;
     $intro = $byAdmin
         ? 'Admin Vandiza Tech mengirim tautan ini untuk membuat kata sandi baru.'
@@ -1089,7 +1096,7 @@ function consume_password_reset(string $token, string $newPassword): array {
     $db->exec('BEGIN IMMEDIATE');
     try {
         $st = $db->prepare("SELECT * FROM password_resets
-            WHERE token_hash=? AND used_at IS NULL AND expires_at>?");
+            WHERE token_hash=? AND purpose='reset' AND used_at IS NULL AND expires_at>?");
         $st->execute([hash('sha256', $token), time()]);
         $row = $st->fetch();
         if (!$row) {
@@ -1103,7 +1110,7 @@ function consume_password_reset(string $token, string $newPassword): array {
             $db->exec('ROLLBACK');
             return ['ok' => false, 'message' => 'Tautan reset tidak berlaku atau sudah dipakai. Minta tautan baru.'];
         }
-        $db->prepare("UPDATE accounts SET pass_hash=?, password_changed_at=?,
+        $db->prepare("UPDATE accounts SET pass_hash=?, password_changed_at=?, password_is_set=1,
                 session_version=session_version+1 WHERE id=?")
             ->execute([password_hash($newPassword, PASSWORD_DEFAULT), date('c'), (int)$account['id']]);
         $db->prepare("UPDATE password_resets SET used_at=? WHERE account_id=? AND used_at IS NULL")
@@ -1143,7 +1150,7 @@ function change_account_password(int $accountId, string $newPassword): int {
     $db = central_db();
     $db->exec('BEGIN IMMEDIATE');
     try {
-        $db->prepare("UPDATE accounts SET pass_hash=?, password_changed_at=?,
+        $db->prepare("UPDATE accounts SET pass_hash=?, password_changed_at=?, password_is_set=1,
                 session_version=session_version+1 WHERE id=?")
             ->execute([password_hash($newPassword, PASSWORD_DEFAULT), date('c'), $accountId]);
         $db->prepare("UPDATE password_resets SET used_at=? WHERE account_id=? AND used_at IS NULL")
@@ -1156,7 +1163,139 @@ function change_account_password(int $accountId, string $newPassword): int {
         try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
         throw $ex;
     }
-    if ($row) scrub_pending_sensitive_email((string)$row['email'], 'password_reset');
+    if ($row) {
+        scrub_pending_sensitive_email((string)$row['email'], 'password_reset');
+        scrub_pending_sensitive_email((string)$row['email'], 'password_setup');
+    }
     audit($accountId, 'password_change', 'sesi_lain_dicabut');
+    return (int)($row['session_version'] ?? 0);
+}
+
+
+/**
+ * Tautan buat kata sandi untuk akun terverifikasi yang belum punya
+ * kata sandi Mikhmon, contoh daftar Google. Ini bukan reset pemulihan:
+ * token hanya diterbitkan dari sesi akun yang sedang masuk, dikirim ke
+ * email akun, sekali pakai 30 menit, dan tautan Google dipertahankan.
+ * Reset publik tetap jalur pemulihan pemilik kotak masuk dan tetap
+ * menghapus tautan Google lama.
+ */
+function issue_password_setup(array $account): bool {
+    if (($account['role'] ?? '') !== 'tenant'
+        || ($account['status'] ?? 'active') !== 'active'
+        || !account_email_verified($account)
+        || account_password_is_set($account)) {
+        return false;
+    }
+    $baseUrl = public_base_url();
+    $db = central_db();
+    $db->prepare("UPDATE password_resets SET used_at=? WHERE account_id=? AND used_at IS NULL")
+        ->execute([time(), (int)$account['id']]);
+    scrub_pending_sensitive_email((string)$account['email'], 'password_reset');
+    scrub_pending_sensitive_email((string)$account['email'], 'password_setup');
+    $token = bin2hex(random_bytes(32));
+    $expiresAt = time() + password_reset_ttl_seconds();
+    $db->prepare("INSERT INTO password_resets(account_id,token_hash,expires_at,created_at,purpose) VALUES(?,?,?,?,?)")
+        ->execute([(int)$account['id'], hash('sha256', $token), $expiresAt, date('c'), 'buat_sandi']);
+    $link = $baseUrl . '/buat-kata-sandi#token=' . $token;
+    queue_email((string)$account['email'], 'Buat kata sandi Mikhmon',
+        "Halo {$account['name']},\n\n"
+        . "Buka tautan ini untuk membuat kata sandi Mikhmon Anda. Tautan berlaku 30 menit dan hanya bisa dipakai sekali. "
+        . "Login Google Anda tetap tertaut. Sesudah kata sandi dibuat, semua sesi masuk lain akan dikeluarkan.\n\n"
+        . "$link\n\n"
+        . "Bila Anda tidak meminta tautan ini, abaikan email ini.\n\nVandiza Tech",
+        'password_setup', $expiresAt);
+    audit((int)$account['id'], 'password_setup_request', 'tautan_email');
+    return true;
+}
+
+function consume_password_setup(string $token, string $newPassword): array {
+    $token = trim($token);
+    if (!preg_match('/^[a-f0-9]{64}$/', $token) || mb_strlen($newPassword) < 10) {
+        return ['ok' => false, 'message' => 'Tautan buat kata sandi tidak berlaku atau sudah dipakai. Minta tautan baru dari halaman Akun.'];
+    }
+    $db = central_db();
+    $db->exec('BEGIN IMMEDIATE');
+    try {
+        $st = $db->prepare("SELECT * FROM password_resets
+            WHERE token_hash=? AND purpose='buat_sandi' AND used_at IS NULL AND expires_at>?");
+        $st->execute([hash('sha256', $token), time()]);
+        $row = $st->fetch();
+        if (!$row) {
+            $db->exec('ROLLBACK');
+            return ['ok' => false, 'message' => 'Tautan buat kata sandi tidak berlaku atau sudah dipakai. Minta tautan baru dari halaman Akun.'];
+        }
+        $st = $db->prepare("SELECT * FROM accounts WHERE id=?");
+        $st->execute([(int)$row['account_id']]);
+        $account = $st->fetch();
+        if (!$account || ($account['role'] ?? '') !== 'tenant'
+            || ($account['status'] ?? 'active') !== 'active'
+            || empty($account['email_verified_at'])
+            || account_password_is_set($account)) {
+            $db->exec('ROLLBACK');
+            return ['ok' => false, 'message' => 'Tautan buat kata sandi tidak berlaku atau sudah dipakai. Minta tautan baru dari halaman Akun.'];
+        }
+        $db->prepare("UPDATE accounts SET pass_hash=?, password_changed_at=?, password_is_set=1,
+                session_version=session_version+1 WHERE id=? AND password_is_set=0")
+            ->execute([password_hash($newPassword, PASSWORD_DEFAULT), date('c'), (int)$account['id']]);
+        $db->prepare("UPDATE password_resets SET used_at=? WHERE account_id=? AND used_at IS NULL")
+            ->execute([time(), (int)$account['id']]);
+        $db->exec('COMMIT');
+    } catch (Throwable $ex) {
+        try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
+        throw $ex;
+    }
+    scrub_pending_sensitive_email((string)$account['email'], 'password_setup');
+    scrub_pending_sensitive_email((string)$account['email'], 'password_reset');
+    audit((int)$account['id'], 'password_setup_done',
+        'tautan_email sesi_lain_dicabut tautan_google_diperahankan');
+    return ['ok' => true, 'account_id' => (int)$account['id'],
+        'message' => 'Kata sandi Mikhmon sudah dibuat dan login Google tetap tertaut. Semua sesi lain dikeluarkan. Silakan masuk lagi.'];
+}
+
+/**
+ * Buat kata sandi pertama sesudah verifikasi Google segar. Pemanggil
+ * wajib membuktikan subject Google yang sama dan auth_time segar lebih
+ * dulu, fungsi ini memeriksa ulang keadaan akun dalam transaksi agar
+ * hibah segar tidak bisa dipakai sesudah sesi atau kata sandi berubah.
+ * Mengembalikan session_version baru, atau 0 bila ditolak.
+ */
+function set_first_password_after_google_reauth(int $accountId, string $newPassword,
+        int $expectedSessionVersion): int {
+    if (mb_strlen($newPassword) < 10) return 0;
+    $db = central_db();
+    $db->exec('BEGIN IMMEDIATE');
+    try {
+        $st = $db->prepare("SELECT * FROM accounts WHERE id=?");
+        $st->execute([$accountId]);
+        $account = $st->fetch();
+        if (!$account || ($account['role'] ?? '') !== 'tenant'
+            || ($account['status'] ?? 'active') !== 'active'
+            || empty($account['email_verified_at'])
+            || account_password_is_set($account)
+            || (int)($account['session_version'] ?? 1) !== $expectedSessionVersion) {
+            $db->exec('ROLLBACK');
+            return 0;
+        }
+        $db->prepare("UPDATE accounts SET pass_hash=?, password_changed_at=?, password_is_set=1,
+                session_version=session_version+1 WHERE id=? AND password_is_set=0 AND session_version=?")
+            ->execute([password_hash($newPassword, PASSWORD_DEFAULT), date('c'),
+                $accountId, $expectedSessionVersion]);
+        $db->prepare("UPDATE password_resets SET used_at=? WHERE account_id=? AND used_at IS NULL")
+            ->execute([time(), $accountId]);
+        $st = $db->prepare("SELECT session_version, email FROM accounts WHERE id=?");
+        $st->execute([$accountId]);
+        $row = $st->fetch();
+        $db->exec('COMMIT');
+    } catch (Throwable $ex) {
+        try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
+        throw $ex;
+    }
+    if ($row) {
+        scrub_pending_sensitive_email((string)$row['email'], 'password_setup');
+        scrub_pending_sensitive_email((string)$row['email'], 'password_reset');
+    }
+    audit($accountId, 'password_setup_done',
+        'google_segar sesi_lain_dicabut tautan_google_diperahankan');
     return (int)($row['session_version'] ?? 0);
 }

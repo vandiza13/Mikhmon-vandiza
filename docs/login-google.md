@@ -132,7 +132,13 @@ secret sudah tersimpan aman:
    - email Google berbeda ditolak saat penautan,
    - admin Google berhenti di verifikasi TOTP dan panel belum
      terbuka sebelum kode TOTP benar,
-   - reset kata sandi menghapus tautan Google lama.
+   - reset kata sandi menghapus tautan Google lama,
+   - akun Google tanpa kata sandi membuat kata sandi dari halaman
+     Akun lewat verifikasi Google segar atau tautan email buat sandi,
+     tautan Google tetap ada,
+   - reveal script router dan konfigurasi owner untuk akun Google
+     tanpa kata sandi memakai verifikasi Google segar sekali pakai,
+     subject lain dan auth_time lama ditolak.
 5. Periksa audit dan log tidak memuat authorization code, ID token,
    access token, client secret, atau subject polos.
 6. versi legal 2026.12.27.3 yang memuat data login Google sudah

@@ -50,7 +50,11 @@ function redirect(string $to): never { header('Location: ' . $to); exit; }
 function clear_account_session_keys(): void {
     unset($_SESSION['account_id'], $_SESSION['session_version'],
         $_SESSION['admin_step_up_account'], $_SESSION['admin_step_up_version'],
-        $_SESSION['admin_step_up_until'], $_SESSION['auth_at']);
+        $_SESSION['admin_step_up_until'], $_SESSION['auth_at'],
+        $_SESSION['google_reauth_grant_purpose'],
+        $_SESSION['google_reauth_grant_account'],
+        $_SESSION['google_reauth_grant_version'],
+        $_SESSION['google_reauth_grant_until']);
     admin_totp_clear_session_verified();
 }
 function account(): ?array {
@@ -108,7 +112,11 @@ function start_account_session(array $acc): void {
     $_SESSION['session_version'] = (int)($acc['session_version'] ?? 1);
     $_SESSION['auth_at'] = time();
     unset($_SESSION['admin_step_up_account'], $_SESSION['admin_step_up_version'],
-        $_SESSION['admin_step_up_until']);
+        $_SESSION['admin_step_up_until'],
+        $_SESSION['google_reauth_grant_purpose'],
+        $_SESSION['google_reauth_grant_account'],
+        $_SESSION['google_reauth_grant_version'],
+        $_SESSION['google_reauth_grant_until']);
     admin_pending_session_clear();
     admin_totp_clear_session_verified();
 }
@@ -156,7 +164,9 @@ function google_link_section(array $acc, bool $isAdmin = false): string {
             . '</strong>. Terakhir dipakai: ' . e($last) . '. '
             . ($isAdmin
                 ? 'Masuk Google tetap wajib verifikasi TOTP sebelum panel dibuka.'
-                : 'Masuk email dan kata sandi tetap bisa dipakai sebagai cadangan.')
+                : (account_password_is_set($acc)
+                    ? 'Masuk email dan kata sandi tetap bisa dipakai sebagai cadangan.'
+                    : 'Akun ini belum punya kata sandi Mikhmon. Buat kata sandi pada kartu di bawah agar bisa masuk email dan melihat script router.'))
             . '</p></div>';
     }
     if (!google_login_enabled()) {
@@ -175,6 +185,39 @@ function google_link_section(array $acc, bool $isAdmin = false): string {
         . '</p>'
         . google_button_form('Tautkan akun Google', '/auth/google/tautkan')
         . '</div>';
+}
+function google_reauth_purposes(): array {
+    return ['buat_sandi', 'reveal_script', 'reveal_owner'];
+}
+function google_reauth_button(string $label, string $purpose): string {
+    if (!google_login_enabled() || !in_array($purpose, google_reauth_purposes(), true)) return '';
+    return '<form method="post" action="/auth/google/verifikasi-ulang" class="google-form">'
+        . csrf_field()
+        . '<input type="hidden" name="purpose" value="' . e($purpose) . '">'
+        . '<button class="btn-google" type="submit">' . google_g_logo()
+        . '<span>' . e($label) . '</span></button></form>';
+}
+function google_reauth_grant_set(array $acc, string $purpose): void {
+    $_SESSION['google_reauth_grant_purpose'] = $purpose;
+    $_SESSION['google_reauth_grant_account'] = (int)$acc['id'];
+    $_SESSION['google_reauth_grant_version'] = (int)($acc['session_version'] ?? 1);
+    $_SESSION['google_reauth_grant_until'] = time() + 300;
+}
+function google_reauth_grant_valid(array $acc, string $purpose): bool {
+    return in_array($purpose, google_reauth_purposes(), true)
+        && ($_SESSION['google_reauth_grant_purpose'] ?? '') === $purpose
+        && (int)($_SESSION['google_reauth_grant_account'] ?? 0) === (int)$acc['id']
+        && (int)($_SESSION['google_reauth_grant_version'] ?? -1)
+            === (int)($acc['session_version'] ?? 1)
+        && (int)($_SESSION['google_reauth_grant_until'] ?? 0) > time();
+}
+function google_reauth_grant_consume(array $acc, string $purpose): bool {
+    $ok = google_reauth_grant_valid($acc, $purpose);
+    unset($_SESSION['google_reauth_grant_purpose'],
+        $_SESSION['google_reauth_grant_account'],
+        $_SESSION['google_reauth_grant_version'],
+        $_SESSION['google_reauth_grant_until']);
+    return $ok;
 }
 function google_unavailable(): never {
     http_response_code(503);
@@ -467,6 +510,42 @@ if ($path === '/auth/google/mulai' || $path === '/auth/google/tautkan') {
     redirect(google_oauth_begin_session($linkAccount));
 }
 
+if ($path === '/auth/google/verifikasi-ulang') {
+    header('Referrer-Policy: no-referrer');
+    header('Cache-Control: no-store');
+    if (!google_login_enabled()) google_unavailable();
+    if ($method !== 'POST') {
+        http_response_code(405);
+        flash('Verifikasi Google ulang dimulai dari tombol pada halaman akun atau VPN Remote.', 'err');
+        redirect('/app/akun');
+    }
+    check_csrf();
+    $acc = account();
+    $purpose = (string)($_POST['purpose'] ?? '');
+    $back = $purpose === 'buat_sandi' ? '/app/akun' : '/app/remote';
+    if (!$acc || ($acc['role'] ?? '') !== 'tenant'
+        || !account_email_verified($acc)
+        || !in_array($purpose, google_reauth_purposes(), true)
+        || !google_identity_for_account((int)$acc['id'])) {
+        flash('Verifikasi Google ulang hanya untuk akun tenant terverifikasi yang sudah tertaut Google.', 'err');
+        redirect($acc ? $back : '/masuk');
+    }
+    if ($purpose === 'buat_sandi' && account_password_is_set($acc)) {
+        flash('Akun ini sudah punya kata sandi Mikhmon. Ganti kata sandi memakai kata sandi sekarang.', 'err');
+        redirect('/app/akun');
+    }
+    if (!expensive_rate_allow('google-reauth', (int)$acc['id'], 10, 3600, 30, 3600)) {
+        flash('Verifikasi Google ulang sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
+        redirect($back);
+    }
+    redirect(google_oauth_begin_session(null, [
+        'account_id' => (int)$acc['id'],
+        'session_version' => (int)($acc['session_version'] ?? 1),
+        'purpose' => $purpose,
+        'email' => (string)$acc['email'],
+    ]));
+}
+
 if ($path === '/auth/google/callback') {
     header('Referrer-Policy: no-referrer');
     header('Cache-Control: no-store');
@@ -481,7 +560,12 @@ if ($path === '/auth/google/callback') {
     }
     $oauth = google_oauth_consume_session((string)($_GET['state'] ?? ''));
     $linkIntent = $oauth['link_intent'];
+    $reauthIntent = $oauth['reauth_intent'] ?? null;
     $failRedirect = '/masuk';
+    if ($reauthIntent) {
+        $failRedirect = ($reauthIntent['purpose'] ?? '') === 'buat_sandi'
+            ? '/app/akun' : '/app/remote';
+    }
     if ($linkIntent) {
         $currentForRedirect = account();
         if ($currentForRedirect && (int)$currentForRedirect['id'] === (int)$linkIntent['account_id']) {
@@ -509,6 +593,34 @@ if ($path === '/auth/google/callback') {
         redirect($failRedirect);
     }
     $claims = $exchange['claims'];
+    if ($reauthIntent) {
+        $current = account();
+        $purpose = (string)($reauthIntent['purpose'] ?? '');
+        $ok = $current
+            && (int)$current['id'] === (int)$reauthIntent['account_id']
+            && (int)($current['session_version'] ?? 1)
+                === (int)$reauthIntent['session_version']
+            && in_array($purpose, google_reauth_purposes(), true)
+            && google_reauth_fresh_matches($current, $claims)
+            && ($purpose !== 'buat_sandi' || !account_password_is_set($current));
+        if (!$ok) {
+            if ($current) {
+                audit((int)$current['id'], 'google_reauth_gagal',
+                    $purpose . ' ip ' . client_ip());
+            }
+            flash('Verifikasi Google segar belum berhasil. Pakai akun Google yang sama dengan akun Mikhmon ini, lalu coba lagi. Secret tidak ditampilkan.', 'err');
+            redirect($failRedirect);
+        }
+        session_regenerate_id(true);
+        $_SESSION['csrf'] = bin2hex(random_bytes(24));
+        google_reauth_grant_set($current, $purpose);
+        audit((int)$current['id'], 'google_reauth_berhasil',
+            $purpose . ' ip ' . client_ip());
+        flash($purpose === 'buat_sandi'
+            ? 'Google terverifikasi segar. Buat kata sandi Mikhmon Anda pada formulir di bawah, berlaku 5 menit.'
+            : 'Google terverifikasi segar. Tekan tombol tampilkan atau unduh sekarang, berlaku 5 menit dan hanya sekali pakai.');
+        redirect($failRedirect);
+    }
     if ($linkIntent) {
         $current = account();
         if (!$current || (int)$current['id'] !== (int)$linkIntent['account_id']
@@ -1056,6 +1168,51 @@ if ($path === '/reset-kata-sandi') {
         . '<label>Ulangi kata sandi baru</label><input name="password_confirm" type="password" required minlength="10" autocomplete="new-password">'
         . '<p><button class="btn" type="submit">Simpan kata sandi baru</button></p></form></div>';
     layout('Reset kata sandi', $body, account());
+    exit;
+}
+
+if ($path === '/buat-kata-sandi') {
+    header('Referrer-Policy: no-referrer');
+    header('Cache-Control: no-store');
+    if (isset($_GET['token'])) {
+        flash('Tautan buat kata sandi itu tidak berlaku. Minta tautan baru dari halaman Akun.', 'err');
+        redirect('/masuk');
+    }
+    $token = (string)($_POST['token'] ?? '');
+    if ($method === 'POST') {
+        check_csrf();
+        if (!auth_rate_allow([['buat-sandi-konfirmasi-ip:' . client_ip(), 20, 3600]])) {
+            flash('Terlalu banyak percobaan. Tunggu sebentar lalu minta tautan baru dari halaman Akun.', 'err');
+            redirect('/masuk');
+        }
+        $pass = (string)($_POST['password'] ?? '');
+        $confirm = (string)($_POST['password_confirm'] ?? '');
+        if (mb_strlen($pass) < 10 || $pass !== $confirm) {
+            flash('Kata sandi baru minimal 10 karakter dan harus sama pada kedua kolom.', 'err');
+            redirect('/buat-kata-sandi' . (preg_match('/^[a-f0-9]{64}$/', $token) ? '#token=' . $token : ''));
+        }
+        $result = consume_password_setup($token, $pass);
+        if (!$result['ok']) {
+            flash($result['message'], 'err');
+            redirect('/masuk');
+        }
+        $_SESSION = [];
+        session_regenerate_id(true);
+        $_SESSION['csrf'] = bin2hex(random_bytes(24));
+        $_SESSION['created_at'] = time();
+        flash($result['message']);
+        redirect('/masuk');
+    }
+    $body = '<div class="card form-narrow"><h1>Buat kata sandi Mikhmon</h1>'
+        . '<p class="muted">Tautan ini untuk akun terverifikasi yang belum punya kata sandi, contoh daftar Google. '
+        . 'Login Google tetap tertaut. Sesudah kata sandi dibuat, semua sesi masuk lain dikeluarkan.</p>'
+        . '<form method="post">' . csrf_field()
+        . '<label>Kode dari tautan email</label>'
+        . '<input name="token" value="' . e($token) . '" autocomplete="off" spellcheck="false" placeholder="Terisi otomatis dari tautan email">'
+        . '<label>Kata sandi baru</label><input name="password" type="password" required minlength="10" autocomplete="new-password">'
+        . '<label>Ulangi kata sandi baru</label><input name="password_confirm" type="password" required minlength="10" autocomplete="new-password">'
+        . '<p><button class="btn" type="submit">Simpan kata sandi</button></p></form></div>';
+    layout('Buat kata sandi Mikhmon', $body, account());
     exit;
 }
 
@@ -1892,7 +2049,11 @@ if (str_starts_with($path, '/app')) {
             // key. Sesi login saja tidak cukup, wajib kata sandi segar
             // pada aksi ini, langganan masih aktif, respons no-store,
             // dan setiap reveal tercatat di audit log.
-            if (in_array($action, ['lihat_script', 'unduh_owner'], true)) {
+            if (in_array($action, ['lihat_script', 'unduh_owner',
+                    'lihat_script_google', 'unduh_owner_google'], true)) {
+                $isOwnerReveal = str_starts_with($action, 'unduh_owner');
+                $viaGoogle = str_ends_with($action, '_google');
+                $revealPurpose = $isOwnerReveal ? 'reveal_owner' : 'reveal_script';
                 if (!subscription_active($acc)) {
                     flash('Langganan Anda sudah berakhir. Perpanjang dulu untuk melihat script router atau mengunduh konfigurasi owner.', 'err');
                     redirect('/app/langganan');
@@ -1901,18 +2062,26 @@ if (str_starts_with($path, '/app')) {
                     flash('Permintaan melihat secret VPN sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
                     redirect('/app/remote');
                 }
-                if (!account_password_fresh_confirm($acc,
-                    (string)($_POST['reveal_password'] ?? ''), $action)) {
-                    flash('Kata sandi salah. Secret VPN tidak ditampilkan.', 'err');
+                $revealOk = $viaGoogle
+                    ? google_reauth_grant_consume($acc, $revealPurpose)
+                    : account_password_fresh_confirm($acc,
+                        (string)($_POST['reveal_password'] ?? ''), $action);
+                if (!$revealOk) {
+                    flash($viaGoogle
+                        ? 'Verifikasi Google segar sudah kedaluwarsa atau sudah dipakai. Verifikasi Google lagi. Secret VPN tidak ditampilkan.'
+                        : (account_password_is_set($acc)
+                            ? 'Kata sandi salah. Secret VPN tidak ditampilkan.'
+                            : 'Akun ini belum punya kata sandi Mikhmon. Verifikasi Google segar atau buat kata sandi dari halaman Akun. Secret VPN tidak ditampilkan.'), 'err');
                     redirect('/app/remote');
                 }
+                $revealMethod = $viaGoogle ? 'verifikasi Google segar' : 'kata sandi segar';
                 header('Referrer-Policy: no-referrer');
                 header('Cache-Control: no-store');
                 header('Pragma: no-cache');
-                if ($action === 'unduh_owner') {
+                if ($isOwnerReveal) {
                     $config = vpn_owner_config($acc);
                     if ($config === '') { http_response_code(404); exit('Konfigurasi owner belum ada.'); }
-                    audit((int)$acc['id'], 'vpn_owner_config_unduh', 'reveal kata sandi segar ip ' . client_ip());
+                    audit((int)$acc['id'], 'vpn_owner_config_unduh', 'reveal ' . $revealMethod . ' ip ' . client_ip());
                     header('Content-Type: text/plain; charset=utf-8');
                     header('Content-Disposition: attachment; filename="vandiza-mikhmon-owner.conf"');
                     echo $config;
@@ -1923,7 +2092,7 @@ if (str_starts_with($path, '/app')) {
                     flash('Script router belum ada. Buat VPN router dulu.', 'err');
                     redirect('/app/remote');
                 }
-                audit((int)$acc['id'], 'vpn_router_script_reveal', 'reveal kata sandi segar ip ' . client_ip());
+                audit((int)$acc['id'], 'vpn_router_script_reveal', 'reveal ' . $revealMethod . ' ip ' . client_ip());
                 goto remote_render;
             }
             $vpnRateOk = in_array($action, ['cabut_router','cabut_owner'], true)
@@ -1938,11 +2107,15 @@ if (str_starts_with($path, '/app')) {
                     $protocol = (($_POST['routeros'] ?? '7') === '6') ? 'openvpn' : 'wireguard';
                     $apiPort = max(1, min(65535, (int)($_POST['api_port'] ?? 8728)));
                     vpn_provision($acc, 'router', $protocol, $apiPort);
-                    flash('VPN router aktif. Masukkan kata sandi Anda di bawah untuk melihat script, lalu salin ke Terminal Winbox.');
+                    flash(account_password_is_set($acc)
+                        ? 'VPN router aktif. Masukkan kata sandi Anda di bawah untuk melihat script, lalu salin ke Terminal Winbox.'
+                        : 'VPN router aktif. Verifikasi Google segar di bawah untuk melihat script, atau buat kata sandi Mikhmon dari halaman Akun.');
                 } elseif ($action === 'buat_owner' || $action === 'rotasi_owner') {
                     $allocation = vpn_allocation((int)$acc['id']);
                     vpn_provision($acc, 'owner', 'wireguard', (int)($allocation['api_port'] ?? 8728));
-                    flash('VPN owner aktif. Masukkan kata sandi Anda untuk mengunduh konfigurasinya dan jaga seperti kata sandi.');
+                    flash(account_password_is_set($acc)
+                        ? 'VPN owner aktif. Masukkan kata sandi Anda untuk mengunduh konfigurasinya dan jaga seperti kata sandi.'
+                        : 'VPN owner aktif. Verifikasi Google segar untuk mengunduh konfigurasinya, atau buat kata sandi Mikhmon dari halaman Akun.');
                 } elseif ($action === 'cabut_router') {
                     vpn_revoke($acc, 'router');
                     flash('VPN router dicabut dan sesi aktif diputus.');
@@ -1961,7 +2134,7 @@ if (str_starts_with($path, '/app')) {
         if (($_GET['unduh'] ?? '') === 'owner') {
             // Unduhan lama lewat GET ditutup. Konfigurasi owner memuat
             // private key, hanya keluar lewat POST kata sandi segar.
-            flash('Masukkan kata sandi Anda pada formulir unduh konfigurasi owner di bawah ini.', 'err');
+            flash('Konfirmasi kata sandi segar atau verifikasi Google segar pada formulir unduh konfigurasi owner di bawah ini.', 'err');
             redirect('/app/remote');
         }
         remote_render:
@@ -1993,10 +2166,23 @@ if (str_starts_with($path, '/app')) {
             $body .= '<div class="card"><h2>Script router Anda</h2><p class="muted">Salin ke Terminal Winbox. Script ini memuat kunci privat router Anda, hanya untuk akun Anda, aman dijalankan ulang, dan jangan dibagikan.</p>'
                 . '<textarea readonly rows="18" style="width:100%;font-family:monospace">' . e($revealedScript) . '</textarea></div>';
         } elseif ($routerPeer && subscription_active($acc)) {
-            $body .= '<div class="card"><h2>Script router Anda</h2><p class="muted">Script memuat kunci privat router, jadi kata sandi akun wajib diisi ulang untuk melihatnya. Bila Anda masuk dengan Google dan belum punya kata sandi, buat dulu lewat reset kata sandi. Perhatian, reset kata sandi menghapus tautan Google lama. Sesudah masuk dengan kata sandi baru, tautkan lagi Google dari halaman Akun bila ingin tetap masuk dengan Google.</p>'
-                . '<form method="post" class="row">' . csrf_field()
-                . '<input type="password" name="reveal_password" required autocomplete="current-password" placeholder="Kata sandi akun" style="min-width:240px">'
-                . '<button class="btn ghost" name="action" value="lihat_script">Lihat script router</button></form></div>';
+            $body .= '<div class="card"><h2>Script router Anda</h2>';
+            if (account_password_is_set($acc)) {
+                $body .= '<p class="muted">Script memuat kunci privat router, jadi kata sandi akun wajib diisi ulang untuk melihatnya.</p>'
+                    . '<form method="post" class="row">' . csrf_field()
+                    . '<input type="password" name="reveal_password" required autocomplete="current-password" placeholder="Kata sandi akun" style="min-width:240px">'
+                    . '<button class="btn ghost" name="action" value="lihat_script">Lihat script router</button></form>';
+            } elseif (google_reauth_grant_valid($acc, 'reveal_script')) {
+                $body .= '<p class="muted">Google sudah terverifikasi segar. Tampilkan script sekarang, kesempatan ini berlaku 5 menit dan hanya sekali pakai.</p>'
+                    . '<form method="post">' . csrf_field()
+                    . '<button class="btn" name="action" value="lihat_script_google">Lihat script router sekarang</button></form>';
+            } else {
+                $body .= '<p class="muted">Script memuat kunci privat router. Akun Google Anda belum punya kata sandi Mikhmon, jadi verifikasi Google segar untuk melihatnya, atau buat kata sandi dari halaman Akun.</p>'
+                    . (google_identity_for_account((int)$acc['id']) && google_login_enabled()
+                        ? google_reauth_button('Verifikasi Google untuk lihat script', 'reveal_script') : '')
+                    . '<p><a class="btn ghost" href="/app/akun">Buat kata sandi Mikhmon</a></p>';
+            }
+            $body .= '</div>';
         } elseif ($routerPeer) {
             $body .= '<div class="card"><h2>Script router Anda</h2><p class="muted">Langganan Anda sudah berakhir, script router tidak ditampilkan. Perpanjang langganan untuk membuka lagi akses VPN Remote.</p></div>';
         }
@@ -2007,10 +2193,19 @@ if (str_starts_with($path, '/app')) {
                 . ($ownerPeer ? '<button class="btn ghost" name="action" value="cabut_owner">Cabut VPN owner</button>' : '')
                 . '</form>'
                 . ($ownerPeer && subscription_active($acc)
-                    ? '<p class="muted small">Konfigurasi memuat kunci privat owner, jadi kata sandi akun wajib diisi ulang untuk mengunduhnya. Bila Anda masuk dengan Google dan belum punya kata sandi, buat dulu lewat reset kata sandi. Perhatian, reset kata sandi menghapus tautan Google lama. Sesudah masuk dengan kata sandi baru, tautkan lagi Google dari halaman Akun bila ingin tetap masuk dengan Google.</p>'
-                        . '<form method="post" class="row">' . csrf_field()
-                        . '<input type="password" name="reveal_password" required autocomplete="current-password" placeholder="Kata sandi akun" style="min-width:240px">'
-                        . '<button class="btn ghost" name="action" value="unduh_owner">Unduh konfigurasi WireGuard</button></form>'
+                    ? (account_password_is_set($acc)
+                        ? '<p class="muted small">Konfigurasi memuat kunci privat owner, jadi kata sandi akun wajib diisi ulang untuk mengunduhnya.</p>'
+                            . '<form method="post" class="row">' . csrf_field()
+                            . '<input type="password" name="reveal_password" required autocomplete="current-password" placeholder="Kata sandi akun" style="min-width:240px">'
+                            . '<button class="btn ghost" name="action" value="unduh_owner">Unduh konfigurasi WireGuard</button></form>'
+                        : (google_reauth_grant_valid($acc, 'reveal_owner')
+                            ? '<p class="muted small">Google sudah terverifikasi segar. Unduh konfigurasi sekarang, kesempatan ini berlaku 5 menit dan hanya sekali pakai.</p>'
+                                . '<form method="post">' . csrf_field()
+                                . '<button class="btn ghost" name="action" value="unduh_owner_google">Unduh konfigurasi WireGuard sekarang</button></form>'
+                            : '<p class="muted small">Konfigurasi memuat kunci privat owner. Akun Google Anda belum punya kata sandi Mikhmon, jadi verifikasi Google segar untuk mengunduhnya, atau buat kata sandi dari halaman Akun.</p>'
+                                . (google_identity_for_account((int)$acc['id']) && google_login_enabled()
+                                    ? google_reauth_button('Verifikasi Google untuk unduh owner', 'reveal_owner') : '')
+                                . '<p><a class="btn ghost" href="/app/akun">Buat kata sandi Mikhmon</a></p>'))
                     : ($ownerPeer ? '<p class="muted small">Langganan Anda sudah berakhir, konfigurasi owner tidak bisa diunduh. Perpanjang langganan untuk membuka lagi.</p>' : ''))
                 . '</div>';
         } else {
@@ -2036,8 +2231,61 @@ if (str_starts_with($path, '/app')) {
             flash('Nama usaha sudah diubah menjadi ' . $business . '. Header dan halaman akun memakai nama ini.');
             redirect('/app/akun');
         }
+        if ($method === 'POST' && ($_POST['action'] ?? '') === 'buat_sandi_email') {
+            check_csrf();
+            if (account_password_is_set($acc)) {
+                flash('Akun ini sudah punya kata sandi Mikhmon.', 'err');
+                redirect('/app/akun');
+            }
+            if (!expensive_rate_allow('buat-sandi-email', (int)$acc['id'], 5, 3600, 15, 3600)) {
+                flash('Permintaan tautan buat kata sandi sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
+                redirect('/app/akun');
+            }
+            $sent = issue_password_setup($acc);
+            flash($sent
+                ? 'Tautan buat kata sandi sudah dikirim ke email akun Anda, berlaku 30 menit. Login Google tetap tertaut.'
+                : 'Tautan buat kata sandi belum bisa dikirim. Pastikan email akun sudah terverifikasi, lalu coba lagi.',
+                $sent ? 'ok' : 'err');
+            redirect('/app/akun');
+        }
+        if ($method === 'POST' && ($_POST['action'] ?? '') === 'buat_sandi_google') {
+            check_csrf();
+            if (!expensive_rate_allow('buat-sandi-google', (int)$acc['id'], 10, 3600, 30, 3600)) {
+                flash('Buat kata sandi sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
+                redirect('/app/akun');
+            }
+            $new = (string)($_POST['new_password'] ?? '');
+            $confirm = (string)($_POST['new_password_confirm'] ?? '');
+            if (account_password_is_set($acc)) {
+                flash('Akun ini sudah punya kata sandi Mikhmon.', 'err');
+                redirect('/app/akun');
+            }
+            if (mb_strlen($new) < 10 || $new !== $confirm) {
+                flash('Kata sandi baru minimal 10 karakter dan harus sama pada kedua kolom.', 'err');
+                redirect('/app/akun');
+            }
+            if (!google_reauth_grant_consume($acc, 'buat_sandi')) {
+                flash('Verifikasi Google segar sudah kedaluwarsa atau sudah dipakai. Verifikasi Google lagi untuk membuat kata sandi.', 'err');
+                redirect('/app/akun');
+            }
+            $newVersion = set_first_password_after_google_reauth(
+                (int)$acc['id'], $new, (int)($acc['session_version'] ?? 1));
+            if ($newVersion === 0) {
+                flash('Kata sandi belum bisa dibuat karena keadaan akun berubah. Muat ulang halaman Akun lalu coba lagi.', 'err');
+                redirect('/app/akun');
+            }
+            session_regenerate_id(true);
+            $_SESSION['csrf'] = bin2hex(random_bytes(24));
+            $_SESSION['session_version'] = $newVersion;
+            flash('Kata sandi Mikhmon sudah dibuat dan login Google tetap tertaut. Semua sesi masuk lain sudah dikeluarkan.');
+            redirect('/app/akun');
+        }
         if ($method === 'POST') {
             check_csrf();
+            if (!account_password_is_set($acc)) {
+                flash('Akun ini belum punya kata sandi Mikhmon. Buat kata sandi lewat verifikasi Google atau tautan email pada kartu di bawah.', 'err');
+                redirect('/app/akun');
+            }
             if (!expensive_rate_allow('ganti-kata-sandi', (int)$acc['id'], 10, 3600, 30, 3600)) {
                 flash('Ganti kata sandi sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
                 redirect('/app/akun');
@@ -2073,14 +2321,36 @@ if (str_starts_with($path, '/app')) {
             . '<input id="akun-name" name="name" required maxlength="80" autocomplete="name" value="' . e($acc['name']) . '"></div>'
             . '<p><button class="btn">Simpan nama usaha</button></p></form>'
             . '</div>'
-            . google_link_section($acc)
-            . '<div class="card form-narrow"><h2>Ganti kata sandi</h2>'
-            . '<p class="muted">Sesudah kata sandi diganti, semua sesi masuk lain akan dikeluarkan. Sesi ini tetap masuk.</p>'
-            . '<form method="post">' . csrf_field()
-            . '<label>Kata sandi sekarang</label><input name="current_password" type="password" required autocomplete="current-password">'
-            . '<label>Kata sandi baru</label><input name="new_password" type="password" required minlength="10" autocomplete="new-password">'
-            . '<label>Ulangi kata sandi baru</label><input name="new_password_confirm" type="password" required minlength="10" autocomplete="new-password">'
-            . '<p><button class="btn">Simpan kata sandi baru</button></p></form></div>';
+            . google_link_section($acc);
+        if (!account_password_is_set($acc)) {
+            $hasGoogle = google_identity_for_account((int)$acc['id']) !== null;
+            $body .= '<div class="card form-narrow"><h2>Buat kata sandi Mikhmon</h2>'
+                . '<p class="muted">Anda masuk dengan Google, jadi akun ini belum punya kata sandi Mikhmon. '
+                . 'Kata sandi ini dipakai masuk email dan membuka script router atau konfigurasi owner yang memuat kunci privat. '
+                . 'Login Google tetap tertaut.</p>';
+            if (google_reauth_grant_valid($acc, 'buat_sandi')) {
+                $body .= '<p class="muted">Google sudah terverifikasi segar. Buat kata sandi sekarang, kesempatan ini berlaku 5 menit.</p>'
+                    . '<form method="post">' . csrf_field()
+                    . '<input type="hidden" name="action" value="buat_sandi_google">'
+                    . '<label>Kata sandi baru</label><input name="new_password" type="password" required minlength="10" autocomplete="new-password">'
+                    . '<label>Ulangi kata sandi baru</label><input name="new_password_confirm" type="password" required minlength="10" autocomplete="new-password">'
+                    . '<p><button class="btn">Simpan kata sandi</button></p></form>';
+            } elseif ($hasGoogle && google_login_enabled()) {
+                $body .= google_reauth_button('Verifikasi Google lalu buat kata sandi', 'buat_sandi');
+            }
+            $body .= '<form method="post" style="margin-top:14px">' . csrf_field()
+                . '<input type="hidden" name="action" value="buat_sandi_email">'
+                . '<p class="muted small">Atau kirim tautan buat kata sandi ke email akun Anda. Tautan berlaku 30 menit dan login Google tetap tertaut.</p>'
+                . '<p><button class="btn ghost">Kirim tautan ke email saya</button></p></form></div>';
+        } else {
+            $body .= '<div class="card form-narrow"><h2>Ganti kata sandi</h2>'
+                . '<p class="muted">Sesudah kata sandi diganti, semua sesi masuk lain akan dikeluarkan. Sesi ini tetap masuk.</p>'
+                . '<form method="post">' . csrf_field()
+                . '<label>Kata sandi sekarang</label><input name="current_password" type="password" required autocomplete="current-password">'
+                . '<label>Kata sandi baru</label><input name="new_password" type="password" required minlength="10" autocomplete="new-password">'
+                . '<label>Ulangi kata sandi baru</label><input name="new_password_confirm" type="password" required minlength="10" autocomplete="new-password">'
+                . '<p><button class="btn">Simpan kata sandi baru</button></p></form></div>';
+        }
         layout('Akun', $body, $acc, '/app/akun');
         exit;
     }

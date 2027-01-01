@@ -2,6 +2,22 @@
 
 ## Belum rilis
 
+- Perbaikan akun Google v0.14.3. Akun daftar Google yang belum punya
+  kata sandi Mikhmon tidak lagi terjebak pada reveal script router
+  dan unduh konfigurasi owner yang mewajibkan kata sandi segar.
+  Pemilik bisa membuat kata sandi di halaman Akun sesudah verifikasi
+  Google segar dengan subject sama dan auth_time maksimal 5 menit,
+  atau lewat tautan email khusus buat sandi sekali pakai 30 menit,
+  keduanya mempertahankan tautan Google. Reveal script dan owner
+  menerima kata sandi segar atau hibah verifikasi Google segar
+  sekali pakai terikat tujuan, akun, dan versi sesi. Reset publik
+  tetap jalur pemulihan kotak masuk dan tetap menghapus tautan
+  Google lama. Perjalanan operator penuh staging dengan mock agent
+  VPN lulus 64 pemeriksaan, termasuk router tambah edit uji hapus,
+  VPN cabut buat lagi, profil user voucher print, pembayaran admin
+  approve reject, god, kedaluwarsa, dan IDOR tenant lain. Handshake
+  RouterOS fisik 6 dan 7 tetap belum terbukti.
+
 - Perbaikan VPN Remote v0.14.2. Peer router, owner, dan god yang
   sudah dicabut bisa dibuat ulang tanpa menabrak generation lama.
   Generation direservasi atomik dari semua status termasuk revoked,

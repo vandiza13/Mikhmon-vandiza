@@ -58,9 +58,10 @@ function google_redirect_uri(): string {
     }
     return public_base_url() . '/auth/google/callback';
 }
-function google_authorization_url(string $state, string $nonce, string $codeVerifier): string {
+function google_authorization_url(string $state, string $nonce, string $codeVerifier,
+        bool $reauth = false, string $loginHint = ''): string {
     $challenge = rtrim(strtr(base64_encode(hash('sha256', $codeVerifier, true)), '+/', '-_'), '=');
-    return 'https://accounts.google.com/o/oauth2/v2/auth?' . http_build_query([
+    $params = [
         'client_id' => google_client_id(),
         'redirect_uri' => google_redirect_uri(),
         'response_type' => 'code',
@@ -70,8 +71,15 @@ function google_authorization_url(string $state, string $nonce, string $codeVeri
         'code_challenge' => $challenge,
         'code_challenge_method' => 'S256',
         'access_type' => 'online',
-        'prompt' => 'select_account',
-    ], '', '&', PHP_QUERY_RFC3986);
+        // Reauth untuk buat sandi dan reveal secret wajib autentikasi
+        // Google baru, bukan SSO lama. max_age=0 meminta auth_time
+        // segar dan callback memeriksa auth_time itu lagi.
+        'prompt' => $reauth ? 'login' : 'select_account',
+    ];
+    if ($reauth) $params['max_age'] = '0';
+    if ($loginHint !== '') $params['login_hint'] = $loginHint;
+    return 'https://accounts.google.com/o/oauth2/v2/auth?' . http_build_query(
+        $params, '', '&', PHP_QUERY_RFC3986);
 }
 
 /**
@@ -81,7 +89,7 @@ function google_authorization_url(string $state, string $nonce, string $codeVeri
  * $linkAccount hanya diisi bila pengguna sudah masuk penuh dan meminta
  * menautkan Google dari halaman akun atau panel admin.
  */
-function google_oauth_begin_session(?array $linkAccount = null): string {
+function google_oauth_begin_session(?array $linkAccount = null, ?array $reauthIntent = null): string {
     $state = bin2hex(random_bytes(32));
     $nonce = bin2hex(random_bytes(32));
     $verifier = rtrim(strtr(base64_encode(random_bytes(48)), '+/', '-_'), '=');
@@ -95,23 +103,37 @@ function google_oauth_begin_session(?array $linkAccount = null): string {
     } else {
         unset($_SESSION['google_oauth_link_account'], $_SESSION['google_oauth_link_version']);
     }
-    return google_authorization_url($state, $nonce, $verifier);
+    $loginHint = '';
+    if ($reauthIntent) {
+        $_SESSION['google_oauth_reauth_account'] = (int)$reauthIntent['account_id'];
+        $_SESSION['google_oauth_reauth_version'] = (int)$reauthIntent['session_version'];
+        $_SESSION['google_oauth_reauth_purpose'] = (string)$reauthIntent['purpose'];
+        $loginHint = (string)($reauthIntent['email'] ?? '');
+    } else {
+        unset($_SESSION['google_oauth_reauth_account'],
+            $_SESSION['google_oauth_reauth_version'],
+            $_SESSION['google_oauth_reauth_purpose']);
+    }
+    return google_authorization_url($state, $nonce, $verifier,
+        $reauthIntent !== null, $loginHint);
 }
 function google_oauth_clear_session(): void {
     unset($_SESSION['google_oauth_state_hash'], $_SESSION['google_oauth_nonce_enc'],
         $_SESSION['google_oauth_verifier_enc'], $_SESSION['google_oauth_expires_at'],
-        $_SESSION['google_oauth_link_account'], $_SESSION['google_oauth_link_version']);
+        $_SESSION['google_oauth_link_account'], $_SESSION['google_oauth_link_version'],
+        $_SESSION['google_oauth_reauth_account'], $_SESSION['google_oauth_reauth_version'],
+        $_SESSION['google_oauth_reauth_purpose']);
 }
 /**
  * Periksa state callback dan habiskan percobaan OAuth ini sebelum token
  * ditukar. State yang sama tidak bisa dipakai ulang walau penukaran
  * token gagal.
  *
- * @return array{ok:bool,message:string,nonce:string,code_verifier:string,link_intent:?array}
+ * @return array{ok:bool,message:string,nonce:string,code_verifier:string,link_intent:?array,reauth_intent:?array}
  */
 function google_oauth_consume_session(string $state): array {
     $fail = ['ok' => false, 'message' => 'Login Google kedaluwarsa atau tidak valid. Coba lagi dari halaman masuk.',
-        'nonce' => '', 'code_verifier' => '', 'link_intent' => null];
+        'nonce' => '', 'code_verifier' => '', 'link_intent' => null, 'reauth_intent' => null];
     $storedHash = (string)($_SESSION['google_oauth_state_hash'] ?? '');
     $expiresAt = (int)($_SESSION['google_oauth_expires_at'] ?? 0);
     $nonce = decrypt_secret((string)($_SESSION['google_oauth_nonce_enc'] ?? ''));
@@ -123,6 +145,14 @@ function google_oauth_consume_session(string $state): array {
             'session_version' => (int)($_SESSION['google_oauth_link_version'] ?? -1),
         ];
     }
+    $reauthIntent = null;
+    if (!empty($_SESSION['google_oauth_reauth_account'])) {
+        $reauthIntent = [
+            'account_id' => (int)$_SESSION['google_oauth_reauth_account'],
+            'session_version' => (int)($_SESSION['google_oauth_reauth_version'] ?? -1),
+            'purpose' => (string)($_SESSION['google_oauth_reauth_purpose'] ?? ''),
+        ];
+    }
     google_oauth_clear_session();
     if ($storedHash === '' || $state === '' || strlen($state) > 256
         || !hash_equals($storedHash, hash('sha256', $state))
@@ -130,7 +160,8 @@ function google_oauth_consume_session(string $state): array {
         return $fail;
     }
     return ['ok' => true, 'message' => '', 'nonce' => $nonce,
-        'code_verifier' => $verifier, 'link_intent' => $linkIntent];
+        'code_verifier' => $verifier, 'link_intent' => $linkIntent,
+        'reauth_intent' => $reauthIntent];
 }
 
 function google_base64url_decode(string $value): ?string {
@@ -477,6 +508,30 @@ function google_identity_for_account(int $accountId): ?array {
     $st->closeCursor();
     return $row;
 }
+/**
+ * Verifikasi Google segar untuk aksi sensitif tenant yang belum punya
+ * kata sandi. Subject wajib sama persis dengan identitas tertaut,
+ * email Google terverifikasi, dan auth_time wajib ada serta segar.
+ * Sesi login lama atau SSO Google lama tidak cukup.
+ */
+function google_reauth_fresh_matches(array $account, array $claims, ?int $now = null): bool {
+    $now = $now ?? time();
+    if (($account['role'] ?? '') !== 'tenant'
+        || ($account['status'] ?? 'active') !== 'active'
+        || empty($account['email_verified_at'])
+        || ($claims['email_verified'] ?? false) !== true) {
+        return false;
+    }
+    $authTime = $claims['auth_time'] ?? null;
+    if (!is_int($authTime) && !(is_string($authTime) && ctype_digit($authTime))) {
+        return false;
+    }
+    $authTime = (int)$authTime;
+    if ($authTime < $now - 300 || $authTime > $now + 60) return false;
+    $identity = google_identity_for_account((int)$account['id']);
+    return $identity !== null
+        && hash_equals((string)$identity['subject'], (string)($claims['sub'] ?? ''));
+}
 function google_identity_by_subject(string $subject): ?array {
     $st = central_db()->prepare(
         "SELECT * FROM oauth_identities WHERE provider='google' AND subject=?");
@@ -718,10 +773,10 @@ function google_resolve_identity(array $claims, ?array $linkIntent, string $ip):
         if (mb_strlen($name) < 2) $name = 'Operator Mikhmon';
         if (mb_strlen($name) > 80) $name = mb_substr($name, 0, 80);
         $trialUntil = trial_until_date();
-        $db->prepare("INSERT INTO accounts(name,business,email,pass_hash,role,plan,sub_until,created_at,email_verified_at,status,trial_started_at,last_login_at,password_changed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")
+        $db->prepare("INSERT INTO accounts(name,business,email,pass_hash,role,plan,sub_until,created_at,email_verified_at,status,trial_started_at,last_login_at,password_changed_at,password_is_set) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
             ->execute([$name, $name, $email,
                 password_hash(bin2hex(random_bytes(32)), PASSWORD_DEFAULT),
-                'tenant', 'standar', $trialUntil, $now, $now, 'active', $now, $now, $now]);
+                'tenant', 'standar', $trialUntil, $now, $now, 'active', $now, $now, null, 0]);
         $accountId = (int)$db->lastInsertId();
         $db->prepare("INSERT INTO oauth_identities(account_id,provider,subject,email_snapshot,created_at,last_login_at) VALUES(?,?,?,?,?,?)")
             ->execute([$accountId, 'google', $subject, $email, $now, $now]);

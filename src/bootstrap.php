@@ -73,6 +73,11 @@ function central_db(): PDO {
     ensure_column($pdo, 'accounts', 'trial_started_at', 'TEXT');
     ensure_column($pdo, 'accounts', 'last_login_at', 'TEXT');
     ensure_column($pdo, 'accounts', 'password_changed_at', 'TEXT');
+    // 0 berarti akun belum punya kata sandi Mikhmon yang diketahui pemilik,
+    // contoh daftar Google atau kredensial pra-verifikasi yang dicabut.
+    // Hash acak tetap disimpan agar login kata sandi gagal aman, tetapi UI
+    // tidak boleh meminta kata sandi sekarang atau kata sandi segar.
+    ensure_column($pdo, 'accounts', 'password_is_set', 'INTEGER NOT NULL DEFAULT 1');
     // Versi sesi naik tiap kata sandi diganti atau direset. Sesi lama yang
     // menyimpan versi berbeda ditolak pada permintaan berikutnya.
     ensure_column($pdo, 'accounts', 'session_version', 'INTEGER NOT NULL DEFAULT 1');
@@ -100,6 +105,10 @@ function central_db(): PDO {
         token_hash TEXT NOT NULL UNIQUE, expires_at INTEGER NOT NULL,
         used_at INTEGER, created_at TEXT NOT NULL)");
     $pdo->exec("CREATE INDEX IF NOT EXISTS idx_password_resets_account ON password_resets(account_id, expires_at)");
+    // reset adalah pemulihan pemilik kotak masuk dan menghapus tautan
+    // Google. buat_sandi hanya untuk akun terverifikasi yang belum punya
+    // kata sandi, tautan Google dipertahankan.
+    ensure_column($pdo, 'password_resets', 'purpose', "TEXT NOT NULL DEFAULT 'reset'");
     // Token verifikasi email hanya disimpan sebagai hash, sekali pakai.
     $pdo->exec("CREATE TABLE IF NOT EXISTS email_verifications(
         id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL,
@@ -348,6 +357,40 @@ function central_db(): PDO {
         }
     }
 
+    $migration = $pdo->prepare("SELECT version FROM schema_migrations WHERE version=?");
+    $migration->execute(['2027.01.02.1']);
+    $migrationRow = $migration->fetch();
+    $migration->closeCursor();
+    if (!$migrationRow) {
+        // Akun lama yang kata sandinya memang tidak diketahui pemilik.
+        // Daftar Google dan klaim Google yang mencabut kredensial
+        // pra-verifikasi meninggalkan hash acak. Verifikasi email tanpa
+        // kata sandi baru juga begitu. Jangan tandai akun email kata
+        // sandi yang kemudian menautkan Google, kata sandinya nyata.
+        $now = date('c');
+        $pdo->exec('BEGIN IMMEDIATE');
+        try {
+            $pdo->exec("UPDATE accounts SET password_is_set=0
+                WHERE role='tenant' AND id IN (
+                    SELECT account_id FROM audit_log
+                    WHERE action='daftar_google'
+                       OR (action IN ('google_login','email_verified')
+                           AND detail LIKE '%kredensial_praverifikasi_dicabut%')
+                       OR (action='email_verified'
+                           AND detail LIKE '%tautan_reset_dikirim%')
+                ) AND id NOT IN (
+                    SELECT account_id FROM audit_log
+                    WHERE action IN ('password_change','password_reset_done','password_setup_done')
+                )");
+            $pdo->prepare("INSERT INTO schema_migrations(version, applied_at) VALUES(?,?)")
+                ->execute(['2027.01.02.1', $now]);
+            $pdo->exec('COMMIT');
+        } catch (Throwable $ex) {
+            try { $pdo->exec('ROLLBACK'); } catch (Throwable $ignored) {}
+            throw $ex;
+        }
+    }
+
     ensure_admin_from_env($pdo);
     return $pdo;
 }
@@ -406,7 +449,7 @@ function revoke_unverified_tenant_credentials(PDO $pdo): int {
     foreach ($rows as $row) {
         $accountId = (int)$row['id'];
         $pdo->prepare("UPDATE accounts SET pass_hash=?, password_changed_at=?,
-                session_version=session_version+1
+                password_is_set=0, session_version=session_version+1
             WHERE id=? AND role='tenant' AND email_verified_at IS NULL")
             ->execute([password_hash(bin2hex(random_bytes(32)), PASSWORD_DEFAULT),
                 $now, $accountId]);
@@ -474,10 +517,10 @@ function ensure_admin_from_env(PDO $pdo): void {
         }
         $now = date('c');
         if (!$current) {
-            $pdo->prepare("INSERT INTO accounts(name,business,email,pass_hash,role,plan,sub_until,created_at,email_verified_at,status,password_changed_at,admin_env_fingerprint) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
+            $pdo->prepare("INSERT INTO accounts(name,business,email,pass_hash,role,plan,sub_until,created_at,email_verified_at,status,password_changed_at,password_is_set,admin_env_fingerprint) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")
                 ->execute(['Admin Vandiza', 'Vandiza Tech', $adminEmail,
                     password_hash($adminPass, PASSWORD_DEFAULT), 'admin', 'admin',
-                    '2999-12-31', $now, $now, 'active', $now, $fingerprint]);
+                    '2999-12-31', $now, $now, 'active', $now, 1, $fingerprint]);
             $currentId = (int)$pdo->lastInsertId();
             delete_admin_totp_rows($pdo, $currentId);
             delete_oauth_identity_rows($pdo, $currentId);
@@ -490,7 +533,7 @@ function ensure_admin_from_env(PDO $pdo): void {
             delete_admin_totp_rows($pdo, $currentId);
             delete_oauth_identity_rows($pdo, $currentId);
             $pdo->prepare("UPDATE accounts SET role='admin', plan='admin', status='active',
-                    sub_until='2999-12-31', pass_hash=?, password_changed_at=?,
+                    sub_until='2999-12-31', pass_hash=?, password_changed_at=?, password_is_set=1,
                     session_version=session_version+1, admin_env_fingerprint=? WHERE id=?")
                 ->execute([password_hash($adminPass, PASSWORD_DEFAULT), $now,
                     $fingerprint, $currentId]);
@@ -507,7 +550,7 @@ function ensure_admin_from_env(PDO $pdo): void {
                     $pdo->prepare("UPDATE accounts SET admin_env_fingerprint=? WHERE id=?")
                         ->execute([$fingerprint, $currentId]);
                 } else {
-                    $pdo->prepare("UPDATE accounts SET pass_hash=?, password_changed_at=?,
+                    $pdo->prepare("UPDATE accounts SET pass_hash=?, password_changed_at=?, password_is_set=1,
                             session_version=session_version+1, admin_env_fingerprint=? WHERE id=?")
                         ->execute([password_hash($adminPass, PASSWORD_DEFAULT), $now,
                             $fingerprint, $currentId]);
@@ -991,7 +1034,7 @@ function routeros_duration(int $minutes): string {
 }
 function queue_email(string $recipient, string $subject, string $body,
         string $kind = 'general', ?int $sensitiveExpiresAt = null): void {
-    if (!in_array($kind, ['general', 'email_verification', 'password_reset'], true)) {
+    if (!in_array($kind, ['general', 'email_verification', 'password_reset', 'password_setup'], true)) {
         $kind = 'general';
     }
     central_db()->prepare("INSERT INTO email_outbox(recipient,subject,body,status,available_at,created_at,kind,sensitive_expires_at)
@@ -1000,7 +1043,7 @@ function queue_email(string $recipient, string $subject, string $body,
             $kind === 'general' ? null : $sensitiveExpiresAt]);
 }
 function sensitive_email_kinds(): array {
-    return ['email_verification', 'password_reset'];
+    return ['email_verification', 'password_reset', 'password_setup'];
 }
 function email_outbox_scrubbed_body(): string {
     return '[isi email berisi tautan token sudah dihapus dari outbox]';
@@ -1016,7 +1059,7 @@ function purge_sensitive_email_outbox(?int $now = null): int {
     $st = $db->prepare("UPDATE email_outbox
         SET body=?, last_error=NULL,
             status=CASE WHEN status IN ('pending','failed') THEN 'dead' ELSE status END
-        WHERE kind IN ('email_verification','password_reset')
+        WHERE kind IN ('email_verification','password_reset','password_setup')
           AND body<>?
           AND (status IN ('sent','dead')
                OR (sensitive_expires_at IS NOT NULL AND sensitive_expires_at<=?))");
