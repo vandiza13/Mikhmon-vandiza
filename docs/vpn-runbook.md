@@ -35,10 +35,10 @@ di atas override production server. Agent berbagi namespace jaringan
 app, bukan sebaliknya, supaya isolasi production yang sudah terbukti
 tetap utuh: jaringan internal 172.30.77.0/24, egress 172.30.78.0/24
 dengan firewall host yang memblokir jaringan privat dan IP host,
-proxy loopback ke app 172.30.77.10:8080, worker 172.30.77.11. Port
+proxy loopback ke app 172.30.77.10:8080, worker satu namespace app. Port
 publik yang dibuka hanya WireGuard 51820/udp dan OpenVPN 1195/tcp
 pada service app sebagai pemilik namespace. API agent hanya menerima
-worker 172.30.77.11 dan localhost app, dilindungi HMAC. Firewall nft
+worker satu namespace app dan localhost app, dilindungi HMAC. Firewall nft
 agent membuat input namespace app policy drop selain port VPN, agent
 dari worker, dan app dari gateway proxy 172.30.77.1. Endpoint
 vpn.mikhmon.vandiza.com adalah A record DNS only ke server-02.
@@ -60,7 +60,7 @@ MIKHMON_DEPLOY_PROFILE=production-vpn, dan
 MIKHMON_PRODUCTION_COMPOSE_OVERRIDE menunjuk berkas override
 production server yang tidak masuk Git. Override itu wajib memuat
 jaringan internal 172.30.77.0/24, egress 172.30.78.0/24, app alamat
-tetap 172.30.77.10, worker 172.30.77.11, dan proxy loopback ke app
+tetap 172.30.77.10, worker satu namespace app, dan proxy loopback ke app
 172.30.77.10:8080. scripts/compose_profile.sh menyusun compose
 dengan urutan docker-compose.yml, override server, lalu
 docker-compose.production-vpn.yml, dan deploy memeriksa render

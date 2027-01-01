@@ -252,7 +252,7 @@ Ini gerbang preflight, bukan izin mengubah host atau belanja.
    MIKHMON_PRODUCTION_COMPOSE_OVERRIDE wajib menunjuk berkas
    override production server yang tidak masuk Git, berisi jaringan
    internal 172.30.77.0/24, egress 172.30.78.0/24, app alamat tetap
-   172.30.77.10, worker 172.30.77.11, dan proxy loopback ke app
+   172.30.77.10, worker satu namespace app, dan proxy loopback ke app
    172.30.77.10:8080. Tanpa profil itu, atau dengan profil
    staging-vpn, deploy ditolak sebelum container disentuh agar
    topologi staging docker-compose.vpn.yml tidak terpasang di
@@ -827,25 +827,25 @@ Aturan backup:
 6. Setiap backup mencatat tanggal, commit, versi aplikasi, nama berkas,
    ukuran, dan hasil verifikasi manifest.
 
-Contoh alur backup aplikasi dari host. Backup selalu folder baru bertanda
-waktu di storage/backups dengan manifest v2, staging atomik, kunci, cek
-disk, dan retensi aman. Rincian di docs/backup-restore-rollback-monitoring.md.
+Alur backup lengkap dari host sejak 1 Januari 2027 otomatis lewat
+mikhmon-backup.timer harian 02.30 WIB, manualnya:
 
-    cd /opt/mikhmon-vandiza
+    cd /opt/mikhmon-production/app
     ./scripts/backup_host.sh harian
 
-    Script backup host memilih profil compose yang sama dengan
-    deploy dari .env server, jadi perintah compose staging tidak
-    pernah dipakai di production.
-
-Sesudah itu enkripsi dan kirim folder backup terbaru dengan
-scripts/backup_offsite.sh sesudah tujuan dan kunci age dipilih Bagus,
-beserta salinan volume state agent,
-konfigurasi reverse proxy site Mikhmon, dan catatan commit ke tujuan
-backup terenkripsi. Nama volume
-dengan COMPOSE_PROJECT_NAME mikhmon-vandiza adalah
-mikhmon-vandiza_mikhmon_storage dan mikhmon-vandiza_mikhmon_vpn_state.
-Periksa nama nyata dengan docker volume ls sebelum menyalin.
+Script backup host memilih profil compose yang sama dengan deploy dari
+.env server, profil production wajib production-vpn plus
+MIKHMON_PRODUCTION_COMPOSE_OVERRIDE menunjuk
+/opt/mikhmon-production/app/docker-compose.production.yml, jadi
+perintah compose staging tidak pernah dipakai di production. Bundle
+berisi backup aplikasi, state agent VPN, host/.env termasuk
+MIKHMON_APP_KEY, override production, deploy-state, dan unit systemd,
+terenkripsi GPG kunci publik recovery Mikhmon lalu terkirim rsync
+rrsync write only ke Vandiza Lab /home/friday/mikhmon-backups.
+Plaintext tidak tertinggal di host. Rincian, fingerprint kunci, dan
+drill ada di docs/backup-restore-rollback-monitoring.md. Nama volume
+production nyata mikhmon-production_storage dan
+mikhmon-production_vpn_state.
 
 Jangan pernah mengirim backup berisi database tenant, bukti pembayaran, state
 agent, atau .env ke penyimpanan publik atau tautan yang bisa dibuka siapa
@@ -890,10 +890,13 @@ janji ke pelanggan.
 
 ## Monitoring dan alert
 
-Kanal alert belum dipilih. Checker host scripts/monitor_check.sh dan
-template alert scripts/alert_notify.sh sudah ada dengan dry-run bawaan,
-rincian di docs/backup-restore-rollback-monitoring.md. Pilih kanal yang
-benar benar dibaca Bagus dan buktikan dengan alert uji. Brief gangguan yang pulih sendiri cukup masuk
+Kanal alert production sejak 1 Januari 2027 adalah email SMTP Resend
+aplikasi ke admin, checker scripts/monitor_check.sh tiap lima menit
+lewat mikhmon-monitor.timer dan scripts/alert_notify.sh mengirim CRIT
+nyata dengan penahan pengulangan 30 menit, alert uji terbukti masuk
+Gmail admin. Telegram bisa ditambah Bagus di /etc/mikhmon/monitor.env
+dan menang atas email. Rincian di
+docs/backup-restore-rollback-monitoring.md. Brief gangguan yang pulih sendiri cukup masuk
 ringkasan berkala, alert segera hanya untuk kegagalan yang tidak pulih atau
 status serius.
 

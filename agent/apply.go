@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"math/big"
 	"net"
 	"os"
@@ -103,7 +104,23 @@ func (a *Agent) applySnapshot(snapshot Snapshot, recordPrevious bool) error {
 func (a *Agent) applySnapshotInternal(snapshot Snapshot) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	// Catat keinginan sejak awal. Bila langkah sebelum OpenVPN gagal,
+	// healthcheck tetap melaporkan tidak sehat sampai OpenVPN benar
+	// benar berjalan, bukan hijau karena prosesnya belum pernah ada.
+	// Rollback menimpa catatan ini dengan snapshot sebelumnya.
+	a.ovpnMu.Lock()
+	desired := snapshot
+	a.ovpnDesired = &desired
+	a.ovpnMu.Unlock()
 	if err := a.ensureBaseNetwork(ctx, snapshot); err != nil {
+		return err
+	}
+	// Firewall dipasang sebelum peer dan route diubah. Freeze dan
+	// revoke langsung tertutup policy drop, sedangkan tenant baru
+	// hanya mendapat izin ke alamatnya sendiri sebelum peer-nya ada.
+	// Bila langkah sesudahnya gagal, applySnapshot mengembalikan
+	// snapshot sebelumnya termasuk firewall-nya.
+	if err := a.applyFirewall(ctx, snapshot); err != nil {
 		return err
 	}
 	if err := a.applyWireGuard(ctx, snapshot); err != nil {
@@ -113,9 +130,6 @@ func (a *Agent) applySnapshotInternal(snapshot Snapshot) error {
 		return err
 	}
 	if err := a.applyRoutes(ctx, snapshot); err != nil {
-		return err
-	}
-	if err := a.applyFirewall(ctx, snapshot); err != nil {
 		return err
 	}
 	a.killDisabledOpenVPNClients(snapshot)
@@ -250,6 +264,68 @@ verb 3
 		a.path("openvpn-management.sock"), a.path("openvpn-status.log"))
 }
 
+// openVPNProcess adalah satu generasi proses OpenVPN. done ditutup
+// monitor sesudah Wait selesai dan exitErr terisi, jadi pembaca yang
+// menunggu done aman membaca exitErr tanpa kunci tambahan.
+type openVPNProcess struct {
+	cmd             *exec.Cmd
+	hash            string
+	done            chan struct{}
+	startedAt       time.Time
+	exitedAt        time.Time
+	exitErr         error
+	intentionalStop bool
+	failedStart     bool
+}
+
+func (p *openVPNProcess) running() bool {
+	select {
+	case <-p.done:
+		return false
+	default:
+		return true
+	}
+}
+
+func openVPNConfigHash(config string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(config)))
+}
+
+func openVPNRestartDelay(restarts int) time.Duration {
+	if restarts < 1 {
+		restarts = 1
+	}
+	delay := time.Second << min(restarts, 5)
+	if delay > 30*time.Second {
+		delay = 30 * time.Second
+	}
+	return delay
+}
+
+func (a *Agent) openVPNStatus() map[string]any {
+	a.ovpnMu.Lock()
+	defer a.ovpnMu.Unlock()
+	status := map[string]any{
+		"desired":  a.ovpnDesired != nil,
+		"running":  false,
+		"restarts": a.ovpnRestarts,
+	}
+	if a.ovpn != nil {
+		status["running"] = a.ovpn.running()
+		if a.ovpn.cmd != nil && a.ovpn.cmd.Process != nil {
+			status["pid"] = a.ovpn.cmd.Process.Pid
+		}
+		status["started_at"] = a.ovpn.startedAt.UTC().Format(time.RFC3339)
+		if !a.ovpn.exitedAt.IsZero() {
+			status["last_exit_at"] = a.ovpn.exitedAt.UTC().Format(time.RFC3339)
+			if a.ovpn.exitErr != nil {
+				status["last_error"] = a.ovpn.exitErr.Error()
+			}
+		}
+	}
+	return status
+}
+
 func (a *Agent) applyOpenVPN(ctx context.Context, snapshot Snapshot) error {
 	ccdDir := a.path("ccd")
 	if err := os.MkdirAll(ccdDir, 0700); err != nil {
@@ -281,36 +357,53 @@ func (a *Agent) applyOpenVPN(ctx context.Context, snapshot Snapshot) error {
 	if err := writeAtomic(configPath, []byte(config), 0600); err != nil {
 		return err
 	}
-	ccdHash := hashDirectory(ccdDir)
-	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(config+ccdHash)))
-	if a.ovpnCmd != nil && a.ovpnCmd.Process != nil && a.ovpnHash == hash {
+	// Hash hanya konfigurasi server. Berkas CCD dan CRL dibaca
+	// OpenVPN pada tiap koneksi client, dan ccd-exclusive menolak
+	// client tanpa CCD, jadi provision, freeze, dan revoke satu
+	// tenant tidak perlu me-restart proses dan memutus semua tenant
+	// OpenVPN lain. Client lama yang dicabut dimatikan lewat
+	// killDisabledOpenVPNClients sesudah apply.
+	hash := openVPNConfigHash(config)
+	a.ovpnMu.Lock()
+	desired := snapshot
+	a.ovpnDesired = &desired
+	current := a.ovpn
+	a.ovpnMu.Unlock()
+	if current != nil && current.hash == hash && current.running() {
 		return nil
 	}
-	if a.ovpnCmd != nil && a.ovpnCmd.Process != nil {
-		_ = a.ovpnCmd.Process.Signal(os.Interrupt)
-		done := make(chan struct{})
-		go func() {
-			_ = a.ovpnCmd.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			_ = a.ovpnCmd.Process.Kill()
-			<-done
-		}
+	if current != nil && current.running() {
+		// Konfigurasi server benar benar berubah, misalnya port.
+		// Hanya keadaan ini yang me-restart semua client OpenVPN.
+		a.stopOpenVPN(current, false)
 	}
+	return a.startOpenVPN(ctx, snapshot, configPath, hash)
+}
+
+func (a *Agent) startOpenVPN(ctx context.Context, snapshot Snapshot, configPath, hash string) error {
 	_ = os.Remove(a.path("openvpn-management.sock"))
 	cmd := exec.Command("openvpn", "--config", configPath)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	cmd.Env = append(os.Environ(), "VPN_AGENT_STATE="+a.stateDir)
+	cmd.Env = append(os.Environ(), "VPN_AGENT_STATE="+a.stateDir, "TZ=UTC")
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	a.ovpnCmd = cmd
-	a.ovpnHash = hash
+	proc := &openVPNProcess{
+		cmd:       cmd,
+		hash:      hash,
+		done:      make(chan struct{}),
+		startedAt: time.Now(),
+	}
+	a.ovpnMu.Lock()
+	a.ovpn = proc
+	a.ovpnMu.Unlock()
+	go a.monitorOpenVPN(proc)
 	for i := 0; i < 50; i++ {
+		if !proc.running() {
+			<-proc.done
+			return fmt.Errorf("proses OpenVPN keluar saat start: %v", proc.exitErr)
+		}
 		if commandOK(ctx, "ip", "link", "show", ovpnInterface) {
 			_, _ = run(ctx, "ip", "addr", "replace", snapshot.HubIP+"/32", "dev", ovpnInterface)
 			_, _ = run(ctx, "ip", "link", "set", ovpnInterface, "up")
@@ -318,18 +411,73 @@ func (a *Agent) applyOpenVPN(ctx context.Context, snapshot Snapshot) error {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+	// Proses hidup tetapi interface tidak muncul bukan keadaan sehat.
+	// Matikan dan tandai gagal start supaya monitor tetap mencoba
+	// restart dengan backoff bila tidak ada apply lain yang mengambil
+	// alih, dan healthcheck melaporkan tidak sehat selama itu.
+	a.stopOpenVPN(proc, true)
 	return fmt.Errorf("interface OpenVPN tidak muncul")
 }
 
-func hashDirectory(dir string) string {
-	entries, _ := os.ReadDir(dir)
-	var names []string
-	for _, entry := range entries {
-		names = append(names, entry.Name())
+func (a *Agent) stopOpenVPN(proc *openVPNProcess, failedStart bool) {
+	a.ovpnMu.Lock()
+	proc.intentionalStop = true
+	proc.failedStart = failedStart
+	a.ovpnMu.Unlock()
+	if proc.cmd == nil || proc.cmd.Process == nil {
+		return
 	}
-	// Nama file cukup untuk mendeteksi tambah atau hapus peer. Isi file
-	// ditentukan alamat peer yang ikut snapshot.
-	return strings.Join(names, ",")
+	_ = proc.cmd.Process.Signal(os.Interrupt)
+	select {
+	case <-proc.done:
+	case <-time.After(5 * time.Second):
+		_ = proc.cmd.Process.Kill()
+		<-proc.done
+	}
+}
+
+// monitorOpenVPN adalah satu satunya pemanggil Wait untuk prosesnya,
+// jadi proses yang exit selalu terdeteksi dan tidak menjadi zombie
+// yang dianggap sehat. Exit tidak terduga di-restart dengan backoff
+// memakai snapshot keinginan terbaru, bukan salinan lama, supaya
+// revoke yang terjadi selama backoff tidak hidup lagi.
+func (a *Agent) monitorOpenVPN(proc *openVPNProcess) {
+	err := proc.cmd.Wait()
+	a.ovpnMu.Lock()
+	proc.exitedAt = time.Now()
+	proc.exitErr = err
+	intentional := proc.intentionalStop && !proc.failedStart
+	isCurrent := a.ovpn == proc
+	close(proc.done)
+	a.ovpnMu.Unlock()
+	if intentional || !isCurrent {
+		return
+	}
+	a.ovpnMu.Lock()
+	if time.Since(proc.startedAt) > time.Minute {
+		a.ovpnRestarts = 0
+	}
+	a.ovpnRestarts++
+	restarts := a.ovpnRestarts
+	a.ovpnMu.Unlock()
+	delay := openVPNRestartDelay(restarts)
+	log.Printf("OpenVPN keluar tidak terduga: %v, restart dalam %s (percobaan %d)", err, delay, restarts)
+	time.Sleep(delay)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.ovpnMu.Lock()
+	desired := a.ovpnDesired
+	current := a.ovpn
+	a.ovpnMu.Unlock()
+	if desired == nil || current != proc {
+		// Apply lain sudah memulai generasi baru selama backoff.
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := a.applyOpenVPN(ctx, *desired); err != nil {
+		log.Printf("restart OpenVPN gagal: %v", err)
+	}
 }
 
 func (a *Agent) writeCRL(snapshot Snapshot) error {
@@ -446,6 +594,13 @@ func (a *Agent) applyRoutes(ctx context.Context, snapshot Snapshot) error {
 
 func (a *Agent) firewallConfig(snapshot Snapshot) string {
 	var b strings.Builder
+	// add lalu flush lalu definisi tabel dalam satu berkas nft adalah
+	// satu transaksi kernel. Tabel lama tidak pernah dihapus pada
+	// perintah terpisah, jadi tidak ada jendela tanpa policy drop
+	// antara hapus dan muat. Bila transaksi gagal, aturan lama tetap
+	// berlaku utuh.
+	b.WriteString("add table inet mikhmon_vpn\n")
+	b.WriteString("flush table inet mikhmon_vpn\n")
 	b.WriteString("table inet mikhmon_vpn {\n")
 	b.WriteString("  chain input {\n")
 	b.WriteString("    type filter hook input priority 0; policy drop;\n")
@@ -526,7 +681,9 @@ func (a *Agent) applyFirewall(ctx context.Context, snapshot Snapshot) error {
 	if _, err := run(ctx, "nft", "-c", "-f", path); err != nil {
 		return err
 	}
-	_, _ = run(ctx, "nft", "delete", "table", "inet", "mikhmon_vpn")
+	// Satu nft -f untuk seluruh penggantian tabel. Jangan tambah
+	// delete table terpisah di sini, itu membuka jendela tanpa
+	// policy drop yang sedang diperbaiki.
 	if _, err := run(ctx, "nft", "-f", path); err != nil {
 		return err
 	}
@@ -578,20 +735,108 @@ func (a *Agent) peerStatuses(snapshot Snapshot) []map[string]any {
 			}
 		}
 	}
-	var statuses []map[string]any
+	ovpnClients := a.openVPNClients()
+	statuses := []map[string]any{}
 	for _, peer := range snapshot.Peers {
 		status := map[string]any{
 			"account_id": peer.AccountID,
 			"kind":       peer.Kind,
+			"protocol":   peer.Protocol,
 			"generation": peer.Generation,
 			"enabled":    peer.Enabled,
 		}
 		if ts := handshakes[peer.PublicKey]; ts > 0 {
 			status["last_handshake_at"] = time.Unix(ts, 0).UTC().Format(time.RFC3339)
 		}
+		if peer.Protocol == "openvpn" {
+			// Nama umum sertifikat sama dengan username peer, jadi
+			// baris status OpenVPN bisa dipetakan per tenant. Waktu
+			// tersambung sesi berjalan dicatat aplikasi sebagai
+			// handshake terakhir, sama seperti WireGuard.
+			client, connected := ovpnClients[peer.Username]
+			status["connected"] = connected
+			if connected && !client.connectedSince.IsZero() {
+				status["last_handshake_at"] = client.connectedSince.UTC().Format(time.RFC3339)
+			}
+		}
 		statuses = append(statuses, status)
 	}
 	return statuses
+}
+
+type openVPNClient struct {
+	connectedSince time.Time
+	bytesReceived  int64
+	bytesSent      int64
+}
+
+// openVPNClients membaca status file hanya bila proses generasi
+// sekarang benar benar berjalan. Berkas status lama di volume
+// persisten tidak boleh dilaporkan sebagai client yang tersambung
+// sesudah proses mati atau container dibuat ulang.
+func (a *Agent) openVPNClients() map[string]openVPNClient {
+	a.ovpnMu.Lock()
+	running := a.ovpn != nil && a.ovpn.running()
+	a.ovpnMu.Unlock()
+	if !running {
+		return map[string]openVPNClient{}
+	}
+	data, err := os.ReadFile(a.path("openvpn-status.log"))
+	if err != nil {
+		return map[string]openVPNClient{}
+	}
+	return parseOpenVPNStatus(string(data))
+}
+
+func parseOpenVPNStatus(data string) map[string]openVPNClient {
+	clients := map[string]openVPNClient{}
+	inClientList := false
+	for _, line := range strings.Split(data, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "CLIENT_LIST,") {
+			// status-version 2:
+			// CLIENT_LIST,CommonName,RealAddress,VirtualAddress,
+			// VirtualIPv6,BytesReceived,BytesSent,ConnectedSince,
+			// ConnectedSinceEpoch,Username,...
+			parts := strings.Split(line, ",")
+			if len(parts) < 9 || parts[1] == "" {
+				continue
+			}
+			client := openVPNClient{}
+			client.bytesReceived, _ = strconv.ParseInt(parts[5], 10, 64)
+			client.bytesSent, _ = strconv.ParseInt(parts[6], 10, 64)
+			if epoch, err := strconv.ParseInt(parts[8], 10, 64); err == nil && epoch > 0 {
+				client.connectedSince = time.Unix(epoch, 0).UTC()
+			}
+			clients[parts[1]] = client
+			continue
+		}
+		switch line {
+		case "OpenVPN CLIENT LIST":
+			inClientList = true
+			continue
+		case "ROUTING TABLE":
+			inClientList = false
+			continue
+		}
+		if !inClientList || strings.HasPrefix(line, "Updated,") || strings.HasPrefix(line, "Common Name,") {
+			continue
+		}
+		// status-version 1, masih diterima agar berkas status dari
+		// proses lama tetap terbaca selama peralihan.
+		parts := strings.Split(line, ",")
+		if len(parts) < 5 || parts[0] == "" {
+			continue
+		}
+		client := openVPNClient{}
+		client.bytesReceived, _ = strconv.ParseInt(parts[2], 10, 64)
+		client.bytesSent, _ = strconv.ParseInt(parts[3], 10, 64)
+		if connected, err := time.ParseInLocation("2006-01-02 15:04:05", parts[4], time.UTC); err == nil {
+			client.connectedSince = connected
+		}
+		clients[parts[0]] = client
+	}
+	return clients
 }
 
 var _ = hex.EncodeToString

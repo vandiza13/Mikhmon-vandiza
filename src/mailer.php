@@ -1,17 +1,61 @@
 <?php
 declare(strict_types=1);
 
+/**
+ * Validasi konfigurasi SMTP, fail closed. Nilai secure yang salah
+ * ketik tidak pernah jatuh ke koneksi plaintext lalu AUTH LOGIN,
+ * konfigurasi tidak valid berarti gagal kirim dan tercatat di log
+ * tanpa secret. Hanya tls (STARTTLS) dan ssl (TLS langsung) yang
+ * diterima, none hanya di luar production untuk pengembangan lokal.
+ */
+function smtp_config_error(): ?string {
+    $host = trim(envv('MIKHMON_SMTP_HOST'));
+    $portRaw = trim(envv('MIKHMON_SMTP_PORT', '587'));
+    $user = envv('MIKHMON_SMTP_USER');
+    $pass = envv('MIKHMON_SMTP_PASSWORD');
+    $from = trim(envv('MIKHMON_MAIL_FROM', 'mikhmon@vandiza.com'));
+    $fromName = envv('MIKHMON_MAIL_FROM_NAME', 'Vandiza Tech');
+    $secure = strtolower(trim(envv('MIKHMON_SMTP_SECURE', 'tls')));
+    $hello = trim(envv('MIKHMON_MAIL_HELO', 'vandiza.com'));
+    if ($host === '' || $user === '' || $pass === '') {
+        return 'SMTP belum dikonfigurasi.';
+    }
+    if (!in_array($secure, ['tls', 'ssl'], true)
+        && !($secure === 'none' && app_env() !== 'production')) {
+        return 'MIKHMON_SMTP_SECURE tidak valid, isi tls atau ssl.';
+    }
+    if (!preg_match('/^[0-9]{1,5}$/', $portRaw)
+        || (int)$portRaw < 1 || (int)$portRaw > 65535) {
+        return 'MIKHMON_SMTP_PORT tidak valid.';
+    }
+    if (!filter_var($host, FILTER_VALIDATE_IP)
+        && !preg_match('/^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i', $host)) {
+        return 'MIKHMON_SMTP_HOST tidak valid.';
+    }
+    if (!filter_var($from, FILTER_VALIDATE_EMAIL)
+        || preg_match('/[\r\n]/', $fromName)
+        || !preg_match('/^[a-z0-9.-]+$/i', $hello)) {
+        return 'Konfigurasi pengirim SMTP tidak valid.';
+    }
+    return null;
+}
 function smtp_send(string $recipient, string $subject, string $body): array {
-    $host = envv('MIKHMON_SMTP_HOST');
+    $configError = smtp_config_error();
+    if ($configError !== null) {
+        error_log('smtp gagal kirim, konfigurasi tidak valid: ' . $configError);
+        return ['ok' => false, 'message' => $configError];
+    }
+    if (!filter_var($recipient, FILTER_VALIDATE_EMAIL)) {
+        error_log('smtp gagal kirim, alamat penerima tidak valid');
+        return ['ok' => false, 'message' => 'Alamat penerima email tidak valid.'];
+    }
+    $host = trim(envv('MIKHMON_SMTP_HOST'));
     $port = (int)envv('MIKHMON_SMTP_PORT', '587');
     $user = envv('MIKHMON_SMTP_USER');
     $pass = envv('MIKHMON_SMTP_PASSWORD');
-    $from = envv('MIKHMON_MAIL_FROM', 'mikhmon@vandiza.com');
+    $from = trim(envv('MIKHMON_MAIL_FROM', 'mikhmon@vandiza.com'));
     $fromName = envv('MIKHMON_MAIL_FROM_NAME', 'Vandiza Tech');
-    $secure = strtolower(envv('MIKHMON_SMTP_SECURE', 'tls'));
-    if ($host === '' || $user === '' || $pass === '') {
-        return ['ok' => false, 'message' => 'SMTP belum dikonfigurasi.'];
-    }
+    $secure = strtolower(trim(envv('MIKHMON_SMTP_SECURE', 'tls')));
     $target = ($secure === 'ssl' ? 'ssl' : 'tcp') . "://$host:$port";
     $errno = 0; $errstr = '';
     $sock = @stream_socket_client($target, $errno, $errstr, 15, STREAM_CLIENT_CONNECT,
@@ -20,8 +64,12 @@ function smtp_send(string $recipient, string $subject, string $body): array {
     stream_set_timeout($sock, 15);
     $read = function () use ($sock): string {
         $out = '';
+        $lines = 0;
         while (($line = fgets($sock, 1024)) !== false) {
             $out .= $line;
+            if (++$lines > 100 || strlen($out) > 65536) {
+                throw new RuntimeException('Respons SMTP terlalu besar.');
+            }
             if (strlen($line) >= 4 && $line[3] === ' ') break;
         }
         return $out;

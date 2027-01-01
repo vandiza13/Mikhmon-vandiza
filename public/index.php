@@ -16,8 +16,13 @@ if (file_exists(dirname(__DIR__) . '/src/voucher_themes.php')) require dirname(_
 if (file_exists(dirname(__DIR__) . '/src/hotspot_themes.php')) require dirname(__DIR__) . '/src/hotspot_themes.php';
 
 $isHttps = request_is_https();
+// Production selalu HTTPS di depan proxy. Cookie sesi Secure dan HSTS
+// dipaksa pada production, tidak bergantung pada deteksi skema
+// permintaan, agar header proxy yang hilang tidak menurunkan keamanan.
+$isProduction = app_env() === 'production';
 session_name('mikhmon_sesi');
-session_set_cookie_params(['httponly' => true, 'samesite' => 'Lax', 'secure' => $isHttps]);
+session_set_cookie_params(['httponly' => true, 'samesite' => 'Lax',
+    'secure' => $isHttps || $isProduction]);
 session_start();
 if ((!empty($_SESSION['last_seen']) && time() - (int)$_SESSION['last_seen'] > 43200) || (!empty($_SESSION['created_at']) && time() - (int)$_SESSION['created_at'] > 604800)) { $_SESSION = []; session_destroy(); session_start(); }
 if (empty($_SESSION['created_at'])) $_SESSION['created_at'] = time();
@@ -27,7 +32,7 @@ header('X-Frame-Options: SAMEORIGIN');
 header('Referrer-Policy: same-origin');
 header("Content-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'self'; base-uri 'self'; form-action 'self' https://accounts.google.com; frame-ancestors 'self'");
 header('Permissions-Policy: camera=(), microphone=(), geolocation=()');
-if ($isHttps) header('Strict-Transport-Security: max-age=31536000; includeSubDomains');
+if ($isHttps || $isProduction) header('Strict-Transport-Security: max-age=31536000; includeSubDomains');
 
 $path = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/';
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
@@ -184,11 +189,10 @@ function google_unavailable(): never {
     exit;
 }
 function require_admin_full(): array {
-    if (!admin_second_factor_ready()) {
+    $preflight = admin_access_preflight_error();
+    if ($preflight !== null) {
         http_response_code(503);
-        exit('Panel admin ditutup. MIKHMON_ADMIN_ACCESS_MODE tidak valid. '
-            . 'Isi totp untuk mode normal, atau off hanya untuk darurat '
-            . 'dari environment server, lalu deploy ulang.');
+        exit($preflight);
     }
     $acc = account();
     if (!$acc) {
@@ -361,6 +365,8 @@ if ($path === '/readyz' && $method === 'GET') {
     try {
         central_db()->query('SELECT 1');
         if (!is_writable(storage_dir())) throw new RuntimeException('Storage tidak bisa ditulis.');
+        $preflight = admin_access_preflight_error();
+        if ($preflight !== null) throw new RuntimeException($preflight);
         header('Content-Type: application/json');
         echo json_encode(['ok' => true, 'version' => app_version(), 'database' => 'ok', 'storage' => 'ok']);
     } catch (Throwable $ex) {
@@ -540,7 +546,8 @@ if ($path === '/auth/google/callback') {
             redirect('/admin/aktivasi-totp');
         }
         if ($mode !== 'off') {
-            flash('Panel admin ditutup. Mode faktor kedua admin tidak valid pada environment server.', 'err');
+            flash(admin_access_preflight_error()
+                ?? 'Panel admin ditutup. Mode faktor kedua admin tidak valid pada environment server.', 'err');
             redirect('/masuk');
         }
         start_account_session($acc);
@@ -676,7 +683,8 @@ if ($path === '/masuk') {
             if ($mode !== 'off') {
                 login_record_success($email, $acc, 'admin_totp_login_gagal',
                     'mode akses tidak valid ip ' . client_ip(), false);
-                flash('Panel admin ditutup. Mode faktor kedua admin tidak valid pada environment server.', 'err');
+                flash(admin_access_preflight_error()
+                    ?? 'Panel admin ditutup. Mode faktor kedua admin tidak valid pada environment server.', 'err');
                 redirect('/masuk');
             }
             login_record_success($email, $acc, 'login');
@@ -872,6 +880,13 @@ if ($path === '/admin/recovery-codes') {
 if ($path === '/verifikasi-email') {
     header('Referrer-Policy: no-referrer');
     header('Cache-Control: no-store');
+    // Token hanya diterima lewat fragment tautan email lalu POST.
+    // Token pada query string ditolak dan dibersihkan dari alamat,
+    // karena query string tercatat pada access log server.
+    if (isset($_GET['token'])) {
+        flash('Tautan verifikasi itu tidak berlaku. Buka tautan terbaru dari email Anda, atau minta tautan baru di bawah ini.', 'err');
+        redirect('/verifikasi-email');
+    }
     $acc = account();
     $sessionVerified = $acc && account_email_verified($acc);
     if ($method === 'POST') {
@@ -934,7 +949,6 @@ if ($path === '/verifikasi-email') {
         flash('Bila email terdaftar dan belum terverifikasi, tautan verifikasi baru sudah dikirim. Periksa kotak masuk dan folder spam.');
         redirect('/verifikasi-email');
     }
-    $token = (string)($_GET['token'] ?? '');
     $body = '<div class="card form-narrow"><h1>Verifikasi email Anda</h1>'
         . '<p class="muted">Masa coba gratis full 1 bulan (30 hari) mulai sesudah email terverifikasi. '
         . 'Sebelum itu, trial penuh, router nyata, VPN, dan pembayaran masih terkunci agar akun tidak disalahgunakan.</p>'
@@ -946,7 +960,7 @@ if ($path === '/verifikasi-email') {
         . '<form method="post">' . csrf_field()
         . '<input type="hidden" name="action" value="konfirmasi">'
         . '<label>Kode verifikasi dari tautan email</label>'
-        . '<input name="token" value="' . e($token) . '" autocomplete="off" spellcheck="false" placeholder="Terisi otomatis dari tautan email">'
+        . '<input name="token" value="" autocomplete="off" spellcheck="false" placeholder="Terisi otomatis dari tautan email">'
         . '<label for="verifikasi-password">Buat kata sandi baru</label>'
         . '<input id="verifikasi-password" name="password" type="password" required minlength="10" autocomplete="new-password" placeholder="Minimal 10 karakter">'
         . '<p class="small muted">Demi keamanan, kata sandi yang dibuat sebelum email terverifikasi dicabut saat verifikasi dan sesi lama dikeluarkan. Kata sandi baru ini yang dipakai masuk sesudahnya.</p>'
@@ -991,7 +1005,13 @@ if ($path === '/lupa-kata-sandi') {
 if ($path === '/reset-kata-sandi') {
     header('Referrer-Policy: no-referrer');
     header('Cache-Control: no-store');
-    $token = (string)($_GET['token'] ?? $_POST['token'] ?? '');
+    // Token hanya diterima lewat fragment tautan email lalu POST,
+    // tidak pernah lewat query string yang tercatat access log.
+    if (isset($_GET['token'])) {
+        flash('Tautan reset itu tidak berlaku. Minta tautan reset baru dari halaman lupa kata sandi.', 'err');
+        redirect('/lupa-kata-sandi');
+    }
+    $token = (string)($_POST['token'] ?? '');
     if ($method === 'POST') {
         check_csrf();
         $ip = client_ip();
@@ -1852,9 +1872,48 @@ if (str_starts_with($path, '/app')) {
 
     if ($path === '/app/remote') {
         vpn_schema();
+        $revealedScript = '';
         if ($method === 'POST') {
             check_csrf();
             $action = (string)($_POST['action'] ?? '');
+            // Reveal script router dan konfigurasi owner memuat private
+            // key. Sesi login saja tidak cukup, wajib kata sandi segar
+            // pada aksi ini, langganan masih aktif, respons no-store,
+            // dan setiap reveal tercatat di audit log.
+            if (in_array($action, ['lihat_script', 'unduh_owner'], true)) {
+                if (!subscription_active($acc)) {
+                    flash('Langganan Anda sudah berakhir. Perpanjang dulu untuk melihat script router atau mengunduh konfigurasi owner.', 'err');
+                    redirect('/app/langganan');
+                }
+                if (!expensive_rate_allow('vpn-reveal', (int)$acc['id'], 10, 3600, 30, 3600)) {
+                    flash('Permintaan melihat secret VPN sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
+                    redirect('/app/remote');
+                }
+                if (!account_password_fresh_confirm($acc,
+                    (string)($_POST['reveal_password'] ?? ''), $action)) {
+                    flash('Kata sandi salah. Secret VPN tidak ditampilkan.', 'err');
+                    redirect('/app/remote');
+                }
+                header('Referrer-Policy: no-referrer');
+                header('Cache-Control: no-store');
+                header('Pragma: no-cache');
+                if ($action === 'unduh_owner') {
+                    $config = vpn_owner_config($acc);
+                    if ($config === '') { http_response_code(404); exit('Konfigurasi owner belum ada.'); }
+                    audit((int)$acc['id'], 'vpn_owner_config_unduh', 'reveal kata sandi segar ip ' . client_ip());
+                    header('Content-Type: text/plain; charset=utf-8');
+                    header('Content-Disposition: attachment; filename="vandiza-mikhmon-owner.conf"');
+                    echo $config;
+                    exit;
+                }
+                $revealedScript = vpn_router_script($acc);
+                if ($revealedScript === '') {
+                    flash('Script router belum ada. Buat VPN router dulu.', 'err');
+                    redirect('/app/remote');
+                }
+                audit((int)$acc['id'], 'vpn_router_script_reveal', 'reveal kata sandi segar ip ' . client_ip());
+                goto remote_render;
+            }
             $vpnRateOk = in_array($action, ['cabut_router','cabut_owner'], true)
                 ? expensive_rate_allow('vpn-cabut', (int)$acc['id'], 10, 3600, 30, 3600)
                 : expensive_rate_allow('vpn-buat-rotasi', (int)$acc['id'], 10, 3600, 30, 3600);
@@ -1867,11 +1926,11 @@ if (str_starts_with($path, '/app')) {
                     $protocol = (($_POST['routeros'] ?? '7') === '6') ? 'openvpn' : 'wireguard';
                     $apiPort = max(1, min(65535, (int)($_POST['api_port'] ?? 8728)));
                     vpn_provision($acc, 'router', $protocol, $apiPort);
-                    flash('VPN router aktif. Salin script di bawah ke Terminal Winbox.');
+                    flash('VPN router aktif. Masukkan kata sandi Anda di bawah untuk melihat script, lalu salin ke Terminal Winbox.');
                 } elseif ($action === 'buat_owner' || $action === 'rotasi_owner') {
                     $allocation = vpn_allocation((int)$acc['id']);
                     vpn_provision($acc, 'owner', 'wireguard', (int)($allocation['api_port'] ?? 8728));
-                    flash('VPN owner aktif. Unduh konfigurasinya dan jaga seperti kata sandi.');
+                    flash('VPN owner aktif. Masukkan kata sandi Anda untuk mengunduh konfigurasinya dan jaga seperti kata sandi.');
                 } elseif ($action === 'cabut_router') {
                     vpn_revoke($acc, 'router');
                     flash('VPN router dicabut dan sesi aktif diputus.');
@@ -1887,17 +1946,12 @@ if (str_starts_with($path, '/app')) {
             redirect('/app/remote');
         }
         if (($_GET['unduh'] ?? '') === 'owner') {
-            if (!expensive_rate_allow('unduh-vpn-owner', (int)$acc['id'], 20, 3600, 40, 3600)) {
-                http_response_code(429); exit('Unduhan sedang dibatasi. Tunggu sebentar lalu coba lagi.');
-            }
-            $config = vpn_owner_config($acc);
-            if ($config === '') { http_response_code(404); exit('Konfigurasi owner belum ada.'); }
-            audit((int)$acc['id'], 'vpn_owner_config_unduh', 'ip ' . client_ip());
-            header('Content-Type: text/plain; charset=utf-8');
-            header('Content-Disposition: attachment; filename="vandiza-mikhmon-owner.conf"');
-            echo $config;
-            exit;
+            // Unduhan lama lewat GET ditutup. Konfigurasi owner memuat
+            // private key, hanya keluar lewat POST kata sandi segar.
+            flash('Masukkan kata sandi Anda pada formulir unduh konfigurasi owner di bawah ini.', 'err');
+            redirect('/app/remote');
         }
+        remote_render:
         $allocation = vpn_allocation((int)$acc['id']);
         $routerPeer = vpn_peer((int)$acc['id'], 'router');
         $ownerPeer = vpn_peer((int)$acc['id'], 'owner');
@@ -1917,17 +1971,30 @@ if (str_starts_with($path, '/app')) {
             . '<p class="small muted">Port custom Anda dipertahankan. Klik ini langsung membuat peer dan firewall di hub, script muncul sesudah agent mengonfirmasi.</p>'
             . '<p class="row"><button class="btn" name="action" value="' . ($routerPeer ? 'rotasi_router' : 'buat_router') . '">' . ($routerPeer ? 'Rotasi VPN router' : 'Buat VPN') . '</button>'
             . ($routerPeer ? '<button class="btn ghost" name="action" value="cabut_router">Cabut VPN router</button>' : '') . '</p></form></div>';
-        $script = vpn_router_script($acc);
-        if ($script !== '') {
-            $body .= '<div class="card"><h2>Script router Anda</h2><p class="muted">Salin ke Terminal Winbox. Script ini hanya untuk akun Anda dan aman dijalankan ulang.</p>'
-                . '<textarea readonly rows="18" style="width:100%;font-family:monospace">' . e($script) . '</textarea></div>';
+        if ($revealedScript !== '') {
+            $body .= '<div class="card"><h2>Script router Anda</h2><p class="muted">Salin ke Terminal Winbox. Script ini memuat kunci privat router Anda, hanya untuk akun Anda, aman dijalankan ulang, dan jangan dibagikan.</p>'
+                . '<textarea readonly rows="18" style="width:100%;font-family:monospace">' . e($revealedScript) . '</textarea></div>';
+        } elseif ($routerPeer && subscription_active($acc)) {
+            $body .= '<div class="card"><h2>Script router Anda</h2><p class="muted">Script memuat kunci privat router, jadi kata sandi akun wajib diisi ulang untuk melihatnya. Bila Anda masuk dengan Google dan belum punya kata sandi, buat dulu lewat reset kata sandi.</p>'
+                . '<form method="post" class="row">' . csrf_field()
+                . '<input type="password" name="reveal_password" required autocomplete="current-password" placeholder="Kata sandi akun" style="min-width:240px">'
+                . '<button class="btn ghost" name="action" value="lihat_script">Lihat script router</button></form></div>';
+        } elseif ($routerPeer) {
+            $body .= '<div class="card"><h2>Script router Anda</h2><p class="muted">Langganan Anda sudah berakhir, script router tidak ditampilkan. Perpanjang langganan untuk membuka lagi akses VPN Remote.</p></div>';
         }
         if (($acc['plan'] ?? '') === 'plus') {
             $body .= '<div class="card"><h2>VPN owner untuk Winbox</h2><p class="muted">Owner hanya boleh membuka Winbox dan API router Anda sendiri.</p>'
                 . '<form method="post" class="row">' . csrf_field()
                 . '<button class="btn" name="action" value="' . ($ownerPeer ? 'rotasi_owner' : 'buat_owner') . '">' . ($ownerPeer ? 'Rotasi VPN owner' : 'Buat VPN owner') . '</button>'
-                . ($ownerPeer ? '<a class="btn ghost" href="/app/remote?unduh=owner">Unduh konfigurasi WireGuard</a><button class="btn ghost" name="action" value="cabut_owner">Cabut VPN owner</button>' : '')
-                . '</form></div>';
+                . ($ownerPeer ? '<button class="btn ghost" name="action" value="cabut_owner">Cabut VPN owner</button>' : '')
+                . '</form>'
+                . ($ownerPeer && subscription_active($acc)
+                    ? '<p class="muted small">Konfigurasi memuat kunci privat owner, jadi kata sandi akun wajib diisi ulang untuk mengunduhnya.</p>'
+                        . '<form method="post" class="row">' . csrf_field()
+                        . '<input type="password" name="reveal_password" required autocomplete="current-password" placeholder="Kata sandi akun" style="min-width:240px">'
+                        . '<button class="btn ghost" name="action" value="unduh_owner">Unduh konfigurasi WireGuard</button></form>'
+                    : ($ownerPeer ? '<p class="muted small">Langganan Anda sudah berakhir, konfigurasi owner tidak bisa diunduh. Perpanjang langganan untuk membuka lagi.</p>' : ''))
+                . '</div>';
         } else {
             $body .= '<div class="card"><h2>Plus Remote</h2><p class="muted">Paket Standar mendapat VPN router untuk API. VPN owner untuk Winbox tersedia di paket Plus Remote.</p></div>';
         }

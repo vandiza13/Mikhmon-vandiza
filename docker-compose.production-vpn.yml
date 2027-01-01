@@ -1,7 +1,7 @@
 # VPN Plus Remote production Mikhmon di Vandiza-server-02.
 # Lapisan ini dipakai sesudah docker-compose.yml dan override production
 # server (jaringan internal 172.30.77.0/24, egress 172.30.78.0/24, proxy
-# loopback ke app 172.30.77.10:8080, worker 172.30.77.11).
+# loopback ke app 172.30.77.10:8080).
 #
 # Jalur resmi hanya lewat scripts/deploy.sh dengan
 # MIKHMON_DEPLOY_PROFILE=production-vpn dan
@@ -9,19 +9,34 @@
 # scripts/compose_profile.sh menyusun urutan berkas base, override
 # server, lalu berkas ini, dan menolak profil staging pada
 # production. Jangan menjalankan compose staging
-# docker-compose.vpn.yml di server-02, topologinya berlawanan.
-# Override server tidak masuk Git karena memuat topologi host,
-# tetapi isinya wajib dibuktikan dari render compose sebelum deploy:
-# app 172.30.77.10, worker 172.30.77.11, agent network_mode
-# service:mikhmon, port publik hanya 51820/udp dan 1195/tcp.
+# docker-compose.vpn.yml di server-02, pemilik namespace jaringannya
+# berlawanan. Override server tidak masuk Git karena memuat topologi
+# host, tetapi hasil render compose wajib dibuktikan sebelum deploy:
+# app 172.30.77.10, agent dan worker network_mode service:mikhmon,
+# worker tanpa jaringan dan alamat tetap sendiri, port publik hanya
+# 51820/udp dan 1195/tcp. Pemeriksaan render di scripts dan runbook
+# yang masih menuntut alamat tetap worker lama wajib disesuaikan
+# dengan topologi ini sebelum deploy, jangan dipaksakan kembali.
 #
-# Agent berbagi namespace jaringan app supaya koneksi API aplikasi ke
-# router tenant berasal dari 10.77.0.3 dan firewall nft agent berlaku
-# untuk seluruh namespace itu: input policy drop, hanya WireGuard
-# 51820/udp, OpenVPN 1195/tcp, agent dari worker, dan app dari proxy
-# gateway yang diterima. Forward hanya app dan god ke API router,
-# owner Plus hanya ke Winbox dan API router sendiri. Tenant tidak bisa
-# menjangkau tenant lain, host, jaringan privat, atau internet lewat VPN.
+# Agent dan worker berbagi namespace jaringan app, sama seperti
+# staging yang berbagi namespace agent, supaya koneksi API app dan
+# retry sinkronisasi worker ke router tenant sama sama berasal dari
+# 10.77.0.3 lewat route yang dipasang agent. Worker terpisah tidak
+# punya route ke 10.77.0.0/16 dan paketnya akan jatuh di forward
+# policy drop, jadi antrean voucher router VPN tidak akan pernah
+# sampai. Firewall nft agent berlaku untuk seluruh namespace itu:
+# input policy drop, hanya WireGuard 51820/udp, OpenVPN 1195/tcp,
+# agent loopback, dan app dari proxy gateway yang diterima. Output
+# app dan worker hanya boleh ke port API router tenant aktif, selain
+# itu ke jaringan VPN dibuang. Forward hanya god ke API dan Winbox
+# router, owner Plus hanya ke Winbox dan API router sendiri. Tenant
+# tidak bisa menjangkau tenant lain, host, jaringan privat, atau
+# internet lewat VPN. Worker tetap cap_drop ALL, jadi berbagi
+# namespace tidak memberinya hak mengubah route atau firewall.
+#
+# Karena namespace dipakai bersama, app, agent, dan worker wajib
+# dibuat ulang bersama. Membuat ulang app sendirian meninggalkan
+# agent dan worker di namespace lama yang sudah mati.
 #
 # Token agent wajib ada di .env server, tidak pernah masuk Git.
 services:
@@ -36,16 +51,26 @@ services:
       MIKHMON_VPN_AGENT_URL: http://127.0.0.1:8797
       MIKHMON_VPN_AGENT_TOKEN: ${MIKHMON_VPN_AGENT_TOKEN:?isi token agent VPN minimal 32 karakter}
   worker:
+    ports: !override []
+    networks: !override []
+    network_mode: service:mikhmon
+    depends_on:
+      mikhmon:
+        condition: service_started
     environment:
       MIKHMON_VPN_ENDPOINT: vpn.mikhmon.vandiza.com
       MIKHMON_VPN_WIREGUARD_PORT: "51820"
       MIKHMON_VPN_OPENVPN_PORT: "1195"
-      MIKHMON_VPN_AGENT_URL: http://172.30.77.10:8797
+      MIKHMON_VPN_AGENT_URL: http://127.0.0.1:8797
       MIKHMON_VPN_AGENT_TOKEN: ${MIKHMON_VPN_AGENT_TOKEN:?isi token agent VPN minimal 32 karakter}
   vpn-agent:
     build:
       context: ./agent
-    image: mikhmon-vpn-agent:${MIKHMON_VPN_IMAGE_TAG:-production}
+    # Tag mengikuti MIKHMON_IMAGE_TAG yang diisi deploy sebagai
+    # versi plus commit, sama seperti staging dan image aplikasi.
+    # Tag production yang selalu ditimpa membuat rollback agent tidak
+    # bisa dibedakan versinya.
+    image: mikhmon-vpn-agent:${MIKHMON_IMAGE_TAG:-0.13.0}
     container_name: mikhmon-production-vpn-agent
     restart: unless-stopped
     logging:
@@ -59,8 +84,10 @@ services:
         condition: service_started
     environment:
       VPN_AGENT_TOKEN: ${MIKHMON_VPN_AGENT_TOKEN:?isi token agent VPN minimal 32 karakter}
-      VPN_AGENT_LISTEN: 0.0.0.0:8797
-      VPN_AGENT_ALLOW_CIDR: 172.30.77.11/32
+      # App dan worker satu namespace, jadi agent cukup loopback.
+      # Tidak ada lagi pemanggil dari jaringan Docker.
+      VPN_AGENT_LISTEN: 127.0.0.1:8797
+      VPN_AGENT_ALLOW_CIDR: 127.0.0.1/32
       VPN_APP_PORT: "8080"
       VPN_APP_ALLOW_CIDR: 172.30.77.1/32
       VPN_AGENT_STATE: /var/lib/mikhmon-vpn

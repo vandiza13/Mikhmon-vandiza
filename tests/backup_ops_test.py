@@ -212,8 +212,8 @@ for path in ["deploy/systemd/mikhmon-backup.service",
              "deploy/monitoring/alert.env.example",
              "docs/backup-restore-rollback-monitoring.md"]:
     check("berkas ada " + path, (ROOT / path).is_file())
-check("timer backup placeholder user host",
-      "GANTI_USER_HOST" in read("deploy/systemd/mikhmon-backup.service"))
+check("timer backup nilai production nyata tanpa placeholder",
+      "GANTI_USER_HOST" not in read("deploy/systemd/mikhmon-backup.service"))
 compose = read("docker-compose.yml")
 check("compose meneruskan commit dan tahan antrean",
       compose.count("MIKHMON_GIT_COMMIT") >= 4 and "MIKHMON_QUEUE_HOLD" in compose)

@@ -262,9 +262,9 @@ $db->prepare("UPDATE payment_orders SET closed_at=? WHERE id=?")
     ->execute([date('c', time() - 15 * 86400), (int)$orderReject['id']]);
 check('kode lepas sesudah karantina lewat',
     !isset(qris_used_unique_codes($db)[(int)$orderReject['unique_code']]));
-$usedBefore = qris_used_unique_codes($db);
+$usedBefore = qris_used_unique_codes($db, 60000);
 $orderAfterQuarantine = create_payment_order($accForPay, 'standar', 6);
-check('order baru tidak memakai kode terbuka atau karantina',
+check('order baru tidak memakai total terbuka atau karantina untuk harga dasarnya',
     !isset($usedBefore[(int)$orderAfterQuarantine['unique_code']]));
 $orderExpire = create_payment_order($accForPay, 'plus', 3);
 $db->prepare("UPDATE payment_orders SET expires_at=? WHERE reference=?")
@@ -453,6 +453,15 @@ check('script firewall VPN memakai address-list bukan src-address daftar koma',
     str_contains($scriptA, 'src-address-list="vandiza-mikhmon-api"')
     && str_contains($scriptA, 'list="vandiza-mikhmon-api" address="10.77.0.3"')
     && !str_contains($scriptA, 'src-address="10.77.0.2,'));
+check('script VPN memastikan service api dan winbox pada port tenant',
+    str_contains($scriptA, 'set [find name="api"] port=1011 disabled=no')
+    && str_contains($scriptA, 'set [find name="winbox"] port=8291 disabled=no'));
+check('script VPN memaksa urutan firewall accept di atas drop',
+    strpos($scriptA, 'move [find comment="Vandiza Mikhmon Drop"] destination=0')
+        < strpos($scriptA, 'move [find comment="Vandiza Mikhmon API"] destination=0')
+    && strpos($scriptA, 'move [find comment="Vandiza Mikhmon API"] destination=0')
+        < strpos($scriptA, 'move [find comment="Vandiza Mikhmon Established"] destination=0')
+    && str_contains($scriptA, 'set [find comment="Vandiza Mikhmon Drop"] chain=input action=drop'));
 $storedSecret = $db->query("SELECT secret_enc FROM vpn_peers WHERE account_id=$a AND kind='router'")->fetch()['secret_enc'];
 check('secret VPN tenant tersimpan terenkripsi', !str_contains($storedSecret, 'private-a'));
 $snapshot = vpn_desired_snapshot(99);
@@ -1481,5 +1490,128 @@ putenv('MIKHMON_GOOGLE_CLIENT_ID=');
 putenv('MIKHMON_GOOGLE_CLIENT_SECRET=');
 $_SESSION = [];
 
+
+// Regresi audit keamanan sisa: TOTP production, SMTP, SSRF, QRIS per
+// total, batas order, sync kedaluwarsa, dan reveal secret.
+putenv('MIKHMON_ENV=production');
+putenv('MIKHMON_ADMIN_ACCESS_MODE=');
+putenv('MIKHMON_ADMIN_ACCESS_EMERGENCY_OFF=');
+check('TOTP production environment kosong berarti totp bukan off',
+    admin_access_mode() === 'totp' && admin_access_preflight_error() === null);
+putenv('MIKHMON_ADMIN_ACCESS_MODE=off');
+check('TOTP production off tanpa darurat gagal tertutup dengan pesan jelas',
+    admin_access_mode() !== 'off' && !admin_second_factor_ready()
+    && str_contains((string)admin_access_preflight_error(), 'EMERGENCY_OFF'));
+putenv('MIKHMON_ADMIN_ACCESS_EMERGENCY_OFF=1');
+check('TOTP production off darurat butuh dua environment',
+    admin_access_mode() === 'off' && admin_access_preflight_error() === null);
+putenv('MIKHMON_ADMIN_ACCESS_MODE=mode-aneh');
+check('TOTP production mode salah ketik gagal tertutup',
+    admin_access_preflight_error() !== null && !admin_second_factor_ready());
+putenv('MIKHMON_ENV=testing');
+putenv('MIKHMON_ADMIN_ACCESS_MODE=off');
+putenv('MIKHMON_ADMIN_ACCESS_EMERGENCY_OFF=');
+
+putenv('MIKHMON_SMTP_HOST=smtp.contoh.test');
+putenv('MIKHMON_SMTP_USER=pengirim@contoh.test');
+putenv('MIKHMON_SMTP_PASSWORD=rahasia-uji');
+putenv('MIKHMON_SMTP_PORT=587');
+putenv('MIKHMON_SMTP_SECURE=tlss');
+check('SMTP secure salah ketik gagal tertutup bukan plaintext',
+    smtp_config_error() !== null
+    && smtp_send('tujuan@contoh.test', 'Uji', 'Isi')['ok'] === false);
+putenv('MIKHMON_SMTP_SECURE=tls');
+check('SMTP secure tls konfigurasi valid', smtp_config_error() === null);
+putenv('MIKHMON_SMTP_SECURE=none');
+putenv('MIKHMON_ENV=production');
+check('SMTP plaintext ditolak pada production', smtp_config_error() !== null);
+putenv('MIKHMON_ENV=testing');
+putenv('MIKHMON_SMTP_SECURE=tls');
+putenv('MIKHMON_SMTP_PORT=abc');
+check('SMTP port salah ketik gagal tertutup', smtp_config_error() !== null);
+putenv('MIKHMON_SMTP_HOST=');
+putenv('MIKHMON_SMTP_USER=');
+putenv('MIKHMON_SMTP_PASSWORD=');
+putenv('MIKHMON_SMTP_PORT=');
+putenv('MIKHMON_SMTP_SECURE=');
+
+check('SSRF denylist CGNAT multicast link-local metadata dan mapped',
+    host_is_public('100.64.1.1') === false
+    && host_is_public('100.100.100.200') === false
+    && host_is_public('224.0.0.1') === false
+    && host_is_public('169.254.169.254') === false
+    && host_is_public('fe80::1') === false
+    && host_is_public('fd00:ec2::254') === false
+    && host_is_public('::ffff:127.0.0.1') === false
+    && host_is_public('192.0.2.1') === false
+    && host_is_public('metadata.google.internal') === false);
+putenv('MIKHMON_OWN_IPS=8.8.4.4');
+check('SSRF alamat host sendiri ditolak', host_is_public('8.8.4.4') === false);
+putenv('MIKHMON_OWN_IPS=');
+check('SSRF alamat publik biasa tetap diterima', host_is_public('8.8.4.4') === true);
+check('batas respons RouterOS deadline baris dan byte terpasang',
+    routeros_response_limits()['deadline_seconds'] > 0
+    && routeros_response_limits()['max_rows'] > 0
+    && routeros_response_limits()['max_bytes'] > 0);
+
+$syncExpiredId = buat_tenant($db, 'sync-kedaluwarsa@test.local',
+    date('Y-m-d', strtotime('-1 day')));
+$dbSyncExpired = tenant_db($syncExpiredId);
+enqueue_sync_job($dbSyncExpired, 'voucher_batch', ['batch' => 'batch-kedaluwarsa']);
+check('sync worker tidak menyentuh router tenant kedaluwarsa',
+    process_sync_jobs_for_tenant($syncExpiredId)['blocked'] === 1
+    && $dbSyncExpired->query("SELECT status FROM sync_jobs ORDER BY id DESC LIMIT 1")
+        ->fetch()['status'] === 'pending');
+
+$limitTenantId = buat_tenant($db, 'limit-order@test.local',
+    date('Y-m-d', strtotime('+30 days')));
+$accLimit = account_by_id_auth($limitTenantId);
+$limitOrders = [];
+foreach ([1, 3, 6, 12] as $bulanUji) {
+    $limitOrders[] = create_payment_order($accLimit, 'standar', $bulanUji);
+}
+$orderKelima = create_payment_order($accLimit, 'plus', 1);
+$orderSamaLagi = create_payment_order($accLimit, 'standar', 1);
+check('order terbuka per akun dibatasi tetapi order sama tetap dipakai ulang',
+    count(array_filter($limitOrders, fn($o) => empty($o['error'])))
+        === payment_max_open_orders_per_account()
+    && !empty($orderKelima['error'])
+    && $orderSamaLagi['reference'] === $limitOrders[0]['reference']);
+
+$fillTenantId = buat_tenant($db, 'penuh-total@test.local',
+    date('Y-m-d', strtotime('+30 days')));
+// Tutup order terbuka lama pada rentang total ini agar 999 total palsu
+// bisa dipasang, karantinanya tetap ikut menghalangi alokasi.
+$db->exec("UPDATE payment_orders SET status='expired', closed_at=datetime('now') WHERE amount BETWEEN 10001 AND 10999 AND status IN ('pending','awaiting_verification','manual_review')");
+$db->beginTransaction();
+$insFake = $db->prepare("INSERT INTO payment_orders(account_id,reference,plan,amount,base_amount,unique_code,months,provider,status,expires_at,created_at,updated_at) VALUES(?,?,?,?,?,?,1,'manual_qris_shopeepay','pending',?,?,?)");
+for ($kodeUji = 1; $kodeUji <= 999; $kodeUji++) {
+    $insFake->execute([900000 + $kodeUji, 'MIK-FAKE-' . $kodeUji, 'standar',
+        10000 + $kodeUji, 10000, $kodeUji,
+        date('c', time() + 86400), date('c'), date('c')]);
+}
+$db->commit();
+$orderTotalPenuh = create_payment_order(account_by_id_auth($fillTenantId), 'standar', 1);
+$orderTotalLain = create_payment_order(account_by_id_auth($fillTenantId), 'plus', 1);
+check('kode unik penuh per total tidak menghalangi harga dasar lain',
+    !empty($orderTotalPenuh['error']) && empty($orderTotalLain['error'])
+    && (int)$orderTotalLain['amount'] === 15000 + (int)$orderTotalLain['unique_code']);
+$db->exec("DELETE FROM payment_orders WHERE reference LIKE 'MIK-FAKE-%'");
+pasang_bukti_uji($db, $orderTotalLain, 'Bagus Pratama', 'bukti-tenggang-verifikasi');
+$db->prepare("UPDATE payment_orders SET expires_at=? WHERE id=?")
+    ->execute([date('c', time() - (payment_review_grace_days() + 1) * 86400),
+        (int)$orderTotalLain['id']]);
+expire_payment_orders();
+check('order berbukti melewati masa tenggang dibersihkan kedaluwarsa',
+    payment_order_by_reference($orderTotalLain['reference'])['status'] === 'expired');
+
+check('reveal secret wajib kata sandi segar yang benar',
+    account_password_fresh_confirm($accLimit, 'kata-sandi-uji', 'uji_reveal')
+    && !account_password_fresh_confirm($accLimit, 'kata-sandi-salah', 'uji_reveal'));
+$accVpnExpired = $accVpnA;
+$accVpnExpired['sub_until'] = date('Y-m-d', strtotime('-1 day'));
+check('tenant kedaluwarsa tidak bisa mengambil script router atau konfigurasi owner',
+    vpn_router_script($accVpnExpired) === ''
+    && vpn_owner_config($accVpnExpired) === '');
 echo "\nHasil: $pass lulus, $fail gagal\n";
 exit($fail === 0 ? 0 : 1);

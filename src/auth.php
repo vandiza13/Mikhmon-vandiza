@@ -170,6 +170,24 @@ function admin_step_up_confirm(array $admin, string $password): bool {
     audit((int)$admin['id'], 'admin_konfirmasi', 'ip ' . client_ip());
     return true;
 }
+/**
+ * Konfirmasi kata sandi segar akun tenant untuk reveal secret, contoh
+ * script router dan konfigurasi owner VPN yang memuat private key.
+ * Sesi login saja tidak cukup, kata sandi wajib diisi ulang pada aksi
+ * reveal itu sendiri. Kegagalan diaudit tanpa kata sandi, keberhasilan
+ * diaudit pemanggil per jenis reveal agar jejaknya spesifik.
+ */
+function account_password_fresh_confirm(array $account, string $password,
+        string $purpose): bool {
+    $ok = ($account['status'] ?? 'active') === 'active'
+        && $password !== ''
+        && password_verify($password, (string)($account['pass_hash'] ?? ''));
+    if (!$ok) {
+        audit((int)($account['id'] ?? 0) ?: null, 'reveal_konfirmasi_gagal',
+            $purpose . ' ip ' . client_ip());
+    }
+    return $ok;
+}
 function admin_password_fresh_confirm(array $admin, string $password,
         string $totpCode = '', ?int $now = null): bool {
     // Konfirmasi segar untuk rotasi god VPN. Kata sandi segar selalu
@@ -216,8 +234,44 @@ function admin_password_fresh_confirm(array $admin, string $password,
  * tanpa kode apa pun.
  */
 function admin_access_mode(): string {
-    $mode = strtolower(trim(envv('MIKHMON_ADMIN_ACCESS_MODE', 'off')));
-    return $mode === '' ? 'off' : $mode;
+    // Fail closed: environment kosong tidak pernah berarti off pada
+    // production. Kosong pada production berarti mode normal totp,
+    // admin wajib aktivasi atau verifikasi TOTP sebelum panel terbuka.
+    // Di luar production kosong tetap off agar pengembangan lokal dan
+    // test tidak terkunci. Mode off eksplisit pada production hanya
+    // diterima sebagai darurat bila environment kedua
+    // MIKHMON_ADMIN_ACCESS_EMERGENCY_OFF=1 juga dipasang dengan sengaja,
+    // selain itu mode dianggap tidak valid dan panel admin tertutup.
+    $raw = getenv('MIKHMON_ADMIN_ACCESS_MODE');
+    $mode = strtolower(trim($raw === false ? '' : $raw));
+    if ($mode === '') {
+        return app_env() === 'production' ? 'totp' : 'off';
+    }
+    if ($mode === 'off' && app_env() === 'production'
+        && envv('MIKHMON_ADMIN_ACCESS_EMERGENCY_OFF') !== '1') {
+        return 'off-ditolak-production';
+    }
+    return $mode;
+}
+/**
+ * Preflight konfigurasi faktor kedua admin. Null berarti siap.
+ * Pesan galat menyebut environment yang harus diperbaiki, dipakai
+ * halaman login admin, panel admin, dan /readyz agar deploy dengan
+ * konfigurasi salah ketahuan sebelum admin terkunci tanpa penjelasan.
+ */
+function admin_access_preflight_error(): ?string {
+    $mode = admin_access_mode();
+    if ($mode === 'totp') return null;
+    if ($mode === 'off' && app_env() !== 'production') return null;
+    if ($mode === 'off') return null; // darurat production, dua environment
+    if ($mode === 'off-ditolak-production') {
+        return 'Panel admin ditutup. MIKHMON_ADMIN_ACCESS_MODE=off tidak '
+            . 'diterima pada production. Isi totp untuk mode normal, atau '
+            . 'pasang juga MIKHMON_ADMIN_ACCESS_EMERGENCY_OFF=1 hanya '
+            . 'untuk darurat, lalu deploy ulang.';
+    }
+    return 'Panel admin ditutup. MIKHMON_ADMIN_ACCESS_MODE tidak valid. '
+        . 'Isi totp untuk mode normal, lalu deploy ulang.';
 }
 function admin_second_factor_ready(): bool {
     return in_array(admin_access_mode(), ['off', 'totp'], true);

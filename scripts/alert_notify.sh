@@ -1,42 +1,169 @@
 #!/usr/bin/env sh
-# Template pengirim alert monitoring. Bawaan dry-run, tidak mengirim apa pun.
+# Pengirim alert monitoring Mikhmon, nyata dan gagal tertutup.
 #   ./scripts/monitor_check.sh | ./scripts/alert_notify.sh
-#   ./scripts/monitor_check.sh | ./scripts/alert_notify.sh --execute
+#   ./scripts/alert_notify.sh --test
+#   ./scripts/monitor_check.sh | ./scripts/alert_notify.sh --dry-run
 #
-# Kanal alert belum dipilih Bagus. Konfigurasi hanya lewat environment host:
-#   MIKHMON_ALERT_WEBHOOK_URL  alamat webhook kanal terpilih, kosong berarti mati.
-#   MIKHMON_ALERT_TOKEN        token kanal bila perlu, jangan pernah di repo.
-# Payload JSON generik {"text": "..."} yang diterima banyak webhook.
-# Alert hanya dikirim untuk RESULT=CRIT, WARN cukup ringkasan berkala.
+# Bawaan mengirim, bukan dry-run. Alert hanya untuk RESULT=CRIT.
+# Kanal dipilih dari konfigurasi host, urutan Telegram, email, webhook:
+#   MIKHMON_ALERT_TELEGRAM_BOT_TOKEN + MIKHMON_ALERT_TELEGRAM_CHAT_ID
+#   email lewat SMTP yang sudah ada, MIKHMON_SMTP_HOST, PORT, USER,
+#     PASSWORD, MIKHMON_MAIL_FROM dibaca dari MIKHMON_ALERT_ENV_FILE
+#     (bawaan .env aplikasi) dan tujuan MIKHMON_ALERT_EMAIL_TO atau
+#     MIKHMON_ADMIN_EMAIL dari berkas yang sama. Di production ini
+#     SMTP Resend mikhmon@vandiza.com yang sudah terbukti mengirim.
+#   MIKHMON_ALERT_WEBHOOK_URL + MIKHMON_ALERT_TOKEN opsional.
+# Konfigurasi host di /etc/mikhmon/monitor.env mode 600, token dan kata
+# sandi tidak pernah di repo, tidak dicetak, dan tidak lewat argumen
+# proses, melainkan berkas konfigurasi curl mode 600 sementara.
+#
+# CRIT yang sama tidak dikirim ulang dalam MIKHMON_ALERT_THROTTLE_SECONDS
+# (bawaan 1800) agar checker lima menit tidak membanjiri. --test selalu
+# mengirim satu pesan uji bertanda jelas. CRIT tanpa kanal apa pun
+# keluar nonzero supaya kegagalan alert terlihat di jurnal systemd.
 set -eu
+cd "$(dirname "$0")/.."
+. ./scripts/compose_profile.sh
+mikhmon_load_host_env
 
-EXECUTE=0
-[ "${1:-}" = "--execute" ] && EXECUTE=1
-INPUT="$(cat)"
-printf '%s\n' "$INPUT"
-case "$INPUT" in
-  *"RESULT=CRIT"*) ;;
-  *) echo "Tidak ada CRIT, alert tidak dikirim."; exit 0 ;;
+MODE="execute"
+case "${1:-}" in
+  --dry-run) MODE="dry-run" ;;
+  --test) MODE="test" ;;
+  --execute|"") MODE="execute" ;;
+  *) echo "Pakai: alert_notify.sh [--test|--dry-run]" >&2; exit 2 ;;
 esac
 
-URL="${MIKHMON_ALERT_WEBHOOK_URL:-}"
-if [ "$EXECUTE" != "1" ]; then
-  echo "Dry-run alert CRIT. Tetapkan MIKHMON_ALERT_WEBHOOK_URL dan pakai --execute sesudah kanal dipilih Bagus."
+if [ "$MODE" = "test" ]; then
+  INPUT="UJI ALERT Mikhmon $(date -u +%Y-%m-%dT%H:%M:%SZ)
+Ini pesan uji kanal alert monitoring, bukan gangguan.
+RESULT=CRIT"
+else
+  INPUT="$(cat)"
+  printf '%s\n' "$INPUT"
+  case "$INPUT" in
+    *"RESULT=CRIT"*) ;;
+    *) echo "Tidak ada CRIT, alert tidak dikirim."; exit 0 ;;
+  esac
+fi
+
+# Nilai SMTP dan email admin dari berkas environment aplikasi bila
+# belum ada di environment proses. Hanya nama yang dikenal yang dibaca.
+env_file_value() {
+  _f="${MIKHMON_ALERT_ENV_FILE:-.env}"
+  if [ -f "$_f" ]; then
+    grep -E "^$1=" "$_f" | tail -n 1 | cut -d= -f2- || true
+  fi
+}
+SMTP_HOST="${MIKHMON_SMTP_HOST:-$(env_file_value MIKHMON_SMTP_HOST)}"
+SMTP_PORT="${MIKHMON_SMTP_PORT:-$(env_file_value MIKHMON_SMTP_PORT)}"
+SMTP_PORT="${SMTP_PORT:-587}"
+SMTP_USER="${MIKHMON_SMTP_USER:-$(env_file_value MIKHMON_SMTP_USER)}"
+SMTP_PASSWORD="${MIKHMON_SMTP_PASSWORD:-$(env_file_value MIKHMON_SMTP_PASSWORD)}"
+MAIL_FROM="${MIKHMON_MAIL_FROM:-$(env_file_value MIKHMON_MAIL_FROM)}"
+MAIL_FROM="${MAIL_FROM:-mikhmon@vandiza.com}"
+EMAIL_TO="${MIKHMON_ALERT_EMAIL_TO:-$(env_file_value MIKHMON_ADMIN_EMAIL)}"
+TELEGRAM_TOKEN="${MIKHMON_ALERT_TELEGRAM_BOT_TOKEN:-}"
+TELEGRAM_CHAT="${MIKHMON_ALERT_TELEGRAM_CHAT_ID:-}"
+WEBHOOK_URL="${MIKHMON_ALERT_WEBHOOK_URL:-}"
+
+CHANNEL=""
+if [ -n "$TELEGRAM_TOKEN" ] && [ -n "$TELEGRAM_CHAT" ]; then
+  CHANNEL="telegram"
+elif [ -n "$SMTP_HOST" ] && [ -n "$SMTP_USER" ] && [ -n "$SMTP_PASSWORD" ] && [ -n "$EMAIL_TO" ]; then
+  CHANNEL="email"
+elif [ -n "$WEBHOOK_URL" ]; then
+  CHANNEL="webhook"
+fi
+
+if [ "$MODE" = "dry-run" ]; then
+  echo "Dry-run alert CRIT. Kanal terkonfigurasi: ${CHANNEL:-tidak ada}."
   exit 0
 fi
-if [ -z "$URL" ]; then
-  echo "Alert tidak terkirim: MIKHMON_ALERT_WEBHOOK_URL kosong, kanal belum dipilih." >&2
+if [ -z "$CHANNEL" ]; then
+  echo "Alert CRIT TIDAK terkirim: kanal belum dikonfigurasi." >&2
+  echo "Isi salah satu di /etc/mikhmon/monitor.env:" >&2
+  echo "  MIKHMON_ALERT_TELEGRAM_BOT_TOKEN dan MIKHMON_ALERT_TELEGRAM_CHAT_ID, atau" >&2
+  echo "  MIKHMON_ALERT_EMAIL_TO dengan SMTP aplikasi di MIKHMON_ALERT_ENV_FILE, atau" >&2
+  echo "  MIKHMON_ALERT_WEBHOOK_URL." >&2
   exit 1
 fi
-TEXT="$(printf '%s' "$INPUT" | tr '\n' ' ' | cut -c1-900)"
-# Escape JSON minimal untuk teks hasil checker kita sendiri.
-TEXT="$(printf '%s' "$TEXT" | sed 's/\\/\\\\/g; s/"/\\"/g')"
-if [ -n "${MIKHMON_ALERT_TOKEN:-}" ]; then
-  curl -fsS --max-time 15 -H 'Content-Type: application/json' \
-    -H "Authorization: Bearer $MIKHMON_ALERT_TOKEN" \
-    -d "{\"text\":\"Mikhmon CRIT: $TEXT\"}" "$URL" >/dev/null
-else
-  curl -fsS --max-time 15 -H 'Content-Type: application/json' \
-    -d "{\"text\":\"Mikhmon CRIT: $TEXT\"}" "$URL" >/dev/null
+
+# Tahan pengulangan CRIT yang persis sama.
+STATE_FILE="${MIKHMON_ALERT_STATE_FILE:-/var/tmp/mikhmon-alert-state}"
+THROTTLE="${MIKHMON_ALERT_THROTTLE_SECONDS:-1800}"
+HASH="$(printf '%s' "$INPUT" | sha256sum | cut -d' ' -f1)"
+if [ "$MODE" != "test" ] && [ -f "$STATE_FILE" ]; then
+  LAST_HASH="$(sed -n 's/^hash=//p' "$STATE_FILE" | tail -n 1)"
+  LAST_AT="$(sed -n 's/^at=//p' "$STATE_FILE" | tail -n 1)"
+  NOW="$(date +%s)"
+  if [ "$LAST_HASH" = "$HASH" ] && [ -n "$LAST_AT" ] \
+     && [ $((NOW - LAST_AT)) -lt "$THROTTLE" ]; then
+    echo "Alert CRIT sama sudah dikirim $((NOW - LAST_AT)) detik lalu, ditahan sampai $THROTTLE detik."
+    exit 0
+  fi
 fi
-echo "Alert CRIT terkirim ke kanal terkonfigurasi."
+
+umask 077
+WORK="$(mktemp -d)"
+chmod 700 "$WORK"
+trap 'rm -rf "$WORK"' EXIT INT TERM
+TEXT="$(printf '%s' "$INPUT" | cut -c1-3000)"
+SUBJECT="Mikhmon CRIT Vandiza-server-02"
+[ "$MODE" = "test" ] && SUBJECT="[UJI] Alert Mikhmon Vandiza-server-02"
+
+case "$CHANNEL" in
+  telegram)
+    printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TELEGRAM_TOKEN" > "$WORK/curl.conf"
+    chmod 600 "$WORK/curl.conf"
+    curl -fsS --max-time 20 -K "$WORK/curl.conf" \
+      --data-urlencode "chat_id=$TELEGRAM_CHAT" \
+      --data-urlencode "text=$SUBJECT
+$TEXT" >/dev/null
+    ;;
+  email)
+    {
+      echo "From: Mikhmon Vandiza <$MAIL_FROM>"
+      echo "To: $EMAIL_TO"
+      echo "Subject: $SUBJECT"
+      echo "Date: $(date -R)"
+      echo "Content-Type: text/plain; charset=utf-8"
+      echo ""
+      printf '%s\n' "$TEXT"
+      echo ""
+      echo "Checker: scripts/monitor_check.sh di Vandiza-server-02."
+    } > "$WORK/message.txt"
+    chmod 600 "$WORK/message.txt"
+    if [ "$SMTP_PORT" = "465" ]; then
+      SMTP_URL="smtps://$SMTP_HOST:$SMTP_PORT"
+      TLS_OPT=""
+    else
+      SMTP_URL="smtp://$SMTP_HOST:$SMTP_PORT"
+      TLS_OPT="--ssl-reqd"
+    fi
+    # Kata sandi lewat berkas konfigurasi curl mode 600, bukan argumen.
+    printf 'user = "%s:%s"\n' "$SMTP_USER" "$SMTP_PASSWORD" > "$WORK/curl.conf"
+    chmod 600 "$WORK/curl.conf"
+    # shellcheck disable=SC2086
+    curl -fsS --max-time 30 $TLS_OPT -K "$WORK/curl.conf" \
+      --url "$SMTP_URL" --mail-from "$MAIL_FROM" --mail-rcpt "$EMAIL_TO" \
+      --upload-file "$WORK/message.txt" >/dev/null
+    ;;
+  webhook)
+    JSON_TEXT="$(printf '%s' "$SUBJECT $TEXT" | tr '\n' ' ' | sed 's/\\/\\\\/g; s/"/\\"/g' | cut -c1-900)"
+    if [ -n "${MIKHMON_ALERT_TOKEN:-}" ]; then
+      printf 'header = "Authorization: Bearer %s"\n' "$MIKHMON_ALERT_TOKEN" > "$WORK/curl.conf"
+      chmod 600 "$WORK/curl.conf"
+      curl -fsS --max-time 20 -K "$WORK/curl.conf" \
+        -H 'Content-Type: application/json' \
+        -d "{\"text\":\"$JSON_TEXT\"}" "$WEBHOOK_URL" >/dev/null
+    else
+      curl -fsS --max-time 20 -H 'Content-Type: application/json' \
+        -d "{\"text\":\"$JSON_TEXT\"}" "$WEBHOOK_URL" >/dev/null
+    fi
+    ;;
+esac
+
+printf 'hash=%s\nat=%s\nchannel=%s\n' "$HASH" "$(date +%s)" "$CHANNEL" > "$STATE_FILE.tmp" 2>/dev/null \
+  && mv "$STATE_FILE.tmp" "$STATE_FILE" 2>/dev/null || true
+echo "Alert CRIT terkirim lewat kanal $CHANNEL."

@@ -4,6 +4,14 @@ declare(strict_types=1);
  * Verifikasi atau restore backup Mikhmon.
  *   php scripts/restore.php --verify /path/backup
  *   php scripts/restore.php [--allow-newer] [--no-queue-hold] /path/backup /path/storage-baru
+ *   php scripts/restore.php --verify /path/bundle
+ *   php scripts/restore.php /path/bundle /path/storage-baru /path/host-baru
+ *
+ * Bundle dari backup_host.sh diverifikasi utuh lebih dulu, checksum
+ * seluruh berkas, backup aplikasi di dalamnya, host/.env termasuk
+ * MIKHMON_APP_KEY, dan state agent VPN. Restore bundle menulis storage
+ * aplikasi ke tujuan kedua dan salinan host plus vpn-state ke tujuan
+ * ketiga yang wajib folder baru, mode 600 untuk .env dan kunci.
  *
  * Restore menolak: path manifest di luar pola aman, symlink, backup tanpa
  * central, versi lebih baru dari aplikasi, checksum atau hitungan tidak
@@ -28,7 +36,21 @@ foreach (array_slice($argv, 1) as $arg) {
 }
 $backup = $positional[0] ?? '';
 $target = $positional[1] ?? '';
+$hostTarget = $positional[2] ?? '';
 if ($backup === '') bk_fail('Folder backup wajib diisi.', 2);
+
+$bundleReport = null;
+$bundleDir = '';
+if (is_file($backup . '/bundle-manifest.txt')) {
+    try {
+        [$innerBackup, $bundleReport] = bk_verify_bundle($backup);
+    } catch (Throwable $ex) {
+        bk_fail('Bundle tidak valid: ' . $ex->getMessage());
+    }
+    echo 'Bundle valid: ' . json_encode($bundleReport, JSON_UNESCAPED_SLASHES) . "\n";
+    $bundleDir = $backup;
+    $backup = $innerBackup;
+}
 
 try {
     [$manifest, $report] = bk_verify_backup($backup, $allowNewer);
@@ -102,6 +124,41 @@ try {
     bk_fail('Restore gagal, tujuan tidak diubah: ' . $ex->getMessage());
 }
 echo "Restore selesai ke $target\n";
+if ($bundleDir !== '') {
+    if ($hostTarget === '') {
+        echo "Peringatan: state VPN dan host/.env bundle belum direstore, beri folder tujuan ketiga.\n";
+    } else {
+        if (is_link($hostTarget) || (file_exists($hostTarget)
+            && array_diff(scandir($hostTarget) ?: [], ['.', '..']) !== [])) {
+            bk_fail('Tujuan host restore wajib folder baru atau kosong.', 2);
+        }
+        if (!is_dir($hostTarget) && !mkdir($hostTarget, 0700, true)) {
+            bk_fail('Folder tujuan host tidak bisa dibuat.', 2);
+        }
+        foreach (['host', 'vpn-state'] as $part) {
+            $srcDir = $bundleDir . '/' . $part;
+            if (!is_dir($srcDir)) continue;
+            $it = new RecursiveIteratorIterator(
+                new RecursiveDirectoryIterator($srcDir, FilesystemIterator::SKIP_DOTS),
+                RecursiveIteratorIterator::SELF_FIRST
+            );
+            foreach ($it as $file) {
+                $rel = $part . '/' . substr($file->getPathname(), strlen($srcDir) + 1);
+                $dest = $hostTarget . '/' . $rel;
+                if ($file->isDir()) {
+                    if (!is_dir($dest)) mkdir($dest, 0700, true);
+                    continue;
+                }
+                if ($file->isLink()) bk_fail("Symlink di bundle ditolak: $rel");
+                if (!is_dir(dirname($dest))) mkdir(dirname($dest), 0700, true);
+                if (!copy($file->getPathname(), $dest)) bk_fail("Gagal menyalin $rel");
+                @chmod($dest, 0600);
+            }
+        }
+        echo "Restore host dan state VPN selesai ke $hostTarget mode 600.\n";
+        echo "Pasang .env dan state agent hanya di host pemulihan terisolasi, jangan nyalakan hub ganda.\n";
+    }
+}
 if ($queueHold) {
     echo "Antrean ditahan. Periksa antrean lama, lalu lepas dengan php scripts/queue_hold.php off\n";
 }

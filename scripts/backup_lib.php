@@ -316,3 +316,123 @@ function bk_verify_backup(string $backup, bool $allowNewer = false): array
     }
     return [$manifest, $report];
 }
+
+/**
+ * Verifikasi bundle backup lengkap dari backup_host.sh: backup aplikasi,
+ * state agent VPN, dan host/.env termasuk MIKHMON_APP_KEY. Mengembalikan
+ * [folder backup aplikasi di dalam bundle, laporan bundle].
+ * Tidak mencetak nilai secret apa pun, hanya keberadaan kuncinya.
+ */
+function bk_verify_bundle(string $bundle): array
+{
+    if (!is_dir($bundle) || is_link($bundle)) {
+        throw new RuntimeException('Folder bundle tidak ditemukan atau berupa symlink.');
+    }
+    foreach (['bundle-manifest.txt', 'SHA256SUMS', 'COMPLETE'] as $marker) {
+        if (!is_file($bundle . '/' . $marker) || is_link($bundle . '/' . $marker)) {
+            throw new RuntimeException("Bundle tanpa $marker ditolak.");
+        }
+    }
+    $listed = [];
+    foreach (explode("\n", trim((string)file_get_contents($bundle . '/SHA256SUMS'))) as $line) {
+        if ($line === '') continue;
+        if (preg_match('/^([0-9a-f]{64})  (.+)$/', $line, $m) !== 1) {
+            throw new RuntimeException('Baris SHA256SUMS bundle tidak valid.');
+        }
+        $rel = preg_replace('#^\./#', '', $m[2]);
+        if ($rel === '' || str_contains($rel, '..') || str_starts_with($rel, '/')) {
+            throw new RuntimeException("Path bundle ditolak: {$m[2]}");
+        }
+        $listed[$rel] = $m[1];
+    }
+    if ($listed === []) throw new RuntimeException('SHA256SUMS bundle kosong.');
+    foreach ($listed as $rel => $hash) {
+        $file = $bundle . '/' . $rel;
+        if (is_link($file) || !is_file($file) || !bk_inside($file, $bundle)) {
+            throw new RuntimeException("Berkas bundle hilang atau keluar folder: $rel");
+        }
+        if (!hash_equals($hash, (string)hash_file('sha256', $file))) {
+            throw new RuntimeException("Checksum bundle tidak cocok: $rel");
+        }
+    }
+    // Berkas asing di bundle ditolak, kecuali penanda kita sendiri.
+    $allowed = ['SHA256SUMS' => true, 'COMPLETE' => true];
+    $it = new RecursiveIteratorIterator(
+        new RecursiveDirectoryIterator($bundle, FilesystemIterator::SKIP_DOTS)
+    );
+    foreach ($it as $file) {
+        if ($file->isDir()) continue;
+        $rel = substr($file->getPathname(), strlen(rtrim($bundle, '/')) + 1);
+        // Penanda backup aplikasi di dalam bundle ikut diizinkan,
+        // bundle lama tidak memasukkannya ke SHA256SUMS luar.
+        if (preg_match('#^app-backup/backup-[^/]+/(COMPLETE|SHA256SUMS)$#', $rel) === 1) {
+            continue;
+        }
+        if (!isset($allowed[$rel]) && !isset($listed[$rel])) {
+            throw new RuntimeException("Berkas asing di dalam bundle: $rel");
+        }
+    }
+
+    $manifestText = (string)file_get_contents($bundle . '/bundle-manifest.txt');
+    $profile = '';
+    if (preg_match('/^profile=(.+)$/m', $manifestText, $m) === 1) {
+        $profile = trim($m[1]);
+    }
+
+    $appBackups = glob($bundle . '/app-backup/backup-*', GLOB_ONLYDIR) ?: [];
+    if (count($appBackups) !== 1) {
+        throw new RuntimeException('Bundle wajib memuat tepat satu backup aplikasi.');
+    }
+    $appBackup = $appBackups[0];
+
+    $envFile = $bundle . '/host/.env';
+    if (!is_file($envFile)) {
+        throw new RuntimeException('Bundle tanpa host/.env ditolak, MIKHMON_APP_KEY ikut hilang.');
+    }
+    $envKeys = [];
+    $appKey = '';
+    foreach (explode("\n", (string)file_get_contents($envFile)) as $line) {
+        if (preg_match('/^([A-Z0-9_]+)=(.+)$/', trim($line), $m) === 1) {
+            $envKeys[$m[1]] = true;
+            if ($m[1] === 'MIKHMON_APP_KEY') $appKey = trim($m[2]);
+        }
+    }
+    // Sidik jari di manifest aplikasi membuktikan .env ini pasangan
+    // database di bundle, tanpa mencetak kuncinya.
+    $innerManifest = json_decode(
+        (string)@file_get_contents($appBackup . '/manifest.json'), true);
+    $fingerprint = is_array($innerManifest)
+        ? (string)($innerManifest['app_key_fingerprint'] ?? '') : '';
+    if ($fingerprint !== '' && $appKey !== ''
+        && !hash_equals($fingerprint, substr(hash('sha256', $appKey), 0, 16))) {
+        throw new RuntimeException('MIKHMON_APP_KEY di host/.env bukan pasangan backup aplikasi bundle.');
+    }
+    foreach (['MIKHMON_APP_KEY', 'MIKHMON_ADMIN_PASSWORD', 'MIKHMON_VPN_AGENT_TOKEN'] as $key) {
+        if (empty($envKeys[$key])) {
+            throw new RuntimeException("host/.env bundle tanpa $key terisi.");
+        }
+    }
+
+    $vpnFiles = [];
+    foreach (glob($bundle . '/vpn-state/*') ?: [] as $f) {
+        if (is_file($f)) $vpnFiles[] = basename($f);
+    }
+    sort($vpnFiles);
+    if (str_ends_with($profile, '-vpn')) {
+        foreach (['hub.key', 'desired.json'] as $wajib) {
+            if (!in_array($wajib, $vpnFiles, true)) {
+                throw new RuntimeException("State VPN bundle tanpa $wajib.");
+            }
+        }
+    }
+
+    $report = [
+        'bundle' => basename($bundle),
+        'profile' => $profile,
+        'files' => count($listed),
+        'app_backup' => 'app-backup/' . basename($appBackup),
+        'env_keys' => count($envKeys),
+        'vpn_state_files' => $vpnFiles,
+    ];
+    return [$appBackup, $report];
+}

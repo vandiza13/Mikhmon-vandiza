@@ -1,15 +1,20 @@
-# Template, belum terpasang. Ganti User dan WorkingDirectory dengan nilai
-# host Mikhmon yang dipilih Bagus, salin ke /etc/systemd/system, lalu
+# Backup lengkap Mikhmon production Vandiza-server-02: bundle aplikasi,
+# state VPN, dan .env, terenkripsi GPG recovery, terkirim ke Vandiza Lab.
+# Pasang: salin deploy/systemd/mikhmon-*.{service,timer} ke
+# /etc/systemd/system, isi /etc/mikhmon/monitor.env mode 600, lalu
 # systemctl daemon-reload dan systemctl enable --now mikhmon-backup.timer
+# Jalan sebagai root karena docker socket setara root, container sendiri
+# tetap user www-data dan terisolasi.
 [Unit]
-Description=Backup lokal Mikhmon dan verifikasi manifest
+Description=Backup lengkap Mikhmon terenkripsi keluar server
 After=docker.service
 Requires=docker.service
 
 [Service]
 Type=oneshot
-User=GANTI_USER_HOST
-WorkingDirectory=/opt/mikhmon-vandiza
-# Backup, verifikasi, dan salin keluar volume lewat satu script host.
-ExecStart=/opt/mikhmon-vandiza/scripts/backup_host.sh harian
+User=root
+WorkingDirectory=/opt/mikhmon-production/app
+EnvironmentFile=-/etc/mikhmon/monitor.env
+ExecStart=/opt/mikhmon-production/app/scripts/backup_host.sh harian
 Nice=10
+TimeoutStartSec=30min

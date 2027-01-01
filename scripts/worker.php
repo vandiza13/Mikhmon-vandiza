@@ -3,6 +3,7 @@ declare(strict_types=1);
 require dirname(__DIR__) . '/src/bootstrap.php';
 require dirname(__DIR__) . '/src/routeros.php';
 require dirname(__DIR__) . '/src/mailer.php';
+require dirname(__DIR__) . '/src/payments.php';
 require dirname(__DIR__) . '/src/sync.php';
 require dirname(__DIR__) . '/src/vpn.php';
 
@@ -17,6 +18,7 @@ do {
         if (!$once) sleep(30);
         continue;
     }
+    expire_payment_orders();
     $email = process_email_outbox();
     $sync = process_all_sync_jobs();
     $vpn = ['changed' => 0];

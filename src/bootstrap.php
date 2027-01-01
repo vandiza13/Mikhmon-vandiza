@@ -191,9 +191,23 @@ function central_db(): PDO {
         $pdo->exec("DROP INDEX IF EXISTS idx_payment_one_pending");
         $pdo->exec("CREATE UNIQUE INDEX idx_payment_one_pending ON payment_orders(account_id, plan, months) WHERE status IN ('pending','awaiting_verification','manual_review')");
     }
-    // Kode unik hanya boleh dipakai satu order terbuka. Karantina order
-    // tertutup ditegakkan saat alokasi kode di src/payments.php.
-    $pdo->exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_unique_code_open ON payment_orders(unique_code) WHERE unique_code IS NOT NULL AND status IN ('pending','awaiting_verification','manual_review')");
+    // Total nominal hanya boleh dipakai satu order terbuka berkode unik.
+    // Kode yang sama boleh dipakai lagi pada harga dasar berbeda selama
+    // totalnya berbeda, jadi indeks uniknya pada amount, bukan pada
+    // unique_code global. Karantina order tertutup ditegakkan saat
+    // alokasi kode di src/payments.php. Indeks lama diganti hanya bila
+    // data terbuka yang ada tidak melanggar indeks baru.
+    $codeIndex = $pdo->query("SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_payment_unique_code_open'")->fetch();
+    if (!$codeIndex || !str_contains((string)$codeIndex['sql'], '(amount)')) {
+        $dupAmount = $pdo->query("SELECT amount FROM payment_orders
+            WHERE unique_code IS NOT NULL
+              AND status IN ('pending','awaiting_verification','manual_review')
+            GROUP BY amount HAVING COUNT(*) > 1 LIMIT 1")->fetch();
+        if (!$dupAmount) {
+            $pdo->exec("DROP INDEX IF EXISTS idx_payment_unique_code_open");
+            $pdo->exec("CREATE UNIQUE INDEX idx_payment_unique_code_open ON payment_orders(amount) WHERE unique_code IS NOT NULL AND status IN ('pending','awaiting_verification','manual_review')");
+        }
+    }
     // ID transaksi merchant tidak boleh dipakai ulang untuk order lain.
     $pdo->exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_merchant_txn ON payment_orders(merchant_txn_id) WHERE merchant_txn_id IS NOT NULL");
     $pdo->exec("CREATE TABLE IF NOT EXISTS payment_events(
@@ -821,10 +835,85 @@ function decrypt_secret(string $enc): string {
     $pt = openssl_decrypt(substr($raw, 16), 'aes-256-cbc', app_key(), OPENSSL_RAW_DATA, substr($raw, 0, 16));
     return $pt === false ? '' : $pt;
 }
+/**
+ * Denylist eksplisit alamat tujuan router. FILTER_FLAG_NO_PRIV_RANGE
+ * PHP tidak mencakup CGNAT 100.64.0.0/10 dan beberapa rentang khusus
+ * lain, jadi rentang di bawah ini ditolak sendiri, tidak bergantung
+ * pada definisi privat PHP. Mencakup privat, loopback, link-local,
+ * CGNAT, multicast, reserved, dokumentasi, benchmark, NAT64, 6to4,
+ * Teredo, ORCHID, dan alamat metadata cloud yang dikenal.
+ */
+function ip_is_denied_for_router(string $ip): bool {
+    $packed = inet_pton($ip);
+    if ($packed === false) return true;
+    // IPv4-mapped dan IPv4-compatible IPv6 dinilai dari IPv4 di dalamnya.
+    if (strlen($packed) === 16
+        && (substr($packed, 0, 12) === "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff"
+            || substr($packed, 0, 12) === str_repeat("\x00", 12))) {
+        $ip = long2ip(unpack("N", substr($packed, 12))[1]);
+        $packed = inet_pton($ip);
+    }
+    $cidrs = strlen($packed) === 4 ? [
+        '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8',
+        '169.254.0.0/16', '172.16.0.0/12', '192.0.0.0/24',
+        '192.0.2.0/24', '192.88.99.0/24', '192.168.0.0/16',
+        '198.18.0.0/15', '198.51.100.0/24', '203.0.113.0/24',
+        '224.0.0.0/4', '240.0.0.0/4',
+    ] : [
+        '::1/128', '64:ff9b::/96', '64:ff9b:1::/48', '100::/64',
+        '2001::/32', '2001:db8::/32', '2001:10::/28', '2001:20::/28',
+        '2002::/16', 'fc00::/7', 'fe80::/10', 'ff00::/8',
+    ];
+    foreach ($cidrs as $cidr) {
+        [$net, $bits] = explode('/', $cidr);
+        if (ip_in_cidr($ip, ['packed' => inet_pton($net), 'bits' => (int)$bits])) {
+            return true;
+        }
+    }
+    // Alamat metadata cloud, sebagian sudah tertutup rentang di atas,
+    // disebut eksplisit agar tidak lolos bila rentang berubah.
+    if (in_array($ip, ['169.254.169.254', '169.254.170.2',
+        '100.100.100.200', 'fd00:ec2::254'], true)) return true;
+    // Alamat host dan container sendiri tidak boleh menjadi tujuan
+    // router. MIKHMON_OWN_IPS diisi deploy dengan IP publik host dan
+    // IP container atau jaringan internal yang dikenal.
+    foreach (own_host_ips() as $own) {
+        if (inet_pton($own) === $packed) return true;
+    }
+    // Lapisan kedua definisi privat dan reserved PHP.
+    return !filter_var($ip, FILTER_VALIDATE_IP,
+        FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE);
+}
+function own_host_ips(): array {
+    static $hostIps = null;
+    if ($hostIps === null) {
+        $hostIps = [];
+        $hostname = gethostname();
+        if ($hostname !== false && $hostname !== '') {
+            foreach (gethostbynamel($hostname) ?: [] as $candidate) $hostIps[] = $candidate;
+        }
+    }
+    $ips = $hostIps;
+    foreach (explode(',', envv('MIKHMON_OWN_IPS')) as $candidate) {
+        $candidate = trim($candidate);
+        if (filter_var($candidate, FILTER_VALIDATE_IP)) $ips[] = $candidate;
+    }
+    $serverAddr = trim((string)($_SERVER['SERVER_ADDR'] ?? ''));
+    if (filter_var($serverAddr, FILTER_VALIDATE_IP)) $ips[] = $serverAddr;
+    return array_values(array_unique($ips));
+}
 function resolve_public_ips(string $host): array {
+    $host = trim($host);
+    if ($host === '' || preg_match('/\s/', $host)) return [];
+    $lower = strtolower(rtrim($host, '.'));
+    if (in_array($lower, ['localhost', 'metadata.google.internal',
+        'metadata.goog'], true)) return [];
     $ips = [];
     if (filter_var($host, FILTER_VALIDATE_IP)) $ips = [$host];
     else {
+        if (!preg_match('/^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i', $host)) {
+            return [];
+        }
         $records = dns_get_record($host, DNS_A + DNS_AAAA) ?: [];
         foreach ($records as $r) {
             if (!empty($r['ip'])) $ips[] = $r['ip'];
@@ -836,8 +925,12 @@ function resolve_public_ips(string $host): array {
         }
     }
     $ips = array_values(array_unique($ips));
+    if ($ips === []) return [];
+    // Satu alamat hasil resolusi yang ditolak menggugurkan semuanya,
+    // agar DNS yang mencampur alamat publik dan internal tidak bisa
+    // dipakai memilih alamat internal pada koneksi berikutnya.
     foreach ($ips as $ip) {
-        if (!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) return [];
+        if (ip_is_denied_for_router($ip)) return [];
     }
     return $ips;
 }

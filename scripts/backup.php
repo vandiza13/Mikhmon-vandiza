@@ -130,6 +130,10 @@ try {
         'version' => app_version(),
         'git_commit' => envv('MIKHMON_GIT_COMMIT', 'tidak tercatat'),
         'image_tag' => envv('MIKHMON_IMAGE_TAG', 'tidak tercatat'),
+        // Sidik jari kunci aplikasi, bukan kuncinya. Membuktikan .env
+        // hasil restore memakai MIKHMON_APP_KEY yang sama dengan yang
+        // mengenkripsi secret di database, tanpa membocorkan kunci.
+        'app_key_fingerprint' => substr(hash('sha256', envv('MIKHMON_APP_KEY', '')), 0, 16),
         'counts' => [
             'files' => count($manifestFiles),
             'tenants' => $tenants,

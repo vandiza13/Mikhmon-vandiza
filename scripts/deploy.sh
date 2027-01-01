@@ -120,6 +120,29 @@ echo "Compose: $COMPOSE"
 $COMPOSE config --quiet
 mikhmon_check_production_topology
 
+# Render wajib benar benar memakai tag image deploy ini. Override server
+# yang menghardcode image lama membuat build menimpa tag lama dan
+# rollback mustahil, jadi keadaan itu ditolak sebelum container disentuh.
+if ! $COMPOSE config --images | grep -qx "mikhmon-vandiza:$MIKHMON_IMAGE_TAG"; then
+  echo "Deploy ditolak: render compose tidak memakai mikhmon-vandiza:$MIKHMON_IMAGE_TAG." >&2
+  echo "Periksa baris image di override production, wajib mikhmon-vandiza:\${MIKHMON_IMAGE_TAG:-tag-berjalan}." >&2
+  $COMPOSE config --images >&2
+  exit 1
+fi
+
+# Backup luar server harus segar sebelum deploy. Basi bukan penolak
+# deploy darurat, tetapi peringatan keras dan jalankan backup_host.sh.
+OFFSITE_MARKER="backups-offsite/.last-offsite-success"
+if [ -f "$OFFSITE_MARKER" ]; then
+  OFFSITE_AGE_H=$(( ($(date +%s) - $(stat -c %Y "$OFFSITE_MARKER")) / 3600 ))
+  echo "Backup luar server terakhir ${OFFSITE_AGE_H} jam lalu."
+  if [ "$OFFSITE_AGE_H" -gt 26 ]; then
+    echo "Peringatan keras: backup luar server basi, jalankan ./scripts/backup_host.sh predeploy." >&2
+  fi
+else
+  echo "Peringatan keras: belum ada penanda backup luar server, jalankan ./scripts/backup_host.sh predeploy." >&2
+fi
+
 HOLD_OURS=0
 release_hold() {
   if [ "$HOLD_OURS" = "1" ]; then

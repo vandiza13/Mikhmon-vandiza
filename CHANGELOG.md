@@ -2,6 +2,26 @@
 
 ## Belum rilis
 
+- Perbaikan audit 1 Januari 2027 tahap kedua sampai tuntas. Worker
+  production satu namespace app sehingga retry sync voucher menjangkau
+  router tenant VPN lewat route agent, agent hanya loopback. Firewall
+  nft agent atomik satu transaksi tanpa jendela policy drop. OpenVPN
+  disupervisi, exit terdeteksi dan restart backoff, perubahan satu
+  tenant tidak me-restart semua client, handshake OpenVPN tercatat.
+  TOTP admin, cookie Secure, HSTS, dan SMTP gagal tertutup di
+  production. Kode unik QRIS dialokasikan per total nominal, order
+  terbuka per akun dibatasi, order berbukti kedaluwarsa sesudah
+  tenggang verifikasi. Script router dan konfigurasi owner hanya
+  lewat POST kata sandi segar, no-store, teraudit, tenant kedaluwarsa
+  ditolak. SSRF router denylist CGNAT, multicast, metadata, dan IP
+  host sendiri, respons RouterOS berdeadline dan terbatas. Sync
+  tenant kedaluwarsa berhenti. Token verifikasi dan reset tidak lagi
+  diterima lewat query string. Backup bundle lengkap aplikasi, state
+  VPN, env, dan override terenkripsi GPG ke Vandiza Lab harian,
+  restore drill terbukti, alert monitor nyata lewat email admin,
+  image dipin digest, script RouterOS memastikan service api dan
+  winbox serta urutan firewall.
+
 - Perbaikan audit 1 Januari 2027 tahap pertama. Anti account
   pre-hijacking: verifikasi email pertama dan klaim Google otomatis
   atas akun tenant belum terverifikasi mencabut kata sandi dan sesi
@@ -15,7 +35,7 @@
   wajib profil production-vpn plus override production server lewat
   scripts/compose_profile.sh, profil staging pada production ditolak
   deploy, rollback, backup host, smoke, dan monitor sebelum
-  container disentuh. Belum deploy.
+  container disentuh.
 
 - Gratis Mikhmon menjadi full 1 bulan (30 hari), keputusan Bagus
   27 Desember 2026 pukul 22.36 WIB. Akun baru mendapat 30 hari sejak

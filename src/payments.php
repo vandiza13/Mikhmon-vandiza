@@ -30,6 +30,19 @@ function payment_open_statuses(): array {
 function payment_order_ttl_hours(): int {
     return 24;
 }
+/** Batas order terbuka per akun, semua paket dan durasi digabung. */
+function payment_max_open_orders_per_account(): int {
+    return 4;
+}
+/**
+ * Order berbukti yang menunggu verifikasi atau pemeriksaan manual
+ * tidak kedaluwarsa pada umur order biasa, tetapi juga tidak boleh
+ * menahan total nominal selamanya. Sesudah masa tenggang ini sejak
+ * expires_at, order ditutup kedaluwarsa dan totalnya masuk karantina.
+ */
+function payment_review_grace_days(): int {
+    return 30;
+}
 function qris_code_quarantine_days(): int {
     $days = (int)envv('MIKHMON_QRIS_CODE_QUARANTINE_DAYS', '14');
     return max(1, min(90, $days));
@@ -87,9 +100,45 @@ function payment_account_by_id(int $id): ?array {
     return $st->fetch() ?: null;
 }
 
-/** Kode yang sedang terpakai order terbuka atau masih karantina. */
-function qris_used_unique_codes(PDO $db): array {
+/**
+ * Kode yang sedang terpakai order terbuka atau masih karantina.
+ *
+ * Bila $baseAmount diisi, alokasi per total nominal: kode c dianggap
+ * terpakai hanya bila ada order terbuka atau karantina dengan total
+ * persis $baseAmount + c. Kode yang sama pada harga dasar lain tidak
+ * menghalangi, jadi ruang kode tidak habis global oleh 999 order dari
+ * semua harga. Order lama tetap terbaca karena totalnya ada di kolom
+ * amount. Tanpa $baseAmount perilaku lama global dipertahankan untuk
+ * pemanggil dan test lama.
+ */
+function qris_used_unique_codes(PDO $db, ?int $baseAmount = null): array {
     $used = [];
+    if ($baseAmount !== null) {
+        $st = $db->prepare("SELECT amount FROM payment_orders
+            WHERE unique_code IS NOT NULL
+            AND status IN ('pending','awaiting_verification','manual_review')
+            AND amount > ? AND amount <= ?");
+        $st->execute([$baseAmount, $baseAmount + 999]);
+        foreach ($st->fetchAll() as $row) {
+            $used[(int)$row['amount'] - $baseAmount] = true;
+        }
+        $cutoff = time() - qris_code_quarantine_days() * 86400;
+        $st = $db->prepare("SELECT amount, COALESCE(closed_at, updated_at) AS closed_ref
+            FROM payment_orders
+            WHERE unique_code IS NOT NULL
+            AND status IN ('paid','rejected','expired')
+            AND amount > ? AND amount <= ?
+            AND COALESCE(closed_at, updated_at) >= ?");
+        $st->execute([$baseAmount, $baseAmount + 999,
+            date('Y-m-d', $cutoff - 2 * 86400)]);
+        foreach ($st->fetchAll() as $row) {
+            $closedAt = strtotime((string)$row['closed_ref']);
+            if ($closedAt !== false && $closedAt >= $cutoff) {
+                $used[(int)$row['amount'] - $baseAmount] = true;
+            }
+        }
+        return $used;
+    }
     $rows = $db->query("SELECT unique_code FROM payment_orders
         WHERE unique_code IS NOT NULL
         AND status IN ('pending','awaiting_verification','manual_review')")->fetchAll();
@@ -108,6 +157,13 @@ function qris_used_unique_codes(PDO $db): array {
         }
     }
     return $used;
+}
+function payment_open_order_count(PDO $db, int $accountId): int {
+    $st = $db->prepare("SELECT COUNT(*) c FROM payment_orders
+        WHERE account_id=?
+        AND status IN ('pending','awaiting_verification','manual_review')");
+    $st->execute([$accountId]);
+    return (int)$st->fetch()['c'];
 }
 
 function create_payment_order(array $account, string $plan, int $months = 1): array {
@@ -135,6 +191,15 @@ function create_payment_order(array $account, string $plan, int $months = 1): ar
     };
     $existing = $findOpen();
     if ($existing) return $existing;
+    if (payment_open_order_count($db, (int)$account['id'])
+        >= payment_max_open_orders_per_account()) {
+        audit((int)$account['id'], 'payment_order_limit',
+            $plan . ' ' . $months . ' bulan');
+        return ['error' => 'Anda masih punya order pembayaran terbuka. '
+            . 'Selesaikan atau tunggu order itu kedaluwarsa sebelum membuat order baru.',
+            'reference' => '', 'amount' => $baseAmount, 'base_amount' => $baseAmount,
+            'unique_code' => null, 'status' => 'pending', 'provider' => $provider];
+    }
 
     $reference = 'MIK-' . date('Ymd') . '-' . strtoupper(bin2hex(random_bytes(5)));
     $now = date('c');
@@ -152,7 +217,17 @@ function create_payment_order(array $account, string $plan, int $months = 1): ar
                 $db->exec('COMMIT');
                 return $existing;
             }
-            $used = qris_used_unique_codes($db);
+            if (payment_open_order_count($db, (int)$account['id'])
+                >= payment_max_open_orders_per_account()) {
+                $db->exec('ROLLBACK');
+                audit((int)$account['id'], 'payment_order_limit',
+                    $plan . ' ' . $months . ' bulan');
+                return ['error' => 'Anda masih punya order pembayaran terbuka. '
+                    . 'Selesaikan atau tunggu order itu kedaluwarsa sebelum membuat order baru.',
+                    'reference' => '', 'amount' => $baseAmount, 'base_amount' => $baseAmount,
+                    'unique_code' => null, 'status' => 'pending', 'provider' => $provider];
+            }
+            $used = qris_used_unique_codes($db, $baseAmount);
             $free = [];
             for ($code = 1; $code <= 999; $code++) {
                 if (!isset($used[$code])) $free[] = $code;
@@ -160,7 +235,7 @@ function create_payment_order(array $account, string $plan, int $months = 1): ar
             if ($free === []) {
                 $db->exec('ROLLBACK');
                 audit((int)$account['id'], 'payment_code_exhausted', $plan . ' ' . $months . ' bulan');
-                return ['error' => 'Kode pembayaran sedang penuh. Coba lagi nanti atau hubungi Vandiza Tech.',
+                return ['error' => 'Kode pembayaran untuk total paket ini sedang penuh. Coba lagi nanti atau hubungi Vandiza Tech.',
                     'reference' => '', 'amount' => $baseAmount, 'base_amount' => $baseAmount,
                     'unique_code' => null, 'status' => 'pending', 'provider' => $provider];
             }
@@ -472,25 +547,38 @@ function payment_provider_label(string $provider): string {
         'tripay' => 'Tripay QRIS',
     ][$provider] ?? $provider;
 }
-/** Hanya order yang belum ada buktinya yang kedaluwarsa sendiri. */
+/**
+ * Order pending tanpa bukti kedaluwarsa pada expires_at. Order
+ * berbukti yang menunggu verifikasi atau pemeriksaan manual diberi
+ * masa tenggang payment_review_grace_days() sejak expires_at, lalu
+ * ditutup kedaluwarsa agar total nominalnya tidak tertahan selamanya.
+ * Dipanggil berkala worker dan pada jalur order, jadi order lama
+ * dibersihkan walau tidak ada pelanggan yang membuka halaman.
+ */
 function expire_payment_orders(): int {
     $db = central_db();
-    $st = $db->prepare("SELECT * FROM payment_orders WHERE status='pending'
-        AND (proof_file IS NULL OR proof_file='')
-        AND expires_at IS NOT NULL AND expires_at<?");
-    $st->execute([date('c')]);
+    $st = $db->prepare("SELECT * FROM payment_orders WHERE
+        (status='pending' AND (proof_file IS NULL OR proof_file='')
+            AND expires_at IS NOT NULL AND expires_at<?)
+        OR (status IN ('awaiting_verification','manual_review')
+            AND ((expires_at IS NOT NULL AND expires_at<?)
+                OR (expires_at IS NULL AND created_at<?)))");
+    $graceCutoff = date('c', time() - payment_review_grace_days() * 86400);
+    $st->execute([date('c'), $graceCutoff, $graceCutoff]);
     $rows = $st->fetchAll();
+    $closed = 0;
     foreach ($rows as $order) {
         $now = date('c');
         $st = $db->prepare("UPDATE payment_orders SET status='expired', closed_at=?, updated_at=?
-            WHERE id=? AND status='pending'");
+            WHERE id=? AND status IN ('pending','awaiting_verification','manual_review')");
         $st->execute([$now, $now, (int)$order['id']]);
         if ($st->rowCount() > 0) {
+            $closed++;
             audit((int)$order['account_id'], 'payment_expired', (string)$order['reference']
                 . ' kode unik ' . (int)($order['unique_code'] ?? 0) . ' masuk karantina');
         }
     }
-    return count($rows);
+    return $closed;
 }
 function payment_file_dir(string $kind): string {
     $dir = storage_dir() . '/payment_' . ($kind === 'qr' ? 'qr' : 'proofs');

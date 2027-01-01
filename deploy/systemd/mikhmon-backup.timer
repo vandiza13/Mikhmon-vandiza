@@ -1,10 +1,8 @@
-# Jadwal usulan 02.30 WIB. Zona waktu host wajib dipastikan Asia/Jakarta
-# atau sesuaikan jamnya. RPO akhir menunggu keputusan Bagus.
 [Unit]
-Description=Jadwal backup harian Mikhmon
+Description=Jadwal backup harian Mikhmon 02.30 WIB
 
 [Timer]
-OnCalendar=*-*-* 02:30:00
+OnCalendar=*-*-* 02:30:00 Asia/Jakarta
 Persistent=true
 RandomizedDelaySec=5m
 Unit=mikhmon-backup.service

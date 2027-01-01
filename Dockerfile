@@ -1,4 +1,8 @@
-FROM php:8.4-apache
+# Digest dipin 2027-01-01, php 8.4.29 apache trixie. Perbarui sadar:
+# docker buildx imagetools inspect php:8.4-apache, ganti digest, build,
+# smoke, catat di changelog. Paket apt di bawah masih mengikuti repo
+# Debian saat build, jadi image belum sepenuhnya reproduksibel.
+FROM php:8.4-apache@sha256:1811802e779f3f1926156ff8d1b299437cc161cd8272c2db0144bb79273fcff9
 ARG GIT_COMMIT=tidak-tercatat
 LABEL org.opencontainers.image.revision="$GIT_COMMIT" \
       org.opencontainers.image.title="mikhmon-vandiza"

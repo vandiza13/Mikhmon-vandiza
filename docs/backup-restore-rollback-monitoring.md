@@ -1,9 +1,10 @@
 # Gerbang backup, restore, rollback, dan monitoring Mikhmon
 
-Dokumen ini mencatat yang sudah terpasang di repo dan yang masih menunggu
-keputusan Bagus. Host yang disiapkan adalah Vandiza-server-02 dengan
-isolasi proyek, jaringan, volume, dan environment sendiri. Belum ada
-yang dideploy ke server dari perubahan ini.
+Dokumen ini mencatat backup, restore, rollback, dan monitoring Mikhmon
+production di Vandiza-server-02. Sejak 1 Januari 2027 backup lengkap
+terenkripsi berjalan otomatis harian ke Vandiza Lab dan alert CRIT
+terkirim nyata lewat email SMTP Resend, dibuktikan alert uji yang
+masuk ke Gmail admin dan restore drill dari bundle terenkripsi.
 
 ## Backup lokal
 
@@ -112,63 +113,103 @@ data tidak kompatibel dengan image lama, restore backup sebelum deploy ke
 storage baru mengikuti runbook produksi, jangan menimpa storage aktif.
 Image lama jangan dihapus sebelum masa rollback yang disepakati lewat.
 
-## Enkripsi dan kirim keluar server
+## Bundle lengkap, enkripsi, dan kirim keluar server
 
-    ./scripts/backup_offsite.sh folder-backup
-    ./scripts/backup_offsite.sh --execute folder-backup
+    ./scripts/backup_host.sh harian
+    ./scripts/backup_offsite.sh --dry-run folder-bundle
 
-Bawaan dry-run hanya mencetak rencana. Mode execute memverifikasi
-`SHA256SUMS`, membuat arsip tar.gz, mengenkripsi dengan age ke kunci publik
-penerima, lalu mengirim arsip dan checksumnya lewat rclone atau scp.
-Nilai placeholder membuat execute menolak jalan. Kunci privat age tidak
-pernah berada di server Mikhmon, disimpan Bagus di password manager atau
-mesin pemulihan. Dekripsi di mesin pemulihan:
+backup_host.sh membuat bundle lengkap, bukan hanya database: backup
+aplikasi dari backup.php, state agent VPN tanpa socket, host/.env
+termasuk MIKHMON_APP_KEY, override compose production, deploy-state,
+dan unit systemd proxy serta firewall. Bundle punya
+bundle-manifest.txt, SHA256SUMS seluruh berkas, dan COMPLETE.
+Manifest aplikasi mencatat sidik jari MIKHMON_APP_KEY, bukan kuncinya,
+sehingga restore bisa membuktikan .env pasangan database bundle.
 
-    age -d -i kunci-privat.txt -o backup.tar.gz backup-....tar.gz.age
-    tar -xzf backup.tar.gz
-    php scripts/restore.php --verify folder-backup
+backup_offsite.sh bawaan execute, dry-run hanya bila diminta eksplisit.
+Bundle dienkripsi GPG ke kunci publik recovery Mikhmon
+5780 C588 B717 30D9 5F46 CFEF 5824 DA53 0638 F892, kunci privat tidak
+pernah di server-02 dan masih menunggu diambil alih Bagus ke password
+manager dari workspace Friday. Alternatif age dan passphrase openssl
+tetap didukung script, tetapi production memakai GPG yang sudah ada.
+Arsip terenkripsi dikirim rsync ke Vandiza Lab 43.157.197.81 folder
+/home/friday/mikhmon-backups, kunci SSH khusus di
+/etc/mikhmon/backup_offsite_ed25519 dibatasi rrsync write only di Lab
+sehingga kunci itu tidak memberi shell dan tidak bisa membaca atau
+menghapus backup lama. Salinan terenkripsi lokal dipertahankan 7 di
+backups-offsite mode 600, penanda .last-offsite-success dibaca
+monitoring. Plaintext bundle hanya di folder sementara mode 700 dan
+dihapus sesudah enkripsi, tidak ada folder backups plaintext di host.
+Konfigurasi host di /etc/mikhmon/monitor.env mode 600, contoh di
+deploy/monitoring/alert.env.example. Tanpa tujuan atau enkripsi yang
+nyata script gagal tertutup.
 
-Yang belum diputuskan Bagus: tujuan luar server dan akunnya, pemegang
-kunci privat age dan cadangannya, retensi luar server, serta apakah state
-agent VPN dan berkas `.env` ikut alur yang sama atau terpisah. Retensi
-lokal yang berjalan adalah 14 hari dengan minimum 3 salinan, itu bukan
-retensi luar server dan bukan masa simpan akhir bukti pembayaran,
-audit log, atau metadata outbox. Sampai retensi luar server diputuskan
-backup masih lokal saja dan belum memenuhi gerbang tayang.
+Dekripsi dan drill di mesin pemulihan, bukan di server-02:
+
+    gpg --decrypt -o bundle.tar.gz mikhmon-bundle-....tar.gz.gpg
+    tar -xzf bundle.tar.gz
+    php scripts/restore.php --verify mikhmon-bundle-...
+    php scripts/restore.php mikhmon-bundle-... storage-baru host-baru
+
+Restore bundle memverifikasi checksum seluruh berkas, backup aplikasi
+di dalamnya, keberadaan MIKHMON_APP_KEY dan pasangan sidik jarinya,
+serta hub.key dan desired.json state VPN. Storage aplikasi dan folder
+host hasil restore wajib folder baru, berkas host dan kunci mode 600,
+antrean ditahan secara bawaan. State agent hanya dipasang di host
+pemulihan terisolasi, hub hasil restore tidak boleh menyala bersamaan
+dengan hub production.
+
+Retensi lokal aplikasi 14 hari minimum 3 dan arsip terenkripsi lokal 7
+bukan retensi luar server akhir. Retensi di Lab dan masa simpan bukti
+pembayaran, audit log, serta metadata outbox masih menunggu Bagus
+mengunci, folder Lab saat ini tidak menghapus arsip lama otomatis.
 
 ## Timer
 
-Template di `deploy/systemd/` belum terpasang: `mikhmon-backup` harian
-02.30 dan `mikhmon-monitor` tiap lima menit. Di Vandiza-server-02 ganti
-user dan folder kerja dengan folder proyek terisolasi Mikhmon,
-pastikan nama timer tidak bentrok layanan lain dan zona waktu benar,
-lalu pasang dengan systemctl sesudah izin deploy. Template backup
-memakai profil compose dari .env server yang sama dengan deploy.
+Unit di deploy/systemd terpasang di Vandiza-server-02 sejak
+1 Januari 2027: mikhmon-backup.timer harian 02.30 WIB dan
+mikhmon-monitor.timer tiap lima menit, keduanya enabled. Service jalan
+sebagai root karena docker socket setara root, container tetap user
+www-data terisolasi, folder kerja /opt/mikhmon-production/app,
+environment /etc/mikhmon/monitor.env. Jalur timer dibuktikan dengan
+menjalankan mikhmon-backup.service dan mikhmon-monitor.service manual
+sampai sukses dan arsip tiba di Lab dengan checksum cocok.
 
 ## Monitoring dan alert
 
     ./scripts/monitor_check.sh
     ./scripts/monitor_check.sh | ./scripts/alert_notify.sh
+    ./scripts/alert_notify.sh --test
 
-Checker host memeriksa healthz, readyz, container dan restart, heartbeat
-worker, disk, umur backup lokal lengkap, antrean dan umur antrean email
-tertua, status tahan antrean, dan sisa sertifikat TLS bila URL publik
-diatur. Hasil `RESULT=OK`, `WARN`, atau `CRIT` dengan kode keluar 0, 1, 2.
-Alert hanya untuk CRIT dan bawaannya dry-run. Kanal alert, webhook, dan
-token belum dipilih Bagus, contoh environment ada di
-`deploy/monitoring/alert.env.example` tanpa nilai asli. Buktikan alert uji
-benar benar diterima sesudah kanal dipilih.
+Checker host memeriksa healthz, readyz, container mikhmon worker dan
+vpn-agent beserta restart, heartbeat worker, disk, umur backup lokal
+dan backup luar server, antrean termasuk email dan sinkronisasi gagal,
+status tahan antrean, sisa sertifikat TLS, dan keberadaan kanal alert.
+Hasil RESULT=OK, WARN, atau CRIT dengan kode keluar 0, 1, 2.
+
+alert_notify.sh bawaan mengirim nyata, bukan dry-run, hanya untuk
+CRIT, dengan penahan pengulangan CRIT yang sama 30 menit. Kanal
+production adalah email lewat SMTP Resend aplikasi
+mikhmon@vandiza.com ke MIKHMON_ADMIN_EMAIL, dibaca dari .env aplikasi
+tanpa mencetak secret dan tanpa kata sandi di argumen proses. Telegram
+menang atas email bila MIKHMON_ALERT_TELEGRAM_BOT_TOKEN dan
+MIKHMON_ALERT_TELEGRAM_CHAT_ID diisi Bagus di /etc/mikhmon/monitor.env,
+webhook adalah pilihan ketiga. CRIT tanpa kanal keluar nonzero.
+Alert uji 1 Januari 2027 terbukti masuk Gmail admin.
 
 Checker ini belum mencakup galat 5xx melonjak, percobaan masuk gagal,
-order menunggu lebih dari 60 menit, handshake VPN tenant uji, dan umur
-backup luar server. Itu menyusul sesudah kanal dan sumber datanya dipilih.
+order menunggu lebih dari 60 menit, dan handshake VPN tenant uji.
 
 ## Keputusan yang masih terbuka
 
-1. Tujuan backup luar server, akun, dan wilayahnya.
-2. Kunci age, pemegang kunci privat, dan cadangan kuncinya.
-3. Kanal alert dan siapa menerima di luar jam layanan.
+1. Retensi arsip di Vandiza Lab dan masa simpan akhir bukti pembayaran,
+   audit log, dan metadata outbox.
+2. Pengambilalihan kunci privat GPG recovery oleh Bagus ke password
+   manager, saat ini masih di workspace Friday terpisah dari server.
+3. Kanal Telegram bila Bagus ingin alert selain email, token dan chat
+   id diisi di /etc/mikhmon/monitor.env.
 4. RPO dan RTO yang dikunci. Usulan runbook RPO 24 jam dan RTO 4 jam
-   belum menjadi janji dan belum terbukti drill.
-5. Retensi luar server dan masa simpan image lama untuk rollback.
-6. Jadwal restore drill pertama di lingkungan terisolasi.
+   belum menjadi janji, drill 1 Januari 2027 membuktikan restore
+   bundle terenkripsi ke folder baru, bukan RTO host pengganti penuh.
+5. Masa simpan image lama untuk rollback dan jadwal restore drill
+   berikutnya, disarankan bulanan.

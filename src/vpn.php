@@ -588,6 +588,9 @@ function vpn_material(array $peer): array {
 }
 
 function vpn_router_script(array $account): string {
+    // Script memuat private key router. Tenant kedaluwarsa tidak boleh
+    // mengambilnya lagi, pemanggil HTTP juga wajib kata sandi segar.
+    if (!vpn_subscription_active($account)) return '';
     $allocation = vpn_allocation((int)$account['id']);
     $peer = vpn_peer((int)$account['id'], 'router');
     if (!$allocation || !$peer || $peer['status'] !== 'active') return '';
@@ -614,22 +617,48 @@ function vpn_router_script(array $account): string {
 :if ([:len [find dst-address="10.77.0.0/16" comment="Vandiza Mikhmon"]] = 0) do={ add dst-address="10.77.0.0/16" gateway="vandiza-mikhmon" comment="Vandiza Mikhmon" }
 /ip route
 :if ([:len [find dst-address="10.77.0.0/16" comment="Vandiza Mikhmon Blackhole"]] = 0) do={ add dst-address="10.77.0.0/16" type=blackhole distance=2 comment="Vandiza Mikhmon Blackhole" }
+# Service api dan winbox dipastikan hidup pada port yang dipakai
+# Vandiza. Batasan address pada service tidak diubah script ini,
+# bila pernah dibatasi manual tambahkan 10.77.0.2, 10.77.0.3, dan
+# $ownerIp ke batasan itu supaya jalur VPN tidak ditolak service.
+/ip service
+set [find name="api"] port=$apiPort disabled=no
+set [find name="winbox"] port={$cfg['winbox_port']} disabled=no
 /ip firewall filter
 :if ([:len [find comment="Vandiza Mikhmon Established"]] = 0) do={ add chain=input action=accept connection-state=established,related in-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon Established" }
+:if ([:len [find comment="Vandiza Mikhmon Established"]] > 0) do={ set [find comment="Vandiza Mikhmon Established"] chain=input action=accept connection-state=established,related in-interface="vandiza-mikhmon" disabled=no }
 /ip firewall address-list
 :if ([:len [find list="vandiza-mikhmon-api" address="10.77.0.2"]] = 0) do={ add list="vandiza-mikhmon-api" address="10.77.0.2" comment="Vandiza Mikhmon" }
+:if ([:len [find list="vandiza-mikhmon-api" address="10.77.0.2"]] > 0) do={ set [find list="vandiza-mikhmon-api" address="10.77.0.2"] disabled=no }
 :if ([:len [find list="vandiza-mikhmon-api" address="10.77.0.3"]] = 0) do={ add list="vandiza-mikhmon-api" address="10.77.0.3" comment="Vandiza Mikhmon" }
+:if ([:len [find list="vandiza-mikhmon-api" address="10.77.0.3"]] > 0) do={ set [find list="vandiza-mikhmon-api" address="10.77.0.3"] disabled=no }
 :if ([:len [find list="vandiza-mikhmon-api" address="$ownerIp"]] = 0) do={ add list="vandiza-mikhmon-api" address="$ownerIp" comment="Vandiza Mikhmon" }
+:if ([:len [find list="vandiza-mikhmon-api" address="$ownerIp"]] > 0) do={ set [find list="vandiza-mikhmon-api" address="$ownerIp"] disabled=no }
 :if ([:len [find list="vandiza-mikhmon-winbox" address="10.77.0.2"]] = 0) do={ add list="vandiza-mikhmon-winbox" address="10.77.0.2" comment="Vandiza Mikhmon" }
+:if ([:len [find list="vandiza-mikhmon-winbox" address="10.77.0.2"]] > 0) do={ set [find list="vandiza-mikhmon-winbox" address="10.77.0.2"] disabled=no }
 :if ([:len [find list="vandiza-mikhmon-winbox" address="$ownerIp"]] = 0) do={ add list="vandiza-mikhmon-winbox" address="$ownerIp" comment="Vandiza Mikhmon" }
+:if ([:len [find list="vandiza-mikhmon-winbox" address="$ownerIp"]] > 0) do={ set [find list="vandiza-mikhmon-winbox" address="$ownerIp"] disabled=no }
 /ip firewall filter
 :if ([:len [find comment="Vandiza Mikhmon API"]] = 0) do={ add chain=input action=accept protocol=tcp dst-port=$apiPort src-address-list="vandiza-mikhmon-api" in-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon API" }
 :if ([:len [find comment="Vandiza Mikhmon API"]] > 0) do={ set [find comment="Vandiza Mikhmon API"] chain=input action=accept protocol=tcp dst-port=$apiPort src-address-list="vandiza-mikhmon-api" in-interface="vandiza-mikhmon" disabled=no }
 :if ([:len [find comment="Vandiza Mikhmon Winbox"]] = 0) do={ add chain=input action=accept protocol=tcp dst-port={$cfg['winbox_port']} src-address-list="vandiza-mikhmon-winbox" in-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon Winbox" }
 :if ([:len [find comment="Vandiza Mikhmon Winbox"]] > 0) do={ set [find comment="Vandiza Mikhmon Winbox"] chain=input action=accept protocol=tcp dst-port={$cfg['winbox_port']} src-address-list="vandiza-mikhmon-winbox" in-interface="vandiza-mikhmon" disabled=no }
 :if ([:len [find comment="Vandiza Mikhmon Drop"]] = 0) do={ add chain=input action=drop in-interface="vandiza-mikhmon" place-before=3 comment="Vandiza Mikhmon Drop" }
+:if ([:len [find comment="Vandiza Mikhmon Drop"]] > 0) do={ set [find comment="Vandiza Mikhmon Drop"] chain=input action=drop in-interface="vandiza-mikhmon" disabled=no }
 :if ([:len [find comment="Vandiza Mikhmon Forward In"]] = 0) do={ add chain=forward action=drop in-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon Forward In" }
+:if ([:len [find comment="Vandiza Mikhmon Forward In"]] > 0) do={ set [find comment="Vandiza Mikhmon Forward In"] chain=forward action=drop in-interface="vandiza-mikhmon" disabled=no }
 :if ([:len [find comment="Vandiza Mikhmon Forward Out"]] = 0) do={ add chain=forward action=drop out-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon Forward Out" }
+:if ([:len [find comment="Vandiza Mikhmon Forward Out"]] > 0) do={ set [find comment="Vandiza Mikhmon Forward Out"] chain=forward action=drop out-interface="vandiza-mikhmon" disabled=no }
+# Urutan dipaksa tiap script dijalankan ulang, dari aturan terbawah
+# ke teratas, supaya accept established, API, dan Winbox selalu di
+# atas drop input walau aturan pernah dipindah manual. Semua aturan
+# ini hanya menyentuh interface vandiza-mikhmon.
+move [find comment="Vandiza Mikhmon Drop"] destination=0
+move [find comment="Vandiza Mikhmon Winbox"] destination=0
+move [find comment="Vandiza Mikhmon API"] destination=0
+move [find comment="Vandiza Mikhmon Established"] destination=0
+move [find comment="Vandiza Mikhmon Forward In"] destination=0
+move [find comment="Vandiza Mikhmon Forward Out"] destination=0
 ROS;
     }
 
@@ -656,26 +685,55 @@ $keyPem
 :if ([:len [find dst-address="10.77.0.0/16" comment="Vandiza Mikhmon"]] = 0) do={ add dst-address="10.77.0.0/16" gateway="vandiza-mikhmon" comment="Vandiza Mikhmon" }
 /ip route
 :if ([:len [find dst-address="10.77.0.0/16" comment="Vandiza Mikhmon Blackhole"]] = 0) do={ add dst-address="10.77.0.0/16" type=blackhole distance=2 comment="Vandiza Mikhmon Blackhole" }
+# Service api dan winbox dipastikan hidup pada port yang dipakai
+# Vandiza. Batasan address pada service tidak diubah script ini,
+# bila pernah dibatasi manual tambahkan 10.77.0.2, 10.77.0.3, dan
+# $ownerIp ke batasan itu supaya jalur VPN tidak ditolak service.
+/ip service
+set [find name="api"] port=$apiPort disabled=no
+set [find name="winbox"] port={$cfg['winbox_port']} disabled=no
 /ip firewall filter
 :if ([:len [find comment="Vandiza Mikhmon Established"]] = 0) do={ add chain=input action=accept connection-state=established,related in-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon Established" }
+:if ([:len [find comment="Vandiza Mikhmon Established"]] > 0) do={ set [find comment="Vandiza Mikhmon Established"] chain=input action=accept connection-state=established,related in-interface="vandiza-mikhmon" disabled=no }
 /ip firewall address-list
 :if ([:len [find list="vandiza-mikhmon-api" address="10.77.0.2"]] = 0) do={ add list="vandiza-mikhmon-api" address="10.77.0.2" comment="Vandiza Mikhmon" }
+:if ([:len [find list="vandiza-mikhmon-api" address="10.77.0.2"]] > 0) do={ set [find list="vandiza-mikhmon-api" address="10.77.0.2"] disabled=no }
 :if ([:len [find list="vandiza-mikhmon-api" address="10.77.0.3"]] = 0) do={ add list="vandiza-mikhmon-api" address="10.77.0.3" comment="Vandiza Mikhmon" }
+:if ([:len [find list="vandiza-mikhmon-api" address="10.77.0.3"]] > 0) do={ set [find list="vandiza-mikhmon-api" address="10.77.0.3"] disabled=no }
 :if ([:len [find list="vandiza-mikhmon-api" address="$ownerIp"]] = 0) do={ add list="vandiza-mikhmon-api" address="$ownerIp" comment="Vandiza Mikhmon" }
+:if ([:len [find list="vandiza-mikhmon-api" address="$ownerIp"]] > 0) do={ set [find list="vandiza-mikhmon-api" address="$ownerIp"] disabled=no }
 :if ([:len [find list="vandiza-mikhmon-winbox" address="10.77.0.2"]] = 0) do={ add list="vandiza-mikhmon-winbox" address="10.77.0.2" comment="Vandiza Mikhmon" }
+:if ([:len [find list="vandiza-mikhmon-winbox" address="10.77.0.2"]] > 0) do={ set [find list="vandiza-mikhmon-winbox" address="10.77.0.2"] disabled=no }
 :if ([:len [find list="vandiza-mikhmon-winbox" address="$ownerIp"]] = 0) do={ add list="vandiza-mikhmon-winbox" address="$ownerIp" comment="Vandiza Mikhmon" }
+:if ([:len [find list="vandiza-mikhmon-winbox" address="$ownerIp"]] > 0) do={ set [find list="vandiza-mikhmon-winbox" address="$ownerIp"] disabled=no }
 /ip firewall filter
 :if ([:len [find comment="Vandiza Mikhmon API"]] = 0) do={ add chain=input action=accept protocol=tcp dst-port=$apiPort src-address-list="vandiza-mikhmon-api" in-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon API" }
 :if ([:len [find comment="Vandiza Mikhmon API"]] > 0) do={ set [find comment="Vandiza Mikhmon API"] chain=input action=accept protocol=tcp dst-port=$apiPort src-address-list="vandiza-mikhmon-api" in-interface="vandiza-mikhmon" disabled=no }
 :if ([:len [find comment="Vandiza Mikhmon Winbox"]] = 0) do={ add chain=input action=accept protocol=tcp dst-port={$cfg['winbox_port']} src-address-list="vandiza-mikhmon-winbox" in-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon Winbox" }
 :if ([:len [find comment="Vandiza Mikhmon Winbox"]] > 0) do={ set [find comment="Vandiza Mikhmon Winbox"] chain=input action=accept protocol=tcp dst-port={$cfg['winbox_port']} src-address-list="vandiza-mikhmon-winbox" in-interface="vandiza-mikhmon" disabled=no }
 :if ([:len [find comment="Vandiza Mikhmon Drop"]] = 0) do={ add chain=input action=drop in-interface="vandiza-mikhmon" place-before=3 comment="Vandiza Mikhmon Drop" }
+:if ([:len [find comment="Vandiza Mikhmon Drop"]] > 0) do={ set [find comment="Vandiza Mikhmon Drop"] chain=input action=drop in-interface="vandiza-mikhmon" disabled=no }
 :if ([:len [find comment="Vandiza Mikhmon Forward In"]] = 0) do={ add chain=forward action=drop in-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon Forward In" }
+:if ([:len [find comment="Vandiza Mikhmon Forward In"]] > 0) do={ set [find comment="Vandiza Mikhmon Forward In"] chain=forward action=drop in-interface="vandiza-mikhmon" disabled=no }
 :if ([:len [find comment="Vandiza Mikhmon Forward Out"]] = 0) do={ add chain=forward action=drop out-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon Forward Out" }
+:if ([:len [find comment="Vandiza Mikhmon Forward Out"]] > 0) do={ set [find comment="Vandiza Mikhmon Forward Out"] chain=forward action=drop out-interface="vandiza-mikhmon" disabled=no }
+# Urutan dipaksa tiap script dijalankan ulang, dari aturan terbawah
+# ke teratas, supaya accept established, API, dan Winbox selalu di
+# atas drop input walau aturan pernah dipindah manual. Semua aturan
+# ini hanya menyentuh interface vandiza-mikhmon.
+move [find comment="Vandiza Mikhmon Drop"] destination=0
+move [find comment="Vandiza Mikhmon Winbox"] destination=0
+move [find comment="Vandiza Mikhmon API"] destination=0
+move [find comment="Vandiza Mikhmon Established"] destination=0
+move [find comment="Vandiza Mikhmon Forward In"] destination=0
+move [find comment="Vandiza Mikhmon Forward Out"] destination=0
 ROS;
 }
 
 function vpn_owner_config(array $account): string {
+    // Konfigurasi memuat private key owner. Tenant kedaluwarsa tidak
+    // boleh mengunduhnya lagi, pemanggil HTTP wajib kata sandi segar.
+    if (!vpn_subscription_active($account)) return '';
     $allocation = vpn_allocation((int)$account['id']);
     $peer = vpn_peer((int)$account['id'], 'owner');
     if (!$allocation || !$peer || $peer['status'] !== 'active') return '';

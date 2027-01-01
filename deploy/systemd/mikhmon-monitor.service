@@ -1,13 +1,14 @@
-# Template, belum terpasang. Alert masih dry-run sampai kanal dipilih
-# Bagus dan MIKHMON_ALERT_WEBHOOK_URL diisi di berkas environment host
-# di luar repo dengan izin terbatas, bukan di unit ini.
+# Checker monitoring Mikhmon production, alert CRIT nyata lewat email
+# SMTP Resend aplikasi atau Telegram sesuai /etc/mikhmon/monitor.env.
+# Jalan sebagai root karena docker socket setara root.
 [Unit]
-Description=Checker monitoring host Mikhmon
+Description=Checker monitoring Mikhmon dan alert CRIT
 After=docker.service
 
 [Service]
 Type=oneshot
-User=GANTI_USER_HOST
-WorkingDirectory=/opt/mikhmon-vandiza
+User=root
+WorkingDirectory=/opt/mikhmon-production/app
 EnvironmentFile=-/etc/mikhmon/monitor.env
 ExecStart=/bin/bash -c 'set -o pipefail; ./scripts/monitor_check.sh | ./scripts/alert_notify.sh'
+TimeoutStartSec=5min

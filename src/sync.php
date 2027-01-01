@@ -56,14 +56,17 @@ function sync_voucher_batch(PDO $db, string $batch): array {
     return $result;
 }
 function process_sync_jobs_for_tenant(int $tenantId, int $limit = 10): array {
-    // Sinkronisasi ke router nyata hanya untuk tenant terverifikasi dan
-    // aktif. Job akun yang belum terverifikasi dibiarkan menunggu, tidak
-    // dihitung gagal, sampai emailnya terverifikasi.
+    // Sinkronisasi ke router nyata hanya untuk tenant terverifikasi,
+    // akun aktif, dan masa langganannya masih berjalan. Job akun yang
+    // belum terverifikasi atau langganannya kedaluwarsa dibiarkan
+    // menunggu, tidak dihitung gagal dan tidak dikirim ke router,
+    // sampai email terverifikasi atau langganan diperpanjang.
     $stAccount = central_db()->prepare("SELECT * FROM accounts WHERE id=? AND role='tenant'");
     $stAccount->execute([$tenantId]);
     $account = $stAccount->fetch();
     if (!$account || ($account['status'] ?? 'active') !== 'active'
-        || !account_email_verified($account)) {
+        || !account_email_verified($account)
+        || strtotime((string)($account['sub_until'] ?? '')) < strtotime(date('Y-m-d'))) {
         return ['done' => 0, 'failed' => 0, 'blocked' => 1];
     }
     $db = tenant_db($tenantId);
@@ -97,8 +100,10 @@ function process_sync_jobs_for_tenant(int $tenantId, int $limit = 10): array {
     return ['done' => $done, 'failed' => $failed];
 }
 function process_all_sync_jobs(): array {
-    $accounts = central_db()->query("SELECT id FROM accounts WHERE role='tenant' AND status='active'
-        AND email_verified_at IS NOT NULL")->fetchAll();
+    $stAccounts = central_db()->prepare("SELECT id FROM accounts WHERE role='tenant' AND status='active'
+        AND email_verified_at IS NOT NULL AND sub_until >= ?");
+    $stAccounts->execute([date('Y-m-d')]);
+    $accounts = $stAccounts->fetchAll();
     $done = 0; $failed = 0;
     foreach ($accounts as $a) {
         $r = process_sync_jobs_for_tenant((int)$a['id']);

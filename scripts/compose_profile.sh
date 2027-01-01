@@ -8,7 +8,7 @@
 # - production-vpn memakai docker-compose.yml, override production
 #   server yang tidak masuk Git, lalu docker-compose.production-vpn.yml.
 #   App pemilik namespace, agent ikut app, worker alamat tetap
-#   172.30.77.11, app 172.30.77.10. Urutan berkas ini wajib.
+#   worker dan agent satu namespace app, app 172.30.77.10. Urutan berkas ini wajib.
 #
 # Production wajib menyebut profilnya eksplisit lewat
 # MIKHMON_DEPLOY_PROFILE di .env server. Tanpa profil, atau profil
@@ -124,7 +124,7 @@ mikhmon_check_production_topology() {
     mikhmon_compose_fail "docker compose config profil production-vpn gagal dirender."
     return 1
   }
-  for needle in "network_mode: service:mikhmon" "172.30.77.10" "172.30.77.11" "51820" "1195"; do
+  for needle in "network_mode: service:mikhmon" "172.30.77.10" "51820" "1195" "mikhmon-production_vpn_state"; do
     case "$rendered" in
       *"$needle"*) ;;
       *)
@@ -133,6 +133,11 @@ mikhmon_check_production_topology() {
         ;;
     esac
   done
+  ns_count=$(printf %s "$rendered" | grep -c "network_mode: service:mikhmon" || true)
+  if [ "$ns_count" -lt 2 ]; then
+    mikhmon_compose_fail "render compose production-vpn wajib agent dan worker satu namespace app, ditemukan $ns_count. Deploy dihentikan."
+    return 1
+  fi
   case "$rendered" in
     *"network_mode: service:vpn-agent"*)
       mikhmon_compose_fail "render compose masih memakai namespace agent khas staging. Deploy dihentikan."
@@ -150,3 +155,26 @@ if [ "${MIKHMON_COMPOSE_PROFILE_PRINT:-0}" = "1" ]; then
     exit 1
   fi
 fi
+
+# Muat konfigurasi host ops (backup offsite, alert, monitor) dari berkas
+# environment di luar repo, bawaan /etc/mikhmon/monitor.env mode 600.
+# Hanya kunci MIKHMON_BACKUP_*, MIKHMON_ALERT_*, dan MIKHMON_MONITOR_*
+# yang diambil, dan environment proses yang sudah terisi selalu menang.
+# Berkas tidak dijalankan sebagai shell, jadi nilai aneh tidak dieksekusi.
+mikhmon_load_host_env() {
+  _host_env_file="${MIKHMON_HOST_ENV_FILE:-/etc/mikhmon/monitor.env}"
+  [ -f "$_host_env_file" ] || return 0
+  while IFS= read -r _line || [ -n "$_line" ]; do
+    case "$_line" in
+      MIKHMON_BACKUP_*=*|MIKHMON_ALERT_*=*|MIKHMON_MONITOR_*=*)
+        _key="${_line%%=*}"
+        _val="${_line#*=}"
+        eval "_cur=\"\${$_key:-}\""
+        if [ -z "$_cur" ]; then
+          export "$_key=$_val"
+        fi
+        ;;
+    esac
+  done < "$_host_env_file"
+  unset _host_env_file _line _key _val _cur
+}

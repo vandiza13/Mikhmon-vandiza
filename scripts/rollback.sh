@@ -38,6 +38,12 @@ mikhmon_resolve_compose
 echo "Profil rollback: $MIKHMON_DEPLOY_PROFILE_RESOLVED"
 $COMPOSE config --quiet
 mikhmon_check_production_topology
+export MIKHMON_IMAGE_TAG="$TARGET_TAG"
+if ! $COMPOSE config --images | grep -qx "mikhmon-vandiza:$TARGET_TAG"; then
+  echo "Rollback ditolak: render compose tidak memakai mikhmon-vandiza:$TARGET_TAG." >&2
+  echo "Periksa baris image di override production, wajib mengikuti MIKHMON_IMAGE_TAG." >&2
+  exit 1
+fi
 
 CURRENT_TAG="$(state_value IMAGE_TAG "$STATE_DIR/current.env")"
 HOLD_OURS=0

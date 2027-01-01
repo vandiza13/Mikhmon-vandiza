@@ -1,21 +1,43 @@
 #!/usr/bin/env sh
-# Enkripsi backup dengan age lalu kirim keluar server.
-# Bawaan dry-run: hanya mencetak rencana, tidak membuat arsip, tidak jaringan.
-#   ./scripts/backup_offsite.sh /path/folder-backup
-#   ./scripts/backup_offsite.sh --execute /path/folder-backup
+# Enkripsi bundle backup Mikhmon lalu kirim keluar server.
+#   ./scripts/backup_offsite.sh /path/folder-bundle
+#   ./scripts/backup_offsite.sh --dry-run /path/folder-bundle
 #
-# Konfigurasi lewat environment host, bukan repo:
-#   MIKHMON_BACKUP_AGE_RECIPIENT  kunci publik age penerima (age1...).
-#                                 Kunci privat tidak pernah di server ini.
-#   MIKHMON_BACKUP_UPLOAD_DEST    tujuan rclone, contoh remote:bucket/mikhmon
-#                                 atau scp, contoh user@host:/srv/backup
-#   MIKHMON_BACKUP_UPLOAD_TOOL    rclone atau scp, bawaan rclone.
-# Selama tujuan dan penerima belum dipilih Bagus, nilai placeholder membuat
-# mode execute menolak jalan. Script ini tidak menyimpan secret apa pun.
+# Bawaan sekarang execute, bukan dry-run. Dry-run hanya bila diminta
+# eksplisit. Folder sumber adalah bundle dari scripts/backup_host.sh
+# (bundle-manifest.txt) atau folder backup aplikasi lama
+# (manifest.json), keduanya wajib punya SHA256SUMS dan COMPLETE.
+#
+# Konfigurasi lewat environment host atau /etc/mikhmon/monitor.env,
+# tidak pernah di repo:
+#   MIKHMON_BACKUP_GPG_RECIPIENT     fingerprint kunci publik recovery
+#                                    Mikhmon. Kunci privat tidak pernah
+#                                    di server ini, dipegang Bagus.
+#   MIKHMON_BACKUP_GPG_PUBLIC_KEY_FILE berkas kunci publik .asc yang
+#                                    diimpor ke keyring sementara tiap jalan.
+#   MIKHMON_BACKUP_AGE_RECIPIENT     alternatif age1... bila age dipakai.
+#   MIKHMON_BACKUP_PASSPHRASE_FILE   alternatif terakhir openssl, berkas
+#                                    mode 600 di server.
+#   MIKHMON_BACKUP_UPLOAD_DEST       tujuan, contoh friday@host:/ untuk
+#                                    rsync rrsync, user@host:/srv/backup
+#                                    untuk scp, remote:bucket untuk rclone.
+#   MIKHMON_BACKUP_UPLOAD_TOOL       rsync, scp, atau rclone.
+#   MIKHMON_BACKUP_SSH_KEY           kunci SSH khusus upload, mode 600.
+#   MIKHMON_BACKUP_LOCAL_DIR         folder arsip terenkripsi lokal,
+#                                    bawaan backups-offsite.
+#   MIKHMON_BACKUP_LOCAL_KEEP        arsip lokal yang dipertahankan, 7.
+#   MIKHMON_BACKUP_ALLOW_LOCAL_ONLY  1 hanya untuk uji, tanpa tujuan
+#                                    offsite script gagal tertutup.
+#
+# Plaintext hanya hidup di folder sementara mode 700 dan dihapus trap.
+# Yang tertinggal di host hanya arsip terenkripsi mode 600, checksumnya,
+# dan penanda .last-offsite-success untuk monitoring umur backup.
 set -eu
 cd "$(dirname "$0")/.."
+. ./scripts/compose_profile.sh
+mikhmon_load_host_env
 
-EXECUTE=0
+EXECUTE=1
 BACKUP_DIR=""
 for arg in "$@"; do
   case "$arg" in
@@ -25,69 +47,167 @@ for arg in "$@"; do
   esac
 done
 if [ -z "$BACKUP_DIR" ] || [ ! -d "$BACKUP_DIR" ]; then
-  echo "Pakai: ./scripts/backup_offsite.sh [--execute] /path/folder-backup" >&2
+  echo "Pakai: ./scripts/backup_offsite.sh [--dry-run] /path/folder-bundle" >&2
   exit 2
 fi
-if [ ! -f "$BACKUP_DIR/manifest.json" ] || [ ! -f "$BACKUP_DIR/SHA256SUMS" ] || [ ! -f "$BACKUP_DIR/COMPLETE" ]; then
-  echo "Ditolak: folder bukan backup lengkap v2, manifest atau SHA256SUMS atau COMPLETE hilang." >&2
+if [ ! -f "$BACKUP_DIR/SHA256SUMS" ] || [ ! -f "$BACKUP_DIR/COMPLETE" ] \
+   || { [ ! -f "$BACKUP_DIR/bundle-manifest.txt" ] && [ ! -f "$BACKUP_DIR/manifest.json" ]; }; then
+  echo "Ditolak: folder bukan bundle atau backup lengkap, manifest atau SHA256SUMS atau COMPLETE hilang." >&2
   exit 1
 fi
 
-RECIPIENT="${MIKHMON_BACKUP_AGE_RECIPIENT:-GANTI_DENGAN_KUNCI_PUBLIK_AGE}"
+GPG_RECIPIENT="${MIKHMON_BACKUP_GPG_RECIPIENT:-}"
+GPG_PUBLIC_KEY_FILE="${MIKHMON_BACKUP_GPG_PUBLIC_KEY_FILE:-}"
+AGE_RECIPIENT="${MIKHMON_BACKUP_AGE_RECIPIENT:-GANTI_DENGAN_KUNCI_PUBLIK_AGE}"
+PASSPHRASE_FILE="${MIKHMON_BACKUP_PASSPHRASE_FILE:-}"
 DEST="${MIKHMON_BACKUP_UPLOAD_DEST:-GANTI_DENGAN_TUJUAN_BACKUP_LUAR_SERVER}"
-TOOL="${MIKHMON_BACKUP_UPLOAD_TOOL:-rclone}"
+TOOL="${MIKHMON_BACKUP_UPLOAD_TOOL:-rsync}"
+SSH_KEY="${MIKHMON_BACKUP_SSH_KEY:-}"
+SSH_PORT="${MIKHMON_BACKUP_SSH_PORT:-22}"
+LOCAL_DIR="${MIKHMON_BACKUP_LOCAL_DIR:-backups-offsite}"
+LOCAL_KEEP="${MIKHMON_BACKUP_LOCAL_KEEP:-7}"
 NAME="$(basename "$BACKUP_DIR")"
-ARCHIVE="${NAME}.tar.gz.age"
+
+METHOD=""
+EXT=""
+if [ -n "$GPG_RECIPIENT" ]; then
+  METHOD="gpg"; EXT="tar.gz.gpg"
+elif [ "${AGE_RECIPIENT#age1}" != "$AGE_RECIPIENT" ]; then
+  METHOD="age"; EXT="tar.gz.age"
+elif [ -n "$PASSPHRASE_FILE" ]; then
+  METHOD="openssl"; EXT="tar.gz.enc"
+fi
+ARCHIVE="${NAME}.${EXT:-tar.gz.terenkripsi}"
 
 echo "Rencana backup luar server:"
 echo "  sumber   : $BACKUP_DIR"
-echo "  arsip    : $ARCHIVE (tar.gz lalu age)"
-echo "  penerima : $RECIPIENT"
+echo "  arsip    : $ARCHIVE"
+echo "  metode   : ${METHOD:-belum dikonfigurasi}"
 echo "  alat     : $TOOL"
 echo "  tujuan   : $DEST"
+echo "  lokal    : $LOCAL_DIR"
 
 if [ "$EXECUTE" != "1" ]; then
   echo "Dry-run selesai. Tidak ada arsip dibuat dan tidak ada jaringan dipakai."
-  echo "Jalankan dengan --execute sesudah tujuan dan kunci dipilih Bagus."
   exit 0
 fi
 
-case "$RECIPIENT" in
-  age1*) ;;
-  *) echo "Ditolak: MIKHMON_BACKUP_AGE_RECIPIENT belum kunci publik age yang sah." >&2; exit 1 ;;
-esac
+# Gagal tertutup sebelum plaintext dibuat bila konfigurasi belum nyata.
+if [ -z "$METHOD" ]; then
+  echo "Ditolak: enkripsi belum dikonfigurasi. Isi MIKHMON_BACKUP_GPG_RECIPIENT" >&2
+  echo "dan MIKHMON_BACKUP_GPG_PUBLIC_KEY_FILE, atau MIKHMON_BACKUP_AGE_RECIPIENT," >&2
+  echo "di /etc/mikhmon/monitor.env. Kunci privat tidak pernah di server ini." >&2
+  exit 1
+fi
 case "$DEST" in
   *GANTI*|*EXAMPLE*|*placeholder*|"")
-    echo "Ditolak: MIKHMON_BACKUP_UPLOAD_DEST masih placeholder." >&2; exit 1 ;;
+    if [ "${MIKHMON_BACKUP_ALLOW_LOCAL_ONLY:-0}" != "1" ]; then
+      echo "Ditolak: MIKHMON_BACKUP_UPLOAD_DEST masih placeholder, backup luar" >&2
+      echo "server belum nyata. Isi tujuan di /etc/mikhmon/monitor.env." >&2
+      exit 1
+    fi
+    echo "Peringatan: mode lokal saja atas MIKHMON_BACKUP_ALLOW_LOCAL_ONLY=1." >&2
+    DEST=""
+    ;;
 esac
-command -v age >/dev/null 2>&1 || { echo "Ditolak: perintah age tidak terpasang di host." >&2; exit 1; }
-command -v tar >/dev/null 2>&1 || { echo "Ditolak: perintah tar tidak terpasang di host." >&2; exit 1; }
+command -v tar >/dev/null 2>&1 || { echo "Ditolak: tar tidak terpasang." >&2; exit 1; }
+case "$METHOD" in
+  gpg) command -v gpg >/dev/null 2>&1 || { echo "Ditolak: gpg tidak terpasang." >&2; exit 1; } ;;
+  age) command -v age >/dev/null 2>&1 || { echo "Ditolak: age tidak terpasang." >&2; exit 1; } ;;
+  openssl)
+    command -v openssl >/dev/null 2>&1 || { echo "Ditolak: openssl tidak terpasang." >&2; exit 1; }
+    [ -f "$PASSPHRASE_FILE" ] || { echo "Ditolak: berkas passphrase tidak ditemukan." >&2; exit 1; }
+    ;;
+esac
 
-# Verifikasi checksum sebelum mengenkripsi, dari dalam folder backup.
+# Verifikasi checksum sebelum mengenkripsi, dari dalam folder bundle.
 ( cd "$BACKUP_DIR" && sha256sum -c SHA256SUMS >/dev/null )
-echo "Checksum backup lulus sebelum enkripsi."
+echo "Checksum bundle lulus sebelum enkripsi."
 
+umask 077
 WORK="$(mktemp -d)"
+chmod 700 "$WORK"
 trap 'rm -rf "$WORK"' EXIT INT TERM
 tar -czf "$WORK/$NAME.tar.gz" -C "$(dirname "$BACKUP_DIR")" "$NAME"
-age -r "$RECIPIENT" -o "$WORK/$ARCHIVE" "$WORK/$NAME.tar.gz"
-rm -f "$WORK/$NAME.tar.gz"
-sha256sum "$WORK/$ARCHIVE" > "$WORK/$ARCHIVE.sha256"
-echo "Arsip terenkripsi siap: $ARCHIVE"
-
-case "$TOOL" in
-  rclone)
-    command -v rclone >/dev/null 2>&1 || { echo "Ditolak: rclone tidak terpasang." >&2; exit 1; }
-    rclone copyto "$WORK/$ARCHIVE" "$DEST/$ARCHIVE"
-    rclone copyto "$WORK/$ARCHIVE.sha256" "$DEST/$ARCHIVE.sha256"
+case "$METHOD" in
+  gpg)
+    GNUPGHOME="$WORK/gnupg"
+    export GNUPGHOME
+    mkdir -p "$GNUPGHOME"; chmod 700 "$GNUPGHOME"
+    if [ -n "$GPG_PUBLIC_KEY_FILE" ]; then
+      [ -f "$GPG_PUBLIC_KEY_FILE" ] || { echo "Ditolak: kunci publik GPG tidak ditemukan: $GPG_PUBLIC_KEY_FILE" >&2; exit 1; }
+      gpg --batch --quiet --import "$GPG_PUBLIC_KEY_FILE"
+    fi
+    gpg --batch --yes --trust-model always --encrypt \
+      --recipient "$GPG_RECIPIENT" --output "$WORK/$ARCHIVE" "$WORK/$NAME.tar.gz"
     ;;
-  scp)
-    scp "$WORK/$ARCHIVE" "$WORK/$ARCHIVE.sha256" "$DEST/"
+  age)
+    age -r "$AGE_RECIPIENT" -o "$WORK/$ARCHIVE" "$WORK/$NAME.tar.gz"
     ;;
-  *)
-    echo "Ditolak: MIKHMON_BACKUP_UPLOAD_TOOL hanya rclone atau scp." >&2
-    exit 1
+  openssl)
+    openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt \
+      -pass "file:$PASSPHRASE_FILE" -in "$WORK/$NAME.tar.gz" -out "$WORK/$ARCHIVE"
     ;;
 esac
-echo "Backup luar server terkirim: $DEST/$ARCHIVE"
-echo "Catat tanggal kirim untuk monitoring umur backup luar server."
+rm -f "$WORK/$NAME.tar.gz"
+chmod 600 "$WORK/$ARCHIVE"
+( cd "$WORK" && sha256sum "$ARCHIVE" > "$ARCHIVE.sha256" )
+ARCHIVE_SHA="$(cut -d' ' -f1 "$WORK/$ARCHIVE.sha256")"
+echo "Arsip terenkripsi siap: $ARCHIVE sha256=$ARCHIVE_SHA"
+
+mkdir -p "$LOCAL_DIR"
+chmod 700 "$LOCAL_DIR" 2>/dev/null || true
+cp "$WORK/$ARCHIVE" "$LOCAL_DIR/.$ARCHIVE.tmp"
+chmod 600 "$LOCAL_DIR/.$ARCHIVE.tmp"
+mv "$LOCAL_DIR/.$ARCHIVE.tmp" "$LOCAL_DIR/$ARCHIVE"
+cp "$WORK/$ARCHIVE.sha256" "$LOCAL_DIR/$ARCHIVE.sha256"
+chmod 600 "$LOCAL_DIR/$ARCHIVE.sha256"
+
+if [ -n "$DEST" ]; then
+  SSH_CMD="ssh -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -p $SSH_PORT"
+  if [ -n "$SSH_KEY" ]; then
+    [ -f "$SSH_KEY" ] || { echo "Ditolak: kunci SSH backup tidak ditemukan." >&2; exit 1; }
+    SSH_CMD="$SSH_CMD -i $SSH_KEY"
+  fi
+  case "$TOOL" in
+    rsync)
+      command -v rsync >/dev/null 2>&1 || { echo "Ditolak: rsync tidak terpasang." >&2; exit 1; }
+      # Tujuan rrsync di host backup membatasi kunci ini hanya menulis
+      # folder backup di sana, tanpa shell.
+      rsync -a --timeout=120 -e "$SSH_CMD" \
+        "$WORK/$ARCHIVE" "$WORK/$ARCHIVE.sha256" "$DEST"
+      ;;
+    scp)
+      # shellcheck disable=SC2086
+      scp -P "$SSH_PORT" ${SSH_KEY:+-i "$SSH_KEY"} -o IdentitiesOnly=yes \
+        -o StrictHostKeyChecking=accept-new \
+        "$WORK/$ARCHIVE" "$WORK/$ARCHIVE.sha256" "$DEST/"
+      ;;
+    rclone)
+      command -v rclone >/dev/null 2>&1 || { echo "Ditolak: rclone tidak terpasang." >&2; exit 1; }
+      rclone copyto "$WORK/$ARCHIVE" "$DEST/$ARCHIVE"
+      rclone copyto "$WORK/$ARCHIVE.sha256" "$DEST/$ARCHIVE.sha256"
+      ;;
+    *)
+      echo "Ditolak: MIKHMON_BACKUP_UPLOAD_TOOL hanya rsync, scp, atau rclone." >&2
+      exit 1
+      ;;
+  esac
+  echo "Backup luar server terkirim: $DEST/$ARCHIVE"
+  MARKER="${MIKHMON_BACKUP_OFFSITE_MARKER:-$LOCAL_DIR/.last-offsite-success}"
+  printf 'at=%s\narchive=%s\nsha256=%s\ndest=%s\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$ARCHIVE" "$ARCHIVE_SHA" "$DEST" > "$MARKER.tmp"
+  chmod 600 "$MARKER.tmp"
+  mv "$MARKER.tmp" "$MARKER"
+fi
+
+# Retensi arsip terenkripsi lokal, yang di luar server mengikuti
+# retensi host backup. Plaintext tidak pernah masuk folder ini.
+ls -t "$LOCAL_DIR"/*.tar.gz.gpg "$LOCAL_DIR"/*.tar.gz.age "$LOCAL_DIR"/*.tar.gz.enc 2>/dev/null \
+  | tail -n "+$((LOCAL_KEEP + 1))" | while IFS= read -r old; do
+      rm -f "$old" "$old.sha256"
+      echo "Arsip lokal lama dihapus retensi: $old"
+    done
+
+echo "BACKUP_ARCHIVE=$LOCAL_DIR/$ARCHIVE"
+echo "BACKUP_ARCHIVE_SHA256=$ARCHIVE_SHA"

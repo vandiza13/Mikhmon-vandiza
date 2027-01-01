@@ -6,9 +6,21 @@ declare(strict_types=1);
  * Satu instance memakai satu koneksi untuk banyak perintah. Ini penting
  * untuk generate voucher ribuan agar tidak login ulang tiap voucher.
  */
+/**
+ * Batas respons RouterOS per perintah. Deadline total mencegah router
+ * atau penyerang yang mengendalikan endpoint menahan worker dan
+ * permintaan web dengan tetesan byte tanpa akhir, batas baris dan
+ * byte mencegah respons raksasa menghabiskan memori.
+ */
+function routeros_response_limits(): array {
+    return ['deadline_seconds' => 30, 'max_rows' => 20000,
+        'max_bytes' => 32 * 1024 * 1024, 'max_word_bytes' => 2 * 1024 * 1024];
+}
 final class RouterOsClient {
     private $sock = null;
     private string $readBuffer = '';
+    private float $deadline = 0.0;
+    private int $bytesRead = 0;
     private bool $allowPrivate;
     private bool $tlsVerify;
     public function __construct(
@@ -70,15 +82,31 @@ final class RouterOsClient {
         $packet = $h . $w;
         $written = 0;
         while ($written < strlen($packet)) {
+            $this->checkDeadline();
             $n = fwrite($this->sock, substr($packet, $written));
             if ($n === false || $n === 0) throw new RuntimeException('Koneksi router terputus saat mengirim perintah.');
             $written += $n;
         }
     }
+    private function checkDeadline(): void {
+        if ($this->deadline > 0 && microtime(true) > $this->deadline) {
+            throw new RuntimeException('Respons router melewati batas waktu total.');
+        }
+        if ($this->bytesRead > routeros_response_limits()['max_bytes']) {
+            throw new RuntimeException('Respons router terlalu besar.');
+        }
+    }
     private function readExact(int $len): ?string {
         while (strlen($this->readBuffer) < $len) {
+            $this->checkDeadline();
+            if ($this->deadline > 0) {
+                $remaining = max(1, (int)ceil($this->deadline - microtime(true)));
+                stream_set_timeout($this->sock, min(15, $remaining));
+            }
             $chunk = fread($this->sock, 8192);
             if ($chunk === '' || $chunk === false) return null;
+            $this->bytesRead += strlen($chunk);
+            $this->checkDeadline();
             $this->readBuffer .= $chunk;
         }
         $data = substr($this->readBuffer, 0, $len);
@@ -103,10 +131,15 @@ final class RouterOsClient {
             $x = $this->readExact(4); if ($x === null) return null;
             $len = (ord($x[0]) << 24) + (ord($x[1]) << 16) + (ord($x[2]) << 8) + ord($x[3]);
         }
-        if ($len > 16 * 1024 * 1024) throw new RuntimeException('Respons router terlalu besar.');
+        if ($len > routeros_response_limits()['max_word_bytes']) {
+            throw new RuntimeException('Respons router terlalu besar.');
+        }
         return $len === 0 ? '' : $this->readExact($len);
     }
     public function talk(array $words): array {
+        $this->deadline = microtime(true)
+            + routeros_response_limits()['deadline_seconds'];
+        $this->bytesRead = 0;
         $packet = '';
         foreach (array_merge($words, ['']) as $w) {
             $w = (string)$w;
@@ -120,16 +153,21 @@ final class RouterOsClient {
         }
         $written = 0;
         while ($written < strlen($packet)) {
+            $this->checkDeadline();
             $n = fwrite($this->sock, substr($packet, $written));
             if ($n === false || $n === 0) throw new RuntimeException('Koneksi router terputus saat mengirim perintah.');
             $written += $n;
         }
         $rows = []; $row = [];
         while (true) {
+            $this->checkDeadline();
             $w = $this->readWord();
             if ($w === null) throw new RuntimeException('Koneksi router terputus saat membaca respons.');
             if ($w === '') {
                 if ($row) $rows[] = $row;
+                if (count($rows) > routeros_response_limits()['max_rows']) {
+                    throw new RuntimeException('Respons router terlalu banyak baris.');
+                }
                 $row = [];
                 $last = end($rows);
                 if ($last && (isset($last['!done']) || isset($last['!trap']) || isset($last['!fatal']))) break;

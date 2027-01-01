@@ -53,4 +53,12 @@ if [ "${MIKHMON_SMOKE_SKIP_WORKER:-0}" != "1" ]; then
   echo "Smoke heartbeat worker lulus."
   $COMPOSE exec -T mikhmon php scripts/queue_status.php || true
 fi
+if [ "${MIKHMON_DEPLOY_PROFILE_RESOLVED:-}" = "production-vpn" ] \
+   || [ "${MIKHMON_DEPLOY_PROFILE_RESOLVED:-}" = "staging-vpn" ]; then
+  if ! $COMPOSE exec -T mikhmon curl -fsS --max-time 5 http://127.0.0.1:8797/healthz >/dev/null; then
+    echo "Smoke gagal: healthz vpn-agent tidak menjawab." >&2
+    exit 1
+  fi
+  echo "Smoke vpn-agent lulus."
+fi
 echo "Smoke test lulus semua."

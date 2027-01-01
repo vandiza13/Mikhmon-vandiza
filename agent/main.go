@@ -80,8 +80,13 @@ type Agent struct {
 	token     string
 	allowCIDR string
 	nonces    map[string]time.Time
-	ovpnCmd   *exec.Cmd
-	ovpnHash  string
+	// ovpnMu terpisah dari mu supaya healthcheck tidak ikut menunggu
+	// apply yang bisa berjalan puluhan detik. mu tetap menyerialkan
+	// semua apply dan restart OpenVPN.
+	ovpnMu       sync.Mutex
+	ovpn         *openVPNProcess
+	ovpnDesired  *Snapshot
+	ovpnRestarts int
 }
 
 func env(name, fallback string) string {
@@ -144,8 +149,23 @@ func main() {
 }
 
 func (a *Agent) health(w http.ResponseWriter, r *http.Request) {
+	// Agent yang proses OpenVPN-nya mati tidak sehat, walau HTTP masih
+	// menjawab. Sebelum snapshot pertama diterapkan OpenVPN memang
+	// belum diinginkan, jadi health tetap ok agar app dan worker bisa
+	// mulai dan mengirim snapshot pertama itu.
+	openVPN := a.openVPNStatus()
+	ok := true
+	if desired, _ := openVPN["desired"].(bool); desired {
+		if running, _ := openVPN["running"].(bool); !running {
+			ok = false
+		}
+	}
+	body, _ := json.Marshal(map[string]any{"ok": ok, "openvpn": openVPN})
 	w.Header().Set("Content-Type", "application/json")
-	_, _ = w.Write([]byte(`{"ok":true}`))
+	if !ok {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}
+	_, _ = w.Write(body)
 }
 
 type handler func(http.ResponseWriter, *http.Request, []byte)
@@ -287,6 +307,7 @@ func (a *Agent) handleStatus(w http.ResponseWriter, r *http.Request, body []byte
 	}
 	response := a.baseResponse(snapshot)
 	response["peers"] = a.peerStatuses(snapshot)
+	response["openvpn"] = a.openVPNStatus()
 	a.respond(w, http.StatusOK, response)
 }
 

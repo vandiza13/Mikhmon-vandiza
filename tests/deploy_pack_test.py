@@ -206,14 +206,29 @@ vpn_compose = read("docker-compose.vpn.yml")
 check("compose VPN agent pada jaringan dipin yang sama",
       "mikhmon_net" in vpn_compose and "networks: !override []" in vpn_compose)
 prod_vpn = read("docker-compose.production-vpn.yml")
-check("compose VPN production agent berbagi namespace app",
-      "network_mode: service:mikhmon" in prod_vpn
+# Agent dan worker sama sama berbagi namespace app. Worker terpisah
+# tidak punya route ke router VPN dan retry sinkronisasi antrean
+# akan selalu gagal, jadi alamat tetap worker lama tidak boleh
+# kembali dan agent hanya mendengar loopback.
+check("compose VPN production agent dan worker berbagi namespace app",
+      prod_vpn.count("network_mode: service:mikhmon") == 2
+      and "networks: !override []" in prod_vpn
       and '"51820:51820/udp"' in prod_vpn
       and '"1195:1195/tcp"' in prod_vpn
-      and "VPN_AGENT_ALLOW_CIDR: 172.30.77.11/32" in prod_vpn
+      and "VPN_AGENT_LISTEN: 127.0.0.1:8797" in prod_vpn
+      and "VPN_AGENT_ALLOW_CIDR: 127.0.0.1/32" in prod_vpn
       and "VPN_APP_ALLOW_CIDR: 172.30.77.1/32" in prod_vpn
-      and "MIKHMON_VPN_AGENT_URL: http://127.0.0.1:8797" in prod_vpn
-      and "MIKHMON_VPN_AGENT_URL: http://172.30.77.10:8797" in prod_vpn)
+      and prod_vpn.count("MIKHMON_VPN_AGENT_URL: http://127.0.0.1:8797") == 2
+      and "172.30.77.11" not in prod_vpn
+      and "172.30.77.10:8797" not in prod_vpn
+      and "image: mikhmon-vpn-agent:${MIKHMON_IMAGE_TAG:-0.13.0}" in prod_vpn
+      and "MIKHMON_VPN_IMAGE_TAG" not in prod_vpn)
+agent_dockerfile = read("agent/Dockerfile")
+check("base image agent dipin tag eksplisit dan digest",
+      "FROM golang:1.23.12-bookworm@sha256:" in agent_dockerfile
+      and "FROM debian:13-slim@sha256:" in agent_dockerfile
+      and "golang:1.23-bookworm " not in agent_dockerfile
+      and "debian:trixie-slim" not in agent_dockerfile)
 check("Caddy menulis ulang header forwarded dari koneksi langsung",
       "header_up X-Forwarded-For {remote_host}" in caddy
       and "header_up X-Forwarded-Proto {scheme}" in caddy)
@@ -252,7 +267,7 @@ for needle in ["admin_step_up", "god_confirm", "admin_password",
                "expensive_rate_allow('buat-order'",
                "expensive_rate_allow('unggah-bukti-bayar'",
                "expensive_rate_allow('vpn-buat-rotasi'",
-               "expensive_rate_allow('unduh-vpn-owner'",
+               "expensive_rate_allow('vpn-reveal'",
                "expensive_rate_allow('unduh-berkas-pembayaran'",
                "expensive_rate_allow('unduh-tema-login'"]:
     check("index memuat " + needle, needle in index)
