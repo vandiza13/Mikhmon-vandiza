@@ -414,8 +414,18 @@ function mark_payment_paid(string $reference, string $provider, string $provider
                 'message' => 'Status order berubah sesudah diperiksa. Muat ulang order ini.',
                 'order' => payment_order_by_reference($reference)];
         }
-        $db->prepare("UPDATE accounts SET plan=?, sub_until=? WHERE id=?")
-            ->execute([$order['plan'], $until, (int)$account['id']]);
+        // Ganti paket di tengah masa aktif berlaku sesudah masa paket
+        // lama habis, bukan langsung. Downgrade tidak memotong sisa
+        // Plus yang sudah dibayar, upgrade tidak memberi sisa masa
+        // lama gratis. Perpanjangan paket sama tetap langsung.
+        $stillActive = strtotime((string)$account['sub_until']) >= strtotime(date('Y-m-d'));
+        if ($stillActive && (string)$order['plan'] !== (string)$account['plan']) {
+            $db->prepare("UPDATE accounts SET sub_until=?, pending_plan=?, pending_plan_at=? WHERE id=?")
+                ->execute([$until, $order['plan'], $account['sub_until'], (int)$account['id']]);
+        } else {
+            $db->prepare("UPDATE accounts SET plan=?, sub_until=?, pending_plan=NULL, pending_plan_at=NULL WHERE id=?")
+                ->execute([$order['plan'], $until, (int)$account['id']]);
+        }
         $db->exec('COMMIT');
     } catch (Throwable $ex) {
         try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}

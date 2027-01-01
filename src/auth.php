@@ -945,9 +945,9 @@ function consume_email_verification(string $token, ?string $newPassword = null):
         return ['ok' => false, 'message' => 'Tautan verifikasi tidak berlaku atau sudah dipakai.'];
     }
     $passwordSet = $newPassword !== null && $newPassword !== '';
-    if ($passwordSet && mb_strlen((string)$newPassword) < 10) {
+    if ($passwordSet && (mb_strlen((string)$newPassword) < 10 || strlen((string)$newPassword) > 72)) {
         return ['ok' => false,
-            'message' => 'Kata sandi baru minimal 10 karakter. Tautan verifikasi belum terpakai.'];
+            'message' => 'Kata sandi baru 10 sampai 72 karakter. Tautan verifikasi belum terpakai.'];
     }
     $db = central_db();
     $db->exec('BEGIN IMMEDIATE');

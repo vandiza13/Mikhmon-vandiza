@@ -194,7 +194,10 @@ $until2 = $db->query("SELECT sub_until FROM accounts WHERE id=$a")->fetch()['sub
 check('setujui QRIS statis idempotent dan masa aktif bertambah sekali',
     $paid1['ok'] && $paid2['ok'] && $until1 === $until2 && $until1 !== $untilBefore
     && payment_order_by_reference($order['reference'])['merchant_txn_id'] === 'TXN-UJI-001');
-check('paket berubah menjadi Plus Remote sesudah lunas', $db->query("SELECT plan FROM accounts WHERE id=$a")->fetch()['plan'] === 'plus');
+$planRow = $db->query("SELECT plan,pending_plan,pending_plan_at FROM accounts WHERE id=$a")->fetch();
+check('ganti paket di tengah masa aktif menunggu masa lama habis',
+    $planRow['plan'] === 'standar' && $planRow['pending_plan'] === 'plus'
+    && $planRow['pending_plan_at'] === $untilBefore);
 $paidOtherTxn = approve_manual_qris($order['reference'], (int)$admin['id'], [
     'merchant_txn_id' => 'TXN-UJI-LAIN', 'matched_amount' => (int)$order['amount'],
     'matched_payer_name' => 'Bagus Pratama', 'matched_paid_at' => date('Y-m-d\TH:i'),
@@ -1753,6 +1756,20 @@ $accVpnExpired['sub_until'] = date('Y-m-d', strtotime('-1 day'));
 check('tenant kedaluwarsa tidak bisa mengambil script router atau konfigurasi owner',
     vpn_router_script($accVpnExpired) === ''
     && vpn_owner_config($accVpnExpired) === '');
+$db->prepare("UPDATE vpn_allocations SET status='frozen', frozen_reason='admin' WHERE account_id=?")
+    ->execute([$a]);
+$freezeDitolak = false;
+try { vpn_provision($accVpnA, 'router', 'wireguard', 1011); }
+catch (Throwable $ex) { $freezeDitolak = str_contains($ex->getMessage(), 'dibekukan admin'); }
+check('tenant tidak bisa melewati freeze VPN admin dengan rotasi', $freezeDitolak
+    && vpn_router_script($accVpnA) === '');
+$db->prepare("UPDATE vpn_allocations SET status='active', frozen_reason=NULL WHERE account_id=?")
+    ->execute([$a]);
+check('konfigurasi owner ditolak untuk paket Standar',
+    vpn_owner_config($accVpnA) === '');
+try { vpn_revoke($accVpnA, 'router'); } catch (Throwable $ignored) {}
+check('cabut router ikut mencabut owner',
+    vpn_peer($a, 'router') === null && vpn_peer($a, 'owner') === null);
 // Regresi sisa audit ulang: MIKHMON_ENV fail closed, deadline
 // RouterOS keseluruhan, dan order gateway satu transaksi.
 putenv('MIKHMON_ENV= Production ');

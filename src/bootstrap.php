@@ -86,6 +86,8 @@ function central_db(): PDO {
     // kata sandi pada setiap permintaan. Nilai ini bukan hash kata sandi
     // polos, kuncinya MIKHMON_APP_KEY.
     ensure_column($pdo, 'accounts', 'admin_env_fingerprint', 'TEXT');
+    ensure_column($pdo, 'accounts', 'pending_plan', 'TEXT');
+    ensure_column($pdo, 'accounts', 'pending_plan_at', 'TEXT');
     $pdo->exec("CREATE TABLE IF NOT EXISTS login_attempts(
         id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, ip TEXT NOT NULL, at INTEGER NOT NULL)");
     $pdo->exec("CREATE INDEX IF NOT EXISTS idx_login_attempts_email_at ON login_attempts(email, at)");

@@ -483,7 +483,7 @@ function op_profile_extra(array $p): array {
         'mac-cookie-timeout' => $p['mac_cookie_timeout'] ?? '',
     ];
 }
-function op_sync_profile(PDO $db, array $profile, bool $edit = false): array {
+function op_sync_profile(PDO $db, array $profile, bool $edit = false, string $oldName = ''): array {
     $router = op_router($db);
     if (!$router) return ['ok' => false, 'message' => 'Belum ada router, profil menunggu sinkronisasi.'];
     if ($edit && ($router['mode'] ?? 'simulasi') !== 'simulasi') {
@@ -513,6 +513,14 @@ function op_sync_profile(PDO $db, array $profile, bool $edit = false): array {
             'shared_users' => (int)$profile['shared_users'],
             'validity_minutes' => (int)$profile['validity_minutes'], 'extra' => op_profile_extra($profile),
         ]);
+    }
+    if ($result['ok'] && $oldName !== '' && $oldName !== $profile['name']
+        && ($router['mode'] ?? 'simulasi') !== 'simulasi') {
+        $remove = router_action($router, 'remove_profile', ['name' => $oldName]);
+        if (!$remove['ok']) {
+            $result = ['ok' => false, 'message' => 'Profil baru tersimpan, profil lama ' . $oldName
+                . ' belum terhapus dari router: ' . $remove['message']];
+        }
     }
     $status = $result['ok'] ? (($router['mode'] ?? '') === 'simulasi' ? 'simulasi' : 'synced') : 'failed';
     $db->prepare("UPDATE profiles SET sync_status=?, sync_error=?, synced_at=? WHERE id=?")
@@ -571,8 +579,12 @@ function op_page_profiles(array $acc, PDO $db): void {
             if ($profile) {
                 $router = op_router($db);
                 $note = '';
-                if ($router) {
+                if ($router && ($router['mode'] ?? 'simulasi') !== 'simulasi') {
                     $r = router_action($router, 'remove_profile', ['name' => $profile['name']]);
+                    if (!$r['ok']) {
+                        flash('Profil belum dihapus dari router, data lokal dipertahankan: ' . $r['message'], 'err');
+                        redirect('/app/profil');
+                    }
                     $note = ' ' . $r['message'];
                 }
                 $db->prepare("DELETE FROM profiles WHERE id=?")->execute([(int)$profile['id']]);
@@ -641,7 +653,7 @@ function op_page_profiles(array $acc, PDO $db): void {
         }
         $st = $db->prepare("SELECT * FROM profiles WHERE id=?"); $st->execute([$id]);
         $profile = $st->fetch();
-        $result = op_sync_profile($db, $profile, $action === 'edit');
+        $result = op_sync_profile($db, $profile, $action === 'edit', $action === 'edit' ? (string)($old['name'] ?? '') : '');
         op_activity($db, $action === 'edit' ? 'profil_edit' : 'profil_tambah', $name);
         flash('Profil ' . $name . ' tersimpan. ' . $result['message'], $result['ok'] ? 'ok' : 'err');
         redirect('/app/profil');
@@ -674,7 +686,7 @@ function op_page_profiles(array $acc, PDO $db): void {
         . '<section class="card"><h2>Tambah profil</h2>' . op_profile_form() . '</section>' . $editForms;
     layout('Profil User', $body, $acc, '/app/profil');
 }
-function op_sync_user(PDO $db, array $user, bool $edit = false): array {
+function op_sync_user(PDO $db, array $user, bool $edit = false, string $oldUsername = ''): array {
     $router = op_router($db);
     if (!$router) return ['ok' => false, 'message' => 'Belum ada router, user menunggu sinkronisasi.'];
     $password = str_starts_with((string)$user['password'], 'gcm:')
@@ -706,6 +718,14 @@ function op_sync_user(PDO $db, array $user, bool $edit = false): array {
             'comment' => $user['comment'] ?? '',
             'validity_minutes' => (int)($user['limit_uptime_minutes'] ?? 0) ?: null, 'extra' => $extra,
         ]);
+    }
+    if ($result['ok'] && $oldUsername !== '' && $oldUsername !== $user['username']
+        && ($router['mode'] ?? 'simulasi') !== 'simulasi') {
+        $remove = router_action($router, 'remove_user', ['username' => $oldUsername]);
+        if (!$remove['ok']) {
+            $result = ['ok' => false, 'message' => 'User baru tersimpan, user lama ' . $oldUsername
+                . ' belum terhapus dari router: ' . $remove['message']];
+        }
     }
     $status = $result['ok'] ? (($router['mode'] ?? '') === 'simulasi' ? 'simulasi' : 'synced') : 'failed';
     $db->prepare("UPDATE hotspot_users SET sync_status=?, sync_error=?, synced_at=? WHERE id=?")
@@ -744,25 +764,30 @@ function op_page_users(array $acc, PDO $db): void {
         check_csrf();
         $action = (string)($_POST['action'] ?? 'tambah');
         if (in_array($action, ['hapus','disable','enable'], true)) {
-            $ids = array_values(array_filter(array_map('intval', (array)($_POST['ids'] ?? [$_POST['id'] ?? 0]))));
-            $changed = 0;
+            $ids = array_values(array_unique(array_filter(array_map('intval', (array)($_POST['ids'] ?? [$_POST['id'] ?? 0])))));
+            $changed = 0; $failed = 0;
             foreach ($ids as $id) {
                 $st = $db->prepare("SELECT * FROM hotspot_users WHERE id=?"); $st->execute([$id]);
                 $user = $st->fetch();
                 if (!$user) continue;
                 if ($action === 'hapus') {
                     $router = op_router($db);
-                    if ($router) router_action($router, 'remove_user', ['username' => $user['username']]);
+                    if ($router && ($router['mode'] ?? 'simulasi') !== 'simulasi') {
+                        $r = router_action($router, 'remove_user', ['username' => $user['username']]);
+                        if (!$r['ok']) { $failed++; continue; }
+                    }
                     $db->prepare("DELETE FROM hotspot_users WHERE id=?")->execute([$id]);
                 } else {
                     $user['disabled'] = $action === 'disable' ? 1 : 0;
                     $db->prepare("UPDATE hotspot_users SET disabled=? WHERE id=?")->execute([$user['disabled'], $id]);
-                    op_sync_user($db, $user, true);
+                    $sync = op_sync_user($db, $user, true);
+                    if (!$sync['ok'] && op_router($db)) { $failed++; continue; }
                 }
                 $changed++;
             }
-            op_activity($db, 'user_' . $action, $changed . ' user');
-            flash($changed . ' user diproses.');
+            op_activity($db, 'user_' . $action, $changed . ' user, ' . $failed . ' gagal router');
+            flash($changed . ' user diproses.' . ($failed ? ' ' . $failed . ' user gagal di router, data lokal dipertahankan.' : ''),
+                $failed ? 'err' : 'ok');
             redirect('/app/user');
         }
         $username = trim((string)($_POST['username'] ?? ''));
@@ -805,7 +830,7 @@ function op_page_users(array $acc, PDO $db): void {
             flash('Username sudah dipakai.', 'err'); redirect('/app/user');
         }
         $st = $db->prepare("SELECT * FROM hotspot_users WHERE id=?"); $st->execute([$id]);
-        $result = op_sync_user($db, $st->fetch(), $action === 'edit');
+        $result = op_sync_user($db, $st->fetch(), $action === 'edit', $action === 'edit' ? (string)($old['username'] ?? '') : '');
         op_activity($db, $action === 'edit' ? 'user_edit' : 'user_tambah', $username);
         flash('User ' . $username . ' tersimpan. ' . $result['message'], $result['ok'] ? 'ok' : 'err');
         redirect('/app/user');
@@ -905,7 +930,8 @@ function op_page_voucher(array $acc, PDO $db): void {
                 flash('Aksi voucher massal sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
                 redirect('/app/voucher');
             }
-            $changed = 0;
+            $ids = array_values(array_unique($ids));
+            $changed = 0; $failed = 0;
             foreach ($ids as $id) {
                 $st = $db->prepare("SELECT * FROM vouchers WHERE id=?"); $st->execute([$id]);
                 $voucher = $st->fetch();
@@ -915,22 +941,28 @@ function op_page_voucher(array $acc, PDO $db): void {
                         ->execute([date('c'), $id]);
                 } elseif ($action === 'hapus') {
                     $router = op_router($db);
-                    if ($router) router_action($router, 'remove_user', ['username' => $voucher['username']]);
+                    if ($router && ($router['mode'] ?? 'simulasi') !== 'simulasi') {
+                        $r = router_action($router, 'remove_user', ['username' => $voucher['username']]);
+                        if (!$r['ok']) { $failed++; continue; }
+                    }
                     $db->prepare("DELETE FROM vouchers WHERE id=?")->execute([$id]);
                 } else {
                     $disabled = $action === 'disable' ? 1 : 0;
-                    $db->prepare("UPDATE vouchers SET disabled=? WHERE id=?")->execute([$disabled, $id]);
                     $router = op_router($db);
                     if ($router && ($router['mode'] ?? 'simulasi') !== 'simulasi') {
                         $routerId = op_find_router_id($db, '/ip/hotspot/user', 'name', $voucher['username']);
-                        if ($routerId !== '') op_router_command($db, ['/ip/hotspot/user/set', '=.id=' . $routerId,
+                        if ($routerId === '') { $failed++; continue; }
+                        $r = op_router_command($db, ['/ip/hotspot/user/set', '=.id=' . $routerId,
                             '=disabled=' . ($disabled ? 'yes' : 'no')]);
+                        if (!$r['ok']) { $failed++; continue; }
                     }
+                    $db->prepare("UPDATE vouchers SET disabled=? WHERE id=?")->execute([$disabled, $id]);
                 }
                 $changed++;
             }
-            op_activity($db, 'voucher_' . $action, $changed . ' voucher');
-            flash($changed . ' voucher diproses.');
+            op_activity($db, 'voucher_' . $action, $changed . ' voucher, ' . $failed . ' gagal router');
+            flash($changed . ' voucher diproses.' . ($failed ? ' ' . $failed . ' voucher gagal di router, data lokal dipertahankan.' : ''),
+                $failed ? 'err' : 'ok');
             redirect('/app/voucher');
         }
         $profileName = trim((string)($_POST['profile'] ?? ''));
@@ -1100,13 +1132,17 @@ function op_page_batches(array $acc, PDO $db): void {
                 flash('Hapus batch sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
                 redirect('/app/batch');
             }
-            $st = $db->prepare("SELECT username FROM vouchers WHERE batch=?"); $st->execute([$batch]);
-            $router = op_router($db);
-            if ($router && ($router['mode'] ?? 'simulasi') !== 'simulasi') {
-                foreach ($st->fetchAll() as $v) router_action($router, 'remove_user', ['username' => $v['username']]);
+            $st = $db->prepare("SELECT id, username FROM vouchers WHERE batch=?"); $st->execute([$batch]);
+            $router = op_router($db); $failed = 0;
+            foreach ($st->fetchAll() as $v) {
+                if ($router && ($router['mode'] ?? 'simulasi') !== 'simulasi') {
+                    $r = router_action($router, 'remove_user', ['username' => $v['username']]);
+                    if (!$r['ok']) { $failed++; continue; }
+                }
+                $db->prepare("DELETE FROM vouchers WHERE id=?")->execute([(int)$v['id']]);
             }
-            $db->prepare("DELETE FROM vouchers WHERE batch=?")->execute([$batch]);
-            flash('Batch ' . $batch . ' dihapus.');
+            flash($failed ? 'Batch ' . $batch . ' belum tuntas, ' . $failed . ' voucher gagal di router dan dipertahankan.'
+                : 'Batch ' . $batch . ' dihapus.', $failed ? 'err' : 'ok');
         }
         op_activity($db, 'batch_' . $action, $batch);
         redirect('/app/batch');
@@ -1413,7 +1449,13 @@ function op_page_report(array $acc, PDO $db, bool $export = false): void {
             $out = fopen('php://output', 'w');
             fwrite($out, "\xEF\xBB\xBF");
             fputcsv($out, ['Tanggal','Waktu','Username','Profil','Batch','Server','Harga modal','Harga jual']);
-            foreach ($rows as $row) fputcsv($out, $row);
+            foreach ($rows as $row) {
+                $row = array_map(static function ($cell) {
+                    $cell = (string)$cell;
+                    return preg_match('/^[=+\-@\t\r]/', $cell) ? "'" . $cell : $cell;
+                }, $row);
+                fputcsv($out, $row);
+            }
             fclose($out);
         }
         exit;
@@ -1565,6 +1607,11 @@ function op_page_router(array $acc, PDO $db): void {
                     }
                 }
                 $db->prepare("DELETE FROM routers WHERE id=?")->execute([$id]);
+                // Router pengganti belum tentu berisi data lama, jadi
+                // status synced lama tidak boleh dipercaya lagi.
+                $db->exec("UPDATE profiles SET sync_status='pending'");
+                $db->exec("UPDATE hotspot_users SET sync_status='pending'");
+                $db->exec("UPDATE vouchers SET sync_status='pending' WHERE sync_status IN ('synced','simulasi')");
                 setting_set($db, 'operator_snapshot_' . $id, '');
                 op_activity($db, 'router_hapus', $router['name']
                     . ($revokeVpn

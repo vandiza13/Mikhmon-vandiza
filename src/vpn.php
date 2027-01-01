@@ -69,6 +69,7 @@ function vpn_schema(?PDO $db = null): PDO {
         status TEXT NOT NULL DEFAULT 'unknown',
         last_seen_at TEXT,
         last_error TEXT)");
+    ensure_column($db, 'vpn_allocations', 'frozen_reason', 'TEXT');
     $db->exec("INSERT OR IGNORE INTO vpn_agent_state(id) VALUES(1)");
     return $db;
 }
@@ -362,7 +363,7 @@ function vpn_activate_reserved_peer(array $reserved, array $material, int $versi
                 (int)$current['id'],
             ]);
         $db->prepare("UPDATE vpn_allocations
-            SET status='active', desired_version=?, applied_version=?,
+            SET status='active', frozen_reason=NULL, desired_version=?, applied_version=?,
                 last_error=NULL, updated_at=?
             WHERE account_id=?")
             ->execute([$version, $version, date('c'), (int)$current['account_id']]);
@@ -593,6 +594,13 @@ function vpn_provision_locked(array $account, string $kind, string $protocol, in
     if ($kind === 'owner' && ($account['plan'] ?? '') !== 'plus') {
         throw new RuntimeException('Peer owner hanya untuk paket Plus Remote.');
     }
+    $existingAllocation = vpn_allocation((int)$account['id']);
+    if ($existingAllocation && ($existingAllocation['frozen_reason'] ?? '') === 'admin') {
+        throw new RuntimeException('VPN dibekukan admin. Hubungi Vandiza Tech untuk membuka kembali.');
+    }
+    if ($kind === 'owner' && !vpn_peer((int)$account['id'], 'router')) {
+        throw new RuntimeException('Buat VPN router dulu sebelum VPN owner.');
+    }
     $protocol = $protocol === 'openvpn' ? 'openvpn' : 'wireguard';
     if ($kind === 'owner' && $protocol !== 'wireguard') {
         throw new RuntimeException('Peer owner memakai WireGuard.');
@@ -686,7 +694,11 @@ function vpn_revoke_locked(array $account, string $kind): void {
     $db->prepare("UPDATE vpn_peers SET status='revoked', secret_enc=NULL, revoked_at=?, updated_at=? WHERE id=?")
         ->execute([date('c'), date('c'), (int)$peer['id']]);
     if ($kind === 'router') {
-        $db->prepare("UPDATE vpn_allocations SET status='revoked', updated_at=? WHERE account_id=?")
+        // Owner tidak boleh hidup sendiri sesudah router dicabut.
+        $db->prepare("UPDATE vpn_peers SET status='revoked', secret_enc=NULL, revoked_at=?, updated_at=?
+            WHERE account_id=? AND kind='owner' AND status IN ('active','frozen','pending')")
+            ->execute([date('c'), date('c'), (int)$account['id']]);
+        $db->prepare("UPDATE vpn_allocations SET status='revoked', frozen_reason=NULL, updated_at=? WHERE account_id=?")
             ->execute([date('c'), (int)$account['id']]);
     }
     try {
@@ -717,8 +729,8 @@ function vpn_set_allocation_status_locked(array $account, string $status, string
     $allocation = vpn_allocation((int)$account['id']);
     if (!$allocation) return;
     $db = vpn_schema();
-    $db->prepare('UPDATE vpn_allocations SET status=?, updated_at=? WHERE account_id=?')
-        ->execute([$status, date('c'), (int)$account['id']]);
+    $db->prepare('UPDATE vpn_allocations SET status=?, frozen_reason=?, updated_at=? WHERE account_id=?')
+        ->execute([$status, $status === 'frozen' ? $reason : null, date('c'), (int)$account['id']]);
     $db->prepare("UPDATE vpn_peers SET status=?, updated_at=? WHERE account_id=? AND status IN ('active','frozen')")
         ->execute([$status, date('c'), (int)$account['id']]);
     vpn_apply_snapshot($status === 'frozen' ? 'freeze' : 'unfreeze', (int)$account['id']);
@@ -805,6 +817,9 @@ function vpn_reconcile_all(): array {
 }
 
 function vpn_reconcile_all_locked(): array {
+    central_db()->exec("UPDATE accounts SET plan=pending_plan, pending_plan=NULL, pending_plan_at=NULL
+        WHERE pending_plan IS NOT NULL AND pending_plan_at IS NOT NULL
+          AND pending_plan_at < date('now','localtime')");
     $db = vpn_schema();
     $changed = 0;
     $rows = $db->query("SELECT a.*, acc.plan, acc.sub_until, acc.status account_status, acc.role, acc.email_verified_at
@@ -813,11 +828,14 @@ function vpn_reconcile_all_locked(): array {
         $account = ['id' => (int)$r['account_id'], 'plan' => $r['plan'], 'sub_until' => $r['sub_until'],
             'role' => $r['role'], 'email_verified_at' => $r['email_verified_at']];
         $shouldActive = $r['account_status'] === 'active' && vpn_subscription_active($account)
+            && ($r['frozen_reason'] ?? '') !== 'admin'
             && vpn_peer((int)$r['account_id'], 'router') !== null;
         $target = $shouldActive ? 'active' : 'frozen';
         if ($r['status'] !== 'revoked' && $r['status'] !== $target) {
-            $db->prepare('UPDATE vpn_allocations SET status=?, updated_at=? WHERE account_id=?')
-                ->execute([$target, date('c'), (int)$r['account_id']]);
+            if (!(($r['frozen_reason'] ?? '') === 'admin' && $target === 'active')) {
+                $db->prepare('UPDATE vpn_allocations SET status=?, frozen_reason=?, updated_at=? WHERE account_id=?')
+                    ->execute([$target, $target === 'frozen' ? 'langganan' : null, date('c'), (int)$r['account_id']]);
+            }
             $db->prepare("UPDATE vpn_peers SET status=?, updated_at=? WHERE account_id=? AND status IN ('active','frozen')")
                 ->execute([$target, date('c'), (int)$r['account_id']]);
             audit((int)$r['account_id'], $target === 'frozen' ? 'vpn_freeze' : 'vpn_unfreeze', 'rekonsiliasi langganan');
@@ -875,7 +893,9 @@ function vpn_router_script(array $account): string {
     if (!vpn_subscription_active($account)) return '';
     $allocation = vpn_allocation((int)$account['id']);
     $peer = vpn_peer((int)$account['id'], 'router');
-    if (!$allocation || !$peer || $peer['status'] !== 'active') return '';
+    if (!$allocation || ($allocation['status'] ?? '') !== 'active'
+        || ($allocation['frozen_reason'] ?? '') === 'admin'
+        || !$peer || $peer['status'] !== 'active') return '';
     $material = vpn_material($peer);
     $cfg = vpn_config();
     $apiPort = (int)$allocation['api_port'];
@@ -1028,7 +1048,11 @@ function vpn_owner_config(array $account): string {
     if (!vpn_subscription_active($account)) return '';
     $allocation = vpn_allocation((int)$account['id']);
     $peer = vpn_peer((int)$account['id'], 'owner');
-    if (!$allocation || !$peer || $peer['status'] !== 'active') return '';
+    if (($account['plan'] ?? '') !== 'plus') return '';
+    if (!$allocation || ($allocation['status'] ?? '') !== 'active'
+        || ($allocation['frozen_reason'] ?? '') === 'admin'
+        || !$peer || $peer['status'] !== 'active'
+        || !vpn_peer((int)$account['id'], 'router')) return '';
     $material = vpn_material($peer);
     $cfg = vpn_config();
     return "[Interface]\n"

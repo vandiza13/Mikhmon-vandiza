@@ -2,6 +2,19 @@
 
 ## Belum rilis
 
+- Perbaikan audit perjalanan operator v0.14.4. Freeze VPN admin tidak
+  bisa dilewati tenant dengan rotasi, cabut router ikut mencabut
+  owner, konfigurasi owner memeriksa paket Plus dan alokasi aktif di
+  fungsi inti, owner wajib sesudah router. Ganti paket di tengah masa
+  aktif berlaku sesudah masa paket lama habis, downgrade tidak
+  memotong sisa Plus dan upgrade tidak memberi sisa masa lama gratis.
+  Rename profil dan user menghapus objek lama di router, hapus dan
+  disable yang gagal di router mempertahankan data lokal dan
+  dilaporkan gagal, hapus router menandai sync profil user voucher
+  pending untuk router pengganti. Export CSV menetralkan formula
+  injection, kata sandi dibatasi 72 byte bcrypt, tombol tidak terkunci
+  sesudah konfirmasi dibatalkan atau Back, flash tidak ikut tercetak.
+
 - Perbaikan akun Google v0.14.3. Akun daftar Google yang belum punya
   kata sandi Mikhmon tidak lagi terjebak pada reveal script router
   dan unduh konfigurasi owner yang mewajibkan kata sandi segar.

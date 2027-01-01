@@ -1,5 +1,5 @@
 (function(){
-  var saved = localStorage.getItem('mikhmon-theme');
+  var saved = null; try { saved = localStorage.getItem('mikhmon-theme'); } catch (e) {}
   if (saved) document.documentElement.setAttribute('data-theme', saved);
   var MOON = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
   var SUN = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
@@ -28,7 +28,7 @@
     b.addEventListener('click', function(){
       var next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
       document.documentElement.setAttribute('data-theme', next);
-      localStorage.setItem('mikhmon-theme', next);
+      try { localStorage.setItem('mikhmon-theme', next); } catch (e) {}
       render();
     });
     var topbar=document.querySelector('.topbar'); if(topbar){var logout=topbar.querySelector('.logout-form'); topbar.insertBefore(b,logout||null);}else{document.body.appendChild(b);}
@@ -41,7 +41,8 @@
       });
     });
     document.querySelectorAll('form').forEach(function(form){
-      form.addEventListener('submit', function(){
+      form.addEventListener('submit', function(event){
+        if (event.defaultPrevented) return;
         var submitter=document.activeElement;
         if(!submitter || submitter.tagName!=='BUTTON') submitter=form.querySelector('button[type="submit"],button:not([type])');
         if(submitter && !submitter.disabled){
@@ -50,6 +51,11 @@
           submitter.textContent='Memproses';
           setTimeout(function(){submitter.disabled=true;},0);
         }
+      });
+    });
+    window.addEventListener('pageshow', function(){
+      document.querySelectorAll('button[disabled][data-label]').forEach(function(btn){
+        btn.disabled = false; btn.textContent = btn.dataset.label; btn.removeAttribute('aria-busy');
       });
     });
     var printButton = document.getElementById('print-vouchers');

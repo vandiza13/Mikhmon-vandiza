@@ -22,12 +22,12 @@ def read(path):
     return (ROOT / path).read_text(encoding="utf-8")
 
 
-check("VERSION tetap 0.14.3", read("VERSION").strip() == "0.14.3")
+check("VERSION tetap 0.14.4", read("VERSION").strip() == "0.14.4")
 
 env = read(".env.example")
 for needle in [
     "MIKHMON_BASE_URL=https://mikhmon.vandiza.com",
-    "MIKHMON_IMAGE_TAG=0.14.3",
+    "MIKHMON_IMAGE_TAG=0.14.4",
     "MIKHMON_PAYMENT_PROVIDER=manual",
     "MIKHMON_QRIS_STATIC_IMAGE=/var/www/html/storage/payment_qr/qris-statis.png",
     "MIKHMON_QRIS_MERCHANT_NAME=Vandiza Tech",
@@ -47,7 +47,7 @@ for needle in ["MIKHMON_QRIS_STATIC_IMAGE", "MIKHMON_QRIS_MERCHANT_NAME",
 
 for compose in ["docker-compose.yml", "docker-compose.vpn.yml"]:
     text = read(compose)
-    check(compose + " memakai tag bawaan 0.14.3", "0.14.3" in text and "0.11.1" not in text)
+    check(compose + " memakai tag bawaan 0.14.4", "0.14.4" in text and "0.11.1" not in text)
 check(
     "compose endpoint VPN produksi",
     read("docker-compose.yml").count("vpn.mikhmon.vandiza.com") >= 2
@@ -221,7 +221,7 @@ check("compose VPN production agent dan worker berbagi namespace app",
       and prod_vpn.count("MIKHMON_VPN_AGENT_URL: http://127.0.0.1:8797") == 2
       and "172.30.77.11" not in prod_vpn
       and "172.30.77.10:8797" not in prod_vpn
-      and "image: mikhmon-vpn-agent:${MIKHMON_IMAGE_TAG:-0.14.3}" in prod_vpn
+      and "image: mikhmon-vpn-agent:${MIKHMON_IMAGE_TAG:-0.14.4}" in prod_vpn
       and "MIKHMON_VPN_IMAGE_TAG" not in prod_vpn)
 agent_dockerfile = read("agent/Dockerfile")
 check("base image agent dipin tag eksplisit dan digest",

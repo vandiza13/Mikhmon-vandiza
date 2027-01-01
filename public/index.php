@@ -286,7 +286,7 @@ function layout(string $title, string $body, ?array $acc = null, string $active 
     $flash = '';
     if (!empty($_SESSION['flash'])) {
         [$m, $k] = $_SESSION['flash']; unset($_SESSION['flash']);
-        $flash = '<div class="alert ' . e($k) . '">' . e($m) . '</div>';
+        $flash = '<div class="alert no-print ' . e($k) . '">' . e($m) . '</div>';
     }
     $nav = '';
     if ($acc && $acc['role'] === 'tenant' && account_email_verified($acc)) {
@@ -700,8 +700,8 @@ if ($path === '/daftar') {
         $email = strtolower(trim((string)($_POST['email'] ?? '')));
         $pass = (string)($_POST['password'] ?? '');
         $plan = ($_POST['plan'] ?? 'standar') === 'plus' ? 'plus' : 'standar';
-        if (mb_strlen($name) < 2 || mb_strlen($business) < 2 || !filter_var($email, FILTER_VALIDATE_EMAIL) || mb_strlen($pass) < 10) {
-            flash('Periksa kembali isian. Kata sandi minimal 10 karakter.', 'err'); redirect('/daftar');
+        if (mb_strlen($name) < 2 || mb_strlen($business) < 2 || !filter_var($email, FILTER_VALIDATE_EMAIL) || (mb_strlen($pass) < 10 || strlen($pass) > 72)) {
+            flash('Periksa kembali isian. Kata sandi 10 sampai 72 karakter.', 'err'); redirect('/daftar');
         }
         $db = central_db();
         $existing = account_by_email($email);
@@ -1142,8 +1142,8 @@ if ($path === '/reset-kata-sandi') {
         }
         $pass = (string)($_POST['password'] ?? '');
         $confirm = (string)($_POST['password_confirm'] ?? '');
-        if (mb_strlen($pass) < 10 || $pass !== $confirm) {
-            flash('Kata sandi baru minimal 10 karakter dan harus sama pada kedua kolom.', 'err');
+        if ((mb_strlen($pass) < 10 || strlen($pass) > 72) || $pass !== $confirm) {
+            flash('Kata sandi baru 10 sampai 72 karakter dan harus sama pada kedua kolom.', 'err');
             redirect('/reset-kata-sandi' . (preg_match('/^[a-f0-9]{64}$/', $token) ? '#token=' . $token : ''));
         }
         $result = consume_password_reset($token, $pass);
@@ -1187,8 +1187,8 @@ if ($path === '/buat-kata-sandi') {
         }
         $pass = (string)($_POST['password'] ?? '');
         $confirm = (string)($_POST['password_confirm'] ?? '');
-        if (mb_strlen($pass) < 10 || $pass !== $confirm) {
-            flash('Kata sandi baru minimal 10 karakter dan harus sama pada kedua kolom.', 'err');
+        if ((mb_strlen($pass) < 10 || strlen($pass) > 72) || $pass !== $confirm) {
+            flash('Kata sandi baru 10 sampai 72 karakter dan harus sama pada kedua kolom.', 'err');
             redirect('/buat-kata-sandi' . (preg_match('/^[a-f0-9]{64}$/', $token) ? '#token=' . $token : ''));
         }
         $result = consume_password_setup($token, $pass);
@@ -2260,8 +2260,8 @@ if (str_starts_with($path, '/app')) {
                 flash('Akun ini sudah punya kata sandi Mikhmon.', 'err');
                 redirect('/app/akun');
             }
-            if (mb_strlen($new) < 10 || $new !== $confirm) {
-                flash('Kata sandi baru minimal 10 karakter dan harus sama pada kedua kolom.', 'err');
+            if ((mb_strlen($new) < 10 || strlen($new) > 72) || $new !== $confirm) {
+                flash('Kata sandi baru 10 sampai 72 karakter dan harus sama pada kedua kolom.', 'err');
                 redirect('/app/akun');
             }
             if (!google_reauth_grant_consume($acc, 'buat_sandi')) {
@@ -2293,7 +2293,7 @@ if (str_starts_with($path, '/app')) {
             $current = (string)($_POST['current_password'] ?? '');
             $new = (string)($_POST['new_password'] ?? '');
             $confirm = (string)($_POST['new_password_confirm'] ?? '');
-            if (!password_verify($current, $acc['pass_hash']) || mb_strlen($new) < 10 || $new !== $confirm) {
+            if (!password_verify($current, $acc['pass_hash']) || (mb_strlen($new) < 10 || strlen($new) > 72) || $new !== $confirm) {
                 flash('Kata sandi sekarang salah, atau kata sandi baru kurang dari 10 karakter dan tidak sama.', 'err');
                 redirect('/app/akun');
             }
