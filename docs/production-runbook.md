@@ -391,7 +391,11 @@ Desain yang berlaku di aplikasi:
    Aplikasi mengabaikan header Host untuk tautan email dan menolak
    membuat tautan bila MIKHMON_BASE_URL production bukan nilai persis
    itu. Jangan mengubahnya untuk staging production, pakai
-   MIKHMON_ENV selain production untuk staging.
+   MIKHMON_ENV=staging untuk staging. Nilai MIKHMON_ENV yang dikenal
+   hanya production, staging, dan testing sesudah normalisasi trim
+   dan huruf kecil. Kosong atau nilai tidak dikenal termasuk salah
+   ketik diperlakukan production oleh gerbang keamanan, jadi test
+   lokal wajib memasang MIKHMON_ENV=testing secara eksplisit.
 10. Penyedia SMTP belum dipilih Bagus. Rekomendasi lama belum menjadi
     keputusan. Jangan membuat akun penyedia atau API key tanpa
     keputusan Bagus. Sesudah dipilih, kunci pengirim, SPF, DKIM, DMARC,
@@ -463,6 +467,16 @@ Alamat IP klien dan skema HTTPS hanya dipercaya dari proxy eksplisit.
    rancangan ini wajib ditinjau ulang dulu. Menambah rentang Cloudflare
    ke daftar tepercaya tanpa mengunci asal ke Cloudflare dan tanpa
    memvalidasi token akses membuka pemalsuan IP dan identitas admin.
+5. MIKHMON_OWN_IPS wajib diisi pada production dengan IP publik host
+   dan IP container atau jaringan internal host yang dikenal, pisah
+   koma tanpa CIDR. Alamat pada daftar ini ditolak sebagai tujuan
+   router, melengkapi penolakan alamat privat, loopback, CGNAT, dan
+   metadata cloud, agar tenant tidak mengarahkan koneksi API router
+   ke server sendiri. Skrip deploy production menolak bila kosong,
+   dan /readyz memberi peringatan bila kosong atau tidak valid tanpa
+   menampilkan nilai IP-nya. Perbarui daftar ini bila IP publik atau
+   alamat internal host berubah, lalu deploy ulang dan periksa
+   /readyz tidak lagi memuat peringatan itu.
 
 Batas laju endpoint mahal berlaku per akun dan per IP klien sekaligus,
 pemeriksaan dan pencatatannya atomik. Yang dibatasi antara lain
@@ -933,7 +947,10 @@ jam layanan tidak mengubah janji bantuan ke pelanggan, yang tetap
 2. Jalankan ./scripts/deploy.sh. Script mencatat image berjalan, menahan
    antrean, backup dan verifikasi gagal tertutup, membangun image bertag
    versi-commit, smoke test, lalu rollback otomatis bila smoke gagal.
-   Catatan tag, ID image, commit, dan path backup ada di deploy-state.
+   Catatan tag, ID image aplikasi dan agent, commit, dan path backup
+   ada di deploy-state. Deploy production wajib bukti commit
+   eksplisit MIKHMON_GIT_COMMIT hex 7 sampai 40 atau berkas
+   .git-commit, folder production bukan git.
 3. Periksa login admin, tenant uji, agent, log, dan antrean sinkronisasi
    secara manual sesudah smoke test lulus.
 4. Simpan image versi sebelumnya untuk rollback, jangan hapus sebelum masa

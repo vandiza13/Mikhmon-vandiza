@@ -83,10 +83,25 @@ type Agent struct {
 	// ovpnMu terpisah dari mu supaya healthcheck tidak ikut menunggu
 	// apply yang bisa berjalan puluhan detik. mu tetap menyerialkan
 	// semua apply dan restart OpenVPN.
-	ovpnMu       sync.Mutex
-	ovpn         *openVPNProcess
-	ovpnDesired  *Snapshot
-	ovpnRestarts int
+	ovpnMu           sync.Mutex
+	ovpn             *openVPNProcess
+	ovpnDesired      *Snapshot
+	ovpnRestarts     int
+	ovpnRetryActive  bool
+	ovpnRetryPending bool
+	ovpnDesiredHash  string
+	// wgMu menjaga proses wireguard-go cadangan. Kernel WireGuard
+	// tidak punya proses, jadi wgUserspace hanya benar bila fallback
+	// userspace yang dipakai dan prosesnya wajib disupervisi.
+	wgMu           sync.Mutex
+	wg             *openVPNProcess
+	wgDesired      bool
+	wgUserspace    bool
+	wgRestarts     int
+	wgRetryActive  bool
+	wgRetryPending bool
+	// retryStop hanya dipakai test untuk menghentikan loop retry.
+	retryStop chan struct{}
 }
 
 func env(name, fallback string) string {
@@ -154,13 +169,23 @@ func (a *Agent) health(w http.ResponseWriter, r *http.Request) {
 	// belum diinginkan, jadi health tetap ok agar app dan worker bisa
 	// mulai dan mengirim snapshot pertama itu.
 	openVPN := a.openVPNStatus()
+	wireGuard := a.wireGuardStatus()
 	ok := true
 	if desired, _ := openVPN["desired"].(bool); desired {
 		if running, _ := openVPN["running"].(bool); !running {
 			ok = false
 		}
 	}
-	body, _ := json.Marshal(map[string]any{"ok": ok, "openvpn": openVPN})
+	// wireguard-go cadangan yang mati berarti interface WireGuard
+	// hilang walau HTTP agent masih menjawab, jadi tidak sehat.
+	if desired, _ := wireGuard["desired"].(bool); desired {
+		if userspace, _ := wireGuard["userspace"].(bool); userspace {
+			if running, _ := wireGuard["running"].(bool); !running {
+				ok = false
+			}
+		}
+	}
+	body, _ := json.Marshal(map[string]any{"ok": ok, "openvpn": openVPN, "wireguard": wireGuard})
 	w.Header().Set("Content-Type", "application/json")
 	if !ok {
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -308,6 +333,7 @@ func (a *Agent) handleStatus(w http.ResponseWriter, r *http.Request, body []byte
 	response := a.baseResponse(snapshot)
 	response["peers"] = a.peerStatuses(snapshot)
 	response["openvpn"] = a.openVPNStatus()
+	response["wireguard"] = a.wireGuardStatus()
 	a.respond(w, http.StatusOK, response)
 }
 

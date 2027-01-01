@@ -475,6 +475,59 @@ check("runbook deploy production tanpa compose staging manual",
       and "docker compose -f docker-compose.yml -f docker-compose.vpn.yml" not in runbook
       and "## Deploy production" in vpn_doc)
 
+# Gerbang audit ulang agent dan ops: rollback agent, bukti commit,
+# topologi per service, OpenVPN, backup bundle, alert, Winbox.
+deploy2 = read("scripts/deploy.sh")
+for needle in [
+    "MIKHMON_GIT_COMMIT=<hex 7-40>",
+    ".git-commit",
+    "production wajib bukti commit eksplisit",
+    'docker tag "$PREV_AGENT_ID" "mikhmon-vpn-agent:$PREV_AGENT_TAG"',
+    "AGENT_IMAGE_TAG=",
+    "AGENT_IMAGE_ID=",
+    "manifest.env",
+    "Image rollback agent terbukti",
+    "Rollback otomatis tidak lengkap",
+]:
+    check("deploy audit memuat " + needle, needle in deploy2)
+rollback2 = read("scripts/rollback.sh")
+for needle in [
+    "image agent mikhmon-vpn-agent:$TARGET_TAG tidak ada",
+    'docker tag "$CURRENT_AGENT_ID" "mikhmon-vpn-agent:$CURRENT_TAG"',
+    "AGENT_IMAGE_ID=",
+    "manifest.env",
+]:
+    check("rollback audit memuat " + needle, needle in rollback2)
+profile2 = read("scripts/compose_profile.sh")
+for needle in [
+    "mikhmon_service_block",
+    "worker production-vpn wajib network_mode service:mikhmon",
+    "vpn-agent production-vpn wajib network_mode service:mikhmon",
+    "image worker wajib mikhmon-vandiza:$deploy_tag",
+    "image vpn-agent wajib mikhmon-vpn-agent:$deploy_tag",
+    "VPN_AGENT_LISTEN: 127.0.0.1:8797",
+    "VPN_AGENT_ALLOW_CIDR: 127.0.0.1/32",
+    "MIKHMON_VPN_AGENT_URL: http://127.0.0.1:8797",
+]:
+    check("topologi audit memuat " + needle, needle in profile2)
+agent_apply = read("agent/apply.go")
+check("OpenVPN status-version 2 tanpa baris route",
+      "status-version 2" in agent_apply
+      and "\nroute 10.77.0.0" not in agent_apply)
+for needle in ["scheduleOpenVPNRetry", "openVPNRetryLoop",
+               "scheduleWireGuardRetry", "wireGuardRetryLoop",
+               "monitorWireGuardGo", "wireGuardStatus"]:
+    check("agent supervisi memuat " + needle, needle in agent_apply)
+check("health agent memuat wireguard",
+      '"wireguard": wireGuard' in read("agent/main.go"))
+vpn2 = read("src/vpn.php")
+check("script RouterOS mendeteksi port Winbox tenant",
+      vpn2.count(":local winboxPort") == 2
+      and vpn2.count('set [find name="winbox"] disabled=no') == 2
+      and 'set [find name="winbox"] port=' not in vpn2
+      and vpn2.count("dst-port=\\$winboxPort") == 4
+      and vpn2.count('set [find name="api"] port=$apiPort disabled=no') == 2)
+
 if failures:
     print("\nHasil: %d gagal" % len(failures))
     sys.exit(1)

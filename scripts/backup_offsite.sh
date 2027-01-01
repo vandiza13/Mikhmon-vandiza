@@ -176,17 +176,46 @@ if [ -n "$DEST" ]; then
       # folder backup di sana, tanpa shell.
       rsync -a --timeout=120 -e "$SSH_CMD" \
         "$WORK/$ARCHIVE" "$WORK/$ARCHIVE.sha256" "$DEST"
+      # Verifikasi checksum di tujuan sesudah rsync. Dry-run dengan
+      # --checksum membandingkan isi tujuan lewat protokol rsync
+      # tanpa shell dan tanpa menulis: keluaran itemize kosong
+      # berarti arsip dan checksum di tujuan sama persis. Bila masih
+      # ada yang akan ditransfer, tujuan belum terbukti dan penanda
+      # sukses tidak ditulis.
+      VERIFY_OUT="$(rsync -a --checksum --dry-run --itemize-changes --timeout=120 -e "$SSH_CMD" \
+        "$WORK/$ARCHIVE" "$WORK/$ARCHIVE.sha256" "$DEST")"
+      if [ -n "$VERIFY_OUT" ]; then
+        echo "Ditolak: verifikasi checksum di tujuan rsync gagal, tujuan berbeda dari arsip lokal:" >&2
+        echo "$VERIFY_OUT" >&2
+        exit 1
+      fi
+      echo "Checksum arsip di tujuan rsync terverifikasi sama: $ARCHIVE sha256=$ARCHIVE_SHA"
       ;;
     scp)
       # shellcheck disable=SC2086
       scp -P "$SSH_PORT" ${SSH_KEY:+-i "$SSH_KEY"} -o IdentitiesOnly=yes \
         -o StrictHostKeyChecking=accept-new \
         "$WORK/$ARCHIVE" "$WORK/$ARCHIVE.sha256" "$DEST/"
+      # Tujuan scp punya shell, checksum dihitung ulang di sana.
+      DEST_HOST="${DEST%%:*}"
+      DEST_PATH="${DEST#*:}"
+      DEST_SHA="$($SSH_CMD "$DEST_HOST" "sha256sum '$DEST_PATH/$ARCHIVE'" | cut -d' ' -f1)"
+      if [ "$DEST_SHA" != "$ARCHIVE_SHA" ]; then
+        echo "Ditolak: checksum arsip di tujuan scp tidak cocok." >&2
+        exit 1
+      fi
+      echo "Checksum arsip di tujuan scp terverifikasi sama: $ARCHIVE sha256=$ARCHIVE_SHA"
       ;;
     rclone)
       command -v rclone >/dev/null 2>&1 || { echo "Ditolak: rclone tidak terpasang." >&2; exit 1; }
       rclone copyto "$WORK/$ARCHIVE" "$DEST/$ARCHIVE"
       rclone copyto "$WORK/$ARCHIVE.sha256" "$DEST/$ARCHIVE.sha256"
+      DEST_SHA="$(rclone hashsum sha256 "$DEST/$ARCHIVE" | cut -d' ' -f1)"
+      if [ "$DEST_SHA" != "$ARCHIVE_SHA" ]; then
+        echo "Ditolak: checksum arsip di tujuan rclone tidak cocok atau tidak terbaca." >&2
+        exit 1
+      fi
+      echo "Checksum arsip di tujuan rclone terverifikasi sama: $ARCHIVE sha256=$ARCHIVE_SHA"
       ;;
     *)
       echo "Ditolak: MIKHMON_BACKUP_UPLOAD_TOOL hanya rsync, scp, atau rclone." >&2

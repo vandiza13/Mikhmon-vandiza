@@ -203,7 +203,7 @@ for needle in ["RESULT=CRIT", "backup_age_hours", "queue=", "tls_days_left",
     check("monitor_check.sh memuat " + needle, needle in monitor)
 alert = read("scripts/alert_notify.sh")
 check("alert dry-run bawaan tanpa token tertanam",
-      "Dry-run alert CRIT" in alert and "MIKHMON_ALERT_WEBHOOK_URL" in alert
+      "Dry-run alert $LEVEL" in alert and "MIKHMON_ALERT_WEBHOOK_URL" in alert
       and not re.search(r"(Bearer [A-Za-z0-9]|https://hooks\.)", alert))
 for path in ["deploy/systemd/mikhmon-backup.service",
              "deploy/systemd/mikhmon-backup.timer",
@@ -227,6 +227,49 @@ for script in ["deploy.sh", "rollback.sh", "smoke.sh", "backup_offsite.sh",
     proc = subprocess.run(["sh", "-n", str(ROOT / "scripts" / script)],
                           capture_output=True, text=True)
     check("sintaks sh " + script, proc.returncode == 0)
+
+# Gerbang audit ulang backup dan alert.
+backup_host = read("scripts/backup_host.sh")
+for needle in ["host/monitor.env", "backup-ssh-key", "gpg-public.asc",
+               "mikhmon-backup.service", "mikhmon-monitor.service",
+               "mikhmon-backup-alert.service", "/etc/caddy/Caddyfile",
+               "/etc/nftables.conf", "bundle_schema=2",
+               "image_app=", "image_worker=", "image_agent=",
+               "ca.key", "server.key", "auth.json", "material tenant"]:
+    check("backup_host audit memuat " + needle, needle in backup_host)
+check("manifest bundle bukan tag .env basi",
+      'IMAGE_TAG="$(grep' not in backup_host)
+offsite2 = read("scripts/backup_offsite.sh")
+for needle in ["--checksum --dry-run --itemize-changes",
+               "Checksum arsip di tujuan rsync terverifikasi",
+               "Checksum arsip di tujuan scp terverifikasi",
+               "Checksum arsip di tujuan rclone terverifikasi"]:
+    check("backup_offsite audit memuat " + needle, needle in offsite2)
+lib2 = read("scripts/backup_lib.php")
+for needle in ["ca.crt", "ca.key", "server.crt", "server.key",
+               "material peer aktif", "bundle_schema",
+               "Bundle schema 2 tanpa host/"]:
+    check("backup_lib audit memuat " + needle, needle in lib2)
+restore2 = read("scripts/restore.php")
+check("tujuan host divalidasi sebelum storage direstore",
+      restore2.index("Tujuan host divalidasi sebelum storage")
+      < restore2.index("$staging = $parent"))
+monitor2 = read("scripts/monitor_check.sh")
+check("kanal dan backup belum terkonfigurasi adalah CRIT",
+      'crit "tujuan backup luar server belum dikonfigurasi' in monitor2
+      and 'crit "kanal alert belum dikonfigurasi' in monitor2
+      and 'crit "mikhmon-backup.service dalam keadaan gagal"' in monitor2)
+alert2 = read("scripts/alert_notify.sh")
+for needle in ["--run-monitor", "--backup-failed", "NORMALIZED=",
+               "s/[0-9]+([.,][0-9]+)?/N/g", 'LEVEL="WARN"']:
+    check("alert audit memuat " + needle, needle in alert2)
+check("unit backup OnFailure alert segera",
+      "OnFailure=mikhmon-backup-alert.service"
+      in read("deploy/systemd/mikhmon-backup.service")
+      and "--backup-failed" in read("deploy/systemd/mikhmon-backup-alert.service"))
+check("unit monitor tidak gagal bila alert terkirim",
+      "--run-monitor" in read("deploy/systemd/mikhmon-monitor.service")
+      and "tidak membuat unit" in alert2)
 
 if failures:
     print("\nHasil: %d gagal" % len(failures))

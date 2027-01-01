@@ -367,8 +367,17 @@ if ($path === '/readyz' && $method === 'GET') {
         if (!is_writable(storage_dir())) throw new RuntimeException('Storage tidak bisa ditulis.');
         $preflight = admin_access_preflight_error();
         if ($preflight !== null) throw new RuntimeException($preflight);
+        $ready = ['ok' => true, 'version' => app_version(), 'database' => 'ok', 'storage' => 'ok'];
+        if (app_env() === 'production' && configured_own_ips() === []) {
+            // Peringatan saja, bukan kegagalan readiness, agar deploy
+            // lama yang sehat tidak langsung ditolak smoke. Isi
+            // MIKHMON_OWN_IPS dengan IP publik dan internal host agar
+            // tujuan router ke host sendiri ditolak. Nilai IP tidak
+            // pernah ditampilkan di sini.
+            $ready['warnings'] = ['MIKHMON_OWN_IPS kosong atau tidak valid pada production, isi IP publik dan internal host sendiri.'];
+        }
         header('Content-Type: application/json');
-        echo json_encode(['ok' => true, 'version' => app_version(), 'database' => 'ok', 'storage' => 'ok']);
+        echo json_encode($ready);
     } catch (Throwable $ex) {
         http_response_code(503);
         header('Content-Type: application/json');
@@ -1975,7 +1984,7 @@ if (str_starts_with($path, '/app')) {
             $body .= '<div class="card"><h2>Script router Anda</h2><p class="muted">Salin ke Terminal Winbox. Script ini memuat kunci privat router Anda, hanya untuk akun Anda, aman dijalankan ulang, dan jangan dibagikan.</p>'
                 . '<textarea readonly rows="18" style="width:100%;font-family:monospace">' . e($revealedScript) . '</textarea></div>';
         } elseif ($routerPeer && subscription_active($acc)) {
-            $body .= '<div class="card"><h2>Script router Anda</h2><p class="muted">Script memuat kunci privat router, jadi kata sandi akun wajib diisi ulang untuk melihatnya. Bila Anda masuk dengan Google dan belum punya kata sandi, buat dulu lewat reset kata sandi.</p>'
+            $body .= '<div class="card"><h2>Script router Anda</h2><p class="muted">Script memuat kunci privat router, jadi kata sandi akun wajib diisi ulang untuk melihatnya. Bila Anda masuk dengan Google dan belum punya kata sandi, buat dulu lewat reset kata sandi. Perhatian, reset kata sandi menghapus tautan Google lama. Sesudah masuk dengan kata sandi baru, tautkan lagi Google dari halaman Akun bila ingin tetap masuk dengan Google.</p>'
                 . '<form method="post" class="row">' . csrf_field()
                 . '<input type="password" name="reveal_password" required autocomplete="current-password" placeholder="Kata sandi akun" style="min-width:240px">'
                 . '<button class="btn ghost" name="action" value="lihat_script">Lihat script router</button></form></div>';
@@ -1989,7 +1998,7 @@ if (str_starts_with($path, '/app')) {
                 . ($ownerPeer ? '<button class="btn ghost" name="action" value="cabut_owner">Cabut VPN owner</button>' : '')
                 . '</form>'
                 . ($ownerPeer && subscription_active($acc)
-                    ? '<p class="muted small">Konfigurasi memuat kunci privat owner, jadi kata sandi akun wajib diisi ulang untuk mengunduhnya.</p>'
+                    ? '<p class="muted small">Konfigurasi memuat kunci privat owner, jadi kata sandi akun wajib diisi ulang untuk mengunduhnya. Bila Anda masuk dengan Google dan belum punya kata sandi, buat dulu lewat reset kata sandi. Perhatian, reset kata sandi menghapus tautan Google lama. Sesudah masuk dengan kata sandi baru, tautkan lagi Google dari halaman Akun bila ingin tetap masuk dengan Google.</p>'
                         . '<form method="post" class="row">' . csrf_field()
                         . '<input type="password" name="reveal_password" required autocomplete="current-password" placeholder="Kata sandi akun" style="min-width:240px">'
                         . '<button class="btn ghost" name="action" value="unduh_owner">Unduh konfigurasi WireGuard</button></form>'

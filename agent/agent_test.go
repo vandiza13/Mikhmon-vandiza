@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -213,4 +214,83 @@ func TestHealthOpenVPN(t *testing.T) {
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("health OpenVPN jalan harus 200, dapat %d", recorder.Code)
 	}
+}
+
+func TestOpenVPNConfigStatusVersion2TanpaRoute(t *testing.T) {
+	agent := &Agent{stateDir: "/tmp/mikhmon-vpn-test", allowCIDR: "127.0.0.1/32"}
+	config := agent.openVPNConfig(testSnapshot())
+	if !strings.Contains(config, "status-version 2\n") {
+		t.Fatalf("config OpenVPN wajib status-version 2:\n%s", config)
+	}
+	for _, line := range strings.Split(config, "\n") {
+		if strings.HasPrefix(line, "route ") {
+			t.Fatalf("baris route yang gagal parse masih ada: %s", line)
+		}
+	}
+}
+
+func TestHealthWireGuardGoMati(t *testing.T) {
+	snapshot := testSnapshot()
+	agent := &Agent{
+		ovpnDesired: &snapshot,
+		ovpn:        &openVPNProcess{done: make(chan struct{}), startedAt: time.Now()},
+		wgDesired:   true,
+		wgUserspace: true,
+	}
+	recorder := httptest.NewRecorder()
+	agent.health(recorder, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("health wireguard-go mati harus 503, dapat %d", recorder.Code)
+	}
+	agent.wg = &openVPNProcess{done: make(chan struct{}), startedAt: time.Now()}
+	recorder = httptest.NewRecorder()
+	agent.health(recorder, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("health wireguard-go jalan harus 200, dapat %d", recorder.Code)
+	}
+	if !strings.Contains(recorder.Body.String(), `"wireguard"`) {
+		t.Fatalf("health wajib memuat status wireguard: %s", recorder.Body.String())
+	}
+	// Kernel WireGuard tanpa proses userspace tidak menuntut proses.
+	agent.wg = nil
+	agent.wgUserspace = false
+	recorder = httptest.NewRecorder()
+	agent.health(recorder, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("health kernel WireGuard harus 200, dapat %d", recorder.Code)
+	}
+}
+
+func TestOpenVPNRestartGagalSebelumProsesMenjadwalkanRetry(t *testing.T) {
+	// State kosong membuat writeCRL gagal sebelum proses OpenVPN
+	// tercipta. Kegagalan seperti ini wajib menjadwalkan loop retry
+	// backoff, bukan berhenti tanpa monitor.
+	agent := &Agent{
+		stateDir:  t.TempDir(),
+		allowCIDR: "127.0.0.1/32",
+		retryStop: make(chan struct{}),
+	}
+	snapshot := testSnapshot()
+	agent.ovpnDesired = &snapshot
+	if err := agent.applyOpenVPN(context.Background(), snapshot); err == nil {
+		t.Fatal("apply tanpa CA harus gagal")
+	}
+	agent.ovpnMu.Lock()
+	active := agent.ovpnRetryActive
+	agent.ovpnMu.Unlock()
+	if !active {
+		t.Fatal("kegagalan sebelum proses mulai wajib menjadwalkan retry")
+	}
+	close(agent.retryStop)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		agent.ovpnMu.Lock()
+		active = agent.ovpnRetryActive
+		agent.ovpnMu.Unlock()
+		if !active {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("loop retry tidak berhenti sesudah retryStop ditutup")
 }

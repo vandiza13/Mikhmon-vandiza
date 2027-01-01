@@ -39,6 +39,21 @@ if [ "$(env_value MIKHMON_ENV)" = "production" ] && [ -z "$(env_value MIKHMON_TR
   echo "Deploy ditolak: MIKHMON_TRUSTED_PROXIES production wajib diisi eksplisit, contoh 172.30.77.1/32,127.0.0.1/32,::1/128. Konfigurasi lama MIKHMON_TRUST_PROXY tidak lagi dipercaya." >&2
   exit 1
 fi
+# MIKHMON_OWN_IPS wajib pada production agar alamat host sendiri
+# ditolak sebagai tujuan router. Lingkungan dinormalisasi seperti
+# aplikasi, kosong atau tidak dikenal diperlakukan production, hanya
+# staging dan testing eksplisit yang dikecualikan.
+MIKHMON_ENV_NORMALIZED="$(printf '%s' "$(env_value MIKHMON_ENV)" | tr '[:upper:]' '[:lower:]' | tr -d ' \t\r')"
+case "$MIKHMON_ENV_NORMALIZED" in
+  staging|testing) ;;
+  *)
+    if [ -z "$(printf '%s' "$(env_value MIKHMON_OWN_IPS)" | tr -d ' \t\r,')" ]; then
+      echo "Deploy ditolak: MIKHMON_OWN_IPS production wajib diisi IP publik dan internal host sendiri, pisah koma tanpa CIDR, agar alamat host sendiri ditolak sebagai tujuan router." >&2
+      exit 1
+    fi
+    ;;
+esac
+unset MIKHMON_ENV_NORMALIZED
 case "$(env_value MIKHMON_TRUSTED_PROXIES)" in
   *0.0.0.0/0*|*::/0*)
     echo "Deploy ditolak: MIKHMON_TRUSTED_PROXIES tidak boleh mempercayai semua alamat." >&2
@@ -93,10 +108,44 @@ if [ "$(env_value MIKHMON_ENV)" = "production" ] && [ -z "$(env_value MIKHMON_SM
 fi
 
 # Tag image per commit agar image lama tidak tertimpa dan rollback nyata.
+# Folder production bukan git, jadi commit tidak boleh ditebak dari
+# folder itu. Production wajib bukti commit eksplisit dari operator
+# atau pipeline: MIKHMON_GIT_COMMIT berbentuk hex 7 sampai 40, atau
+# berkas .git-commit di folder deploy berisi commit yang sama.
+# Tanpa bukti itu deploy gagal tertutup sebelum container disentuh,
+# supaya image yang berjalan selalu bisa ditelusur ke commitnya.
 VERSION="$(cat VERSION)"
-GIT_COMMIT="tidak tercatat"
-if command -v git >/dev/null 2>&1 && git rev-parse --short=12 HEAD >/dev/null 2>&1; then
+IS_PRODUCTION=0
+if [ "${MIKHMON_ENV:-$(env_value MIKHMON_ENV)}" = "production" ]; then
+  IS_PRODUCTION=1
+fi
+GIT_COMMIT=""
+if [ -n "${MIKHMON_GIT_COMMIT:-}" ]; then
+  GIT_COMMIT="$MIKHMON_GIT_COMMIT"
+elif [ -f .git-commit ]; then
+  GIT_COMMIT="$(head -n 1 .git-commit | tr -d ' \t\r\n')"
+fi
+if [ -n "$GIT_COMMIT" ]; then
+  case "$GIT_COMMIT" in
+    *[!0-9a-fA-F]*)
+      echo "Deploy ditolak: bukti commit wajib hex 7 sampai 40 karakter, dapat: $GIT_COMMIT" >&2
+      exit 1
+      ;;
+  esac
+  if [ "${#GIT_COMMIT}" -lt 7 ] || [ "${#GIT_COMMIT}" -gt 40 ]; then
+    echo "Deploy ditolak: bukti commit wajib hex 7 sampai 40 karakter, dapat: $GIT_COMMIT" >&2
+    exit 1
+  fi
+  GIT_COMMIT="$(printf '%s' "$GIT_COMMIT" | tr '[:upper:]' '[:lower:]')"
+elif [ "$IS_PRODUCTION" = "1" ]; then
+  echo "Deploy ditolak: production wajib bukti commit eksplisit." >&2
+  echo "Isi MIKHMON_GIT_COMMIT=<hex 7-40> atau tulis commit ke berkas .git-commit di folder deploy." >&2
+  echo "Folder production bukan git, commit tidak tercatat tidak boleh lagi lolos." >&2
+  exit 1
+elif command -v git >/dev/null 2>&1 && git rev-parse --short=12 HEAD >/dev/null 2>&1; then
   GIT_COMMIT="$(git rev-parse --short=12 HEAD)"
+else
+  GIT_COMMIT="tidak tercatat"
 fi
 if [ -z "${MIKHMON_IMAGE_TAG:-}" ]; then
   if [ "$GIT_COMMIT" != "tidak tercatat" ]; then
@@ -129,6 +178,13 @@ if ! $COMPOSE config --images | grep -qx "mikhmon-vandiza:$MIKHMON_IMAGE_TAG"; t
   $COMPOSE config --images >&2
   exit 1
 fi
+if [ "${MIKHMON_VPN_ENABLED:-0}" = "1" ] \
+   && ! $COMPOSE config --images | grep -qx "mikhmon-vpn-agent:$MIKHMON_IMAGE_TAG"; then
+  echo "Deploy ditolak: render compose tidak memakai mikhmon-vpn-agent:$MIKHMON_IMAGE_TAG." >&2
+  echo "Image agent wajib satu tag deploy dengan aplikasi agar rollback memulihkan keduanya." >&2
+  $COMPOSE config --images >&2
+  exit 1
+fi
 
 # Backup luar server harus segar sebelum deploy. Basi bukan penolak
 # deploy darurat, tetapi peringatan keras dan jalankan backup_host.sh.
@@ -155,6 +211,9 @@ trap release_hold EXIT INT TERM
 # Catat image yang sedang berjalan untuk rollback.
 PREV_TAG=""
 PREV_ID=""
+PREV_AGENT_TAG=""
+PREV_AGENT_ID=""
+PREV_GIT_COMMIT=""
 RUNNING="$($COMPOSE ps --status running -q mikhmon || true)"
 EXISTING="$($COMPOSE ps -aq mikhmon || true)"
 BACKUP_PATH=""
@@ -167,6 +226,50 @@ if [ -n "$RUNNING" ]; then
     *) PREV_TAG="" ;;
   esac
   echo "Image berjalan sekarang: $PREV_IMAGE ($PREV_ID)"
+  # Rollback wajib lengkap sebelum build menimpa tag apa pun. Image
+  # aplikasi lama dan image agent lama sama sama ditag dengan tag
+  # sebelumnya dan dibuktikan ada. Agent lama yang tagnya production
+  # atau tag berjalan yang sama akan tertimpa build, jadi id agent
+  # yang sedang berjalan ditag ulang ke tag sebelumnya di sini.
+  # Bila salah satu tidak bisa dibuktikan, deploy gagal tertutup.
+  if [ -z "$PREV_TAG" ]; then
+    echo "Deploy ditolak: image aplikasi berjalan tidak bertag, rollback tidak bisa dicatat." >&2
+    exit 1
+  fi
+  if [ "$PREV_TAG" = "$MIKHMON_IMAGE_TAG" ]; then
+    echo "Deploy ditolak: tag deploy sama dengan tag berjalan $PREV_TAG, build akan menimpa image rollback." >&2
+    echo "Pakai tag commit baru atau tetapkan MIKHMON_IMAGE_TAG berbeda." >&2
+    exit 1
+  fi
+  if ! docker image inspect "mikhmon-vandiza:$PREV_TAG" >/dev/null 2>&1 \
+     || [ "$(docker image inspect -f '{{.Id}}' "mikhmon-vandiza:$PREV_TAG")" != "$PREV_ID" ]; then
+    docker tag "$PREV_ID" "mikhmon-vandiza:$PREV_TAG"
+  fi
+  if [ "$(docker image inspect -f '{{.Id}}' "mikhmon-vandiza:$PREV_TAG")" != "$PREV_ID" ]; then
+    echo "Deploy ditolak: image rollback aplikasi mikhmon-vandiza:$PREV_TAG tidak terbukti." >&2
+    exit 1
+  fi
+  if [ -f "$STATE_DIR/current.env" ]; then
+    PREV_GIT_COMMIT="$(grep -E '^GIT_COMMIT=' "$STATE_DIR/current.env" | tail -n 1 | cut -d= -f2- || true)"
+  fi
+  if [ "${MIKHMON_VPN_ENABLED:-0}" = "1" ]; then
+    AGENT_RUNNING="$($COMPOSE ps --status running -q vpn-agent || true)"
+    if [ -z "$AGENT_RUNNING" ]; then
+      echo "Deploy ditolak: vpn-agent tidak berjalan, image agent sebelumnya tidak bisa dicatat dan rollback tidak lengkap." >&2
+      exit 1
+    fi
+    PREV_AGENT_ID="$(docker inspect -f '{{.Image}}' "$AGENT_RUNNING")"
+    PREV_AGENT_IMAGE="$(docker inspect -f '{{.Config.Image}}' "$AGENT_RUNNING")"
+    PREV_AGENT_TAG="$PREV_TAG"
+    echo "Image agent berjalan sekarang: $PREV_AGENT_IMAGE ($PREV_AGENT_ID)"
+    docker tag "$PREV_AGENT_ID" "mikhmon-vpn-agent:$PREV_AGENT_TAG"
+    if ! docker image inspect "mikhmon-vpn-agent:$PREV_AGENT_TAG" >/dev/null 2>&1 \
+       || [ "$(docker image inspect -f '{{.Id}}' "mikhmon-vpn-agent:$PREV_AGENT_TAG")" != "$PREV_AGENT_ID" ]; then
+      echo "Deploy ditolak: image rollback agent mikhmon-vpn-agent:$PREV_AGENT_TAG tidak terbukti ada." >&2
+      exit 1
+    fi
+    echo "Image rollback agent terbukti: mikhmon-vpn-agent:$PREV_AGENT_TAG ($PREV_AGENT_ID)"
+  fi
   if $COMPOSE exec -T mikhmon php scripts/queue_hold.php status >/dev/null 2>&1; then
     echo "Antrean sudah ditahan sebelum deploy, tahan itu tidak dilepas script ini."
   else
@@ -207,15 +310,29 @@ echo "Image baru: mikhmon-vandiza:$MIKHMON_IMAGE_TAG ($NEW_ID)"
 export MIKHMON_EXPECTED_VERSION="$VERSION"
 if ./scripts/smoke.sh; then
   mkdir -p "$STATE_DIR"
+  NEW_AGENT_ID=""
+  if [ "${MIKHMON_VPN_ENABLED:-0}" = "1" ]; then
+    NEW_AGENT_ID="$(docker image inspect -f '{{.Id}}' "mikhmon-vpn-agent:$MIKHMON_IMAGE_TAG")"
+  fi
   if [ -n "$PREV_TAG" ]; then
-    printf 'IMAGE_TAG=%s\nIMAGE_ID=%s\nBACKUP_PATH=%s\nAT=%s\n' \
-      "$PREV_TAG" "$PREV_ID" "$BACKUP_PATH" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$STATE_DIR/previous.env.tmp"
+    printf 'IMAGE_TAG=%s\nIMAGE_ID=%s\nAGENT_IMAGE_TAG=%s\nAGENT_IMAGE_ID=%s\nGIT_COMMIT=%s\nBACKUP_PATH=%s\nAT=%s\n' \
+      "$PREV_TAG" "$PREV_ID" "$PREV_AGENT_TAG" "$PREV_AGENT_ID" "$PREV_GIT_COMMIT" "$BACKUP_PATH" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$STATE_DIR/previous.env.tmp"
     mv "$STATE_DIR/previous.env.tmp" "$STATE_DIR/previous.env"
   fi
-  printf 'IMAGE_TAG=%s\nIMAGE_ID=%s\nGIT_COMMIT=%s\nVERSION=%s\nBACKUP_PATH=%s\nAT=%s\n' \
-    "$MIKHMON_IMAGE_TAG" "$NEW_ID" "$GIT_COMMIT" "$VERSION" "$BACKUP_PATH" \
+  printf 'IMAGE_TAG=%s\nIMAGE_ID=%s\nAGENT_IMAGE_TAG=%s\nAGENT_IMAGE_ID=%s\nGIT_COMMIT=%s\nVERSION=%s\nBACKUP_PATH=%s\nAT=%s\n' \
+    "$MIKHMON_IMAGE_TAG" "$NEW_ID" "$MIKHMON_IMAGE_TAG" "$NEW_AGENT_ID" "$GIT_COMMIT" "$VERSION" "$BACKUP_PATH" \
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$STATE_DIR/current.env.tmp"
   mv "$STATE_DIR/current.env.tmp" "$STATE_DIR/current.env"
+  # Manifest deploy satu berkas: commit bukti deploy, tag dan id
+  # image aplikasi serta agent yang benar benar dipasang, dan
+  # pasangan rollbacknya. Backup aplikasi juga mencatat commit ini
+  # lewat MIKHMON_GIT_COMMIT container ke manifest backup.
+  printf 'git_commit=%s\nversion=%s\nimage_tag=%s\nimage_id=%s\nagent_image_tag=%s\nagent_image_id=%s\nprevious_image_tag=%s\nprevious_image_id=%s\nprevious_agent_image_tag=%s\nprevious_agent_image_id=%s\nprevious_git_commit=%s\nbackup_path=%s\ndeployed_at=%s\n' \
+    "$GIT_COMMIT" "$VERSION" "$MIKHMON_IMAGE_TAG" "$NEW_ID" \
+    "$MIKHMON_IMAGE_TAG" "$NEW_AGENT_ID" "$PREV_TAG" "$PREV_ID" \
+    "$PREV_AGENT_TAG" "$PREV_AGENT_ID" "$PREV_GIT_COMMIT" "$BACKUP_PATH" \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$STATE_DIR/manifest.env.tmp"
+  mv "$STATE_DIR/manifest.env.tmp" "$STATE_DIR/manifest.env"
   release_hold
   trap - EXIT INT TERM
   echo "Deploy sehat di http://127.0.0.1:${MIKHMON_PORT}/readyz"
@@ -229,7 +346,9 @@ $COMPOSE logs --tail=80 mikhmon worker >&2 || true
 
 if [ "${MIKHMON_DEPLOY_AUTO_ROLLBACK:-1}" = "1" ] && [ -n "$PREV_TAG" ] \
    && [ "$PREV_TAG" != "$MIKHMON_IMAGE_TAG" ] \
-   && docker image inspect "mikhmon-vandiza:$PREV_TAG" >/dev/null 2>&1; then
+   && docker image inspect "mikhmon-vandiza:$PREV_TAG" >/dev/null 2>&1 \
+   && { [ "${MIKHMON_VPN_ENABLED:-0}" != "1" ] \
+        || docker image inspect "mikhmon-vpn-agent:$PREV_TAG" >/dev/null 2>&1; }; then
   echo "Rollback otomatis ke mikhmon-vandiza:$PREV_TAG" >&2
   export MIKHMON_IMAGE_TAG="$PREV_TAG"
   unset MIKHMON_EXPECTED_VERSION
@@ -250,6 +369,6 @@ if [ "${MIKHMON_DEPLOY_AUTO_ROLLBACK:-1}" = "1" ] && [ -n "$PREV_TAG" ] \
 else
   HOLD_OURS=0
   trap - EXIT INT TERM
-  echo "Tidak ada image lama untuk rollback otomatis. Antrean dibiarkan ditahan bila tadi dipasang script ini." >&2
+  echo "Rollback otomatis tidak lengkap, image aplikasi atau agent lama tidak ada. Antrean dibiarkan ditahan bila tadi dipasang script ini." >&2
 fi
 exit 1

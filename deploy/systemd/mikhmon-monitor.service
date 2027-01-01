@@ -1,8 +1,8 @@
-# Checker monitoring Mikhmon production, alert CRIT nyata lewat email
+# Checker monitoring Mikhmon production, alert WARN dan CRIT nyata lewat email
 # SMTP Resend aplikasi atau Telegram sesuai /etc/mikhmon/monitor.env.
 # Jalan sebagai root karena docker socket setara root.
 [Unit]
-Description=Checker monitoring Mikhmon dan alert CRIT
+Description=Checker monitoring Mikhmon dan alert WARN CRIT
 After=docker.service
 
 [Service]
@@ -10,5 +10,8 @@ Type=oneshot
 User=root
 WorkingDirectory=/opt/mikhmon-production/app
 EnvironmentFile=-/etc/mikhmon/monitor.env
-ExecStart=/bin/bash -c 'set -o pipefail; ./scripts/monitor_check.sh | ./scripts/alert_notify.sh'
+# WARN dan CRIT tidak membuat unit gagal bila alertnya terkirim
+# atau tertahan dedupe. Unit hanya gagal bila alert tidak terkirim,
+# supaya keadaan gagal systemd berarti sinyal benar benar hilang.
+ExecStart=/opt/mikhmon-production/app/scripts/alert_notify.sh --run-monitor
 TimeoutStartSec=5min

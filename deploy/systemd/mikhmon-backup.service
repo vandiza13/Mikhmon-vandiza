@@ -9,6 +9,7 @@
 Description=Backup lengkap Mikhmon terenkripsi keluar server
 After=docker.service
 Requires=docker.service
+OnFailure=mikhmon-backup-alert.service
 
 [Service]
 Type=oneshot

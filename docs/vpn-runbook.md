@@ -105,10 +105,26 @@ Backup wajib mencakup storage aplikasi dan volume state agent. State
 agent berisi private key hub dan CA, jadi backup harus terenkripsi,
 aksesnya terbatas, dan tidak masuk Git.
 
-Rollback aplikasi memakai image versi sebelumnya. Rollback konfigurasi
-agent memakai snapshot previous yang disimpan agent. Bila state agent
-hilang, hub key dan CA berubah dan semua tenant harus rotasi atau
-provisioning ulang.
+Rollback aplikasi memakai image versi sebelumnya dan image agent
+dengan tag yang sama. Deploy menag image agent lama ke tag
+sebelumnya sebelum build dan menolak deploy bila rollback aplikasi
+atau agent tidak lengkap. Rollback konfigurasi agent memakai
+snapshot previous yang disimpan agent. Bila state agent hilang, hub
+key dan CA berubah dan semua tenant harus rotasi atau provisioning
+ulang.
+
+OpenVPN disupervisi agent: proses yang keluar, termasuk restart yang
+gagal sebelum proses mulai, dicoba lagi terus dengan backoff memakai
+snapshot keinginan terbaru. Konfigurasi server memakai
+status-version 2. wireguard-go cadangan bila kernel tidak punya
+modul WireGuard juga disupervisi, exitnya mengulang apply snapshot
+dengan backoff, dan healthz agent tidak sehat selama proses itu
+mati.
+
+Script RouterOS mendeteksi port Winbox yang sedang dipakai router
+dan memakai port itu untuk aturan firewall. Service Winbox hanya
+diaktifkan, port kustom tenant tidak ditimpa. Service API tetap
+diaktifkan pada port API tenant yang terdaftar.
 
 ## Batas bukti
 

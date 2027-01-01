@@ -136,10 +136,29 @@ if [ "${MIKHMON_DEPLOY_PROFILE_RESOLVED:-}" = "production-vpn" ] \
   fi
 fi
 
+# Kegagalan unit backup wajib terlihat segera, bukan menunggu umur
+# backup melewati ambang. OnFailure unit mengirim alert saat gagal,
+# checker ini memastikan keadaan gagal yang persisten tetap CRIT.
+if command -v systemctl >/dev/null 2>&1; then
+  BACKUP_UNIT_STATE="$(systemctl show -p LoadState --value mikhmon-backup.service 2>/dev/null || echo tidak-terbaca)"
+  if [ "$BACKUP_UNIT_STATE" = "loaded" ]; then
+    if systemctl is-failed --quiet mikhmon-backup.service 2>/dev/null; then
+      crit "mikhmon-backup.service dalam keadaan gagal"
+    else
+      ok "mikhmon-backup.service tidak gagal"
+    fi
+  elif [ "$BACKUP_UNIT_STATE" = "not-found" ]; then
+    case "${MIKHMON_DEPLOY_PROFILE_RESOLVED:-}" in
+      production-*) crit "mikhmon-backup.service tidak terpasang" ;;
+      *) ok "mikhmon-backup.service tidak terpasang di profil non production" ;;
+    esac
+  fi
+fi
+
 # Umur backup luar server dari penanda keberhasilan backup_offsite.sh.
 OFFSITE_MARKER="${MIKHMON_BACKUP_OFFSITE_MARKER:-backups-offsite/.last-offsite-success}"
 if [ -z "${MIKHMON_BACKUP_UPLOAD_DEST:-}" ]; then
-  warn "tujuan backup luar server belum dikonfigurasi di /etc/mikhmon/monitor.env"
+  crit "tujuan backup luar server belum dikonfigurasi di /etc/mikhmon/monitor.env"
 elif [ -f "$OFFSITE_MARKER" ]; then
   OFFSITE_AGE_H=$(( ($(date +%s) - $(stat -c %Y "$OFFSITE_MARKER")) / 3600 ))
   echo "offsite_backup_age_hours=$OFFSITE_AGE_H"
@@ -161,7 +180,7 @@ elif grep -Eq '^MIKHMON_SMTP_HOST=.+' .env 2>/dev/null \
 elif [ -n "${MIKHMON_ALERT_WEBHOOK_URL:-}" ]; then
   ok "kanal alert webhook terkonfigurasi"
 else
-  warn "kanal alert belum dikonfigurasi, CRIT tidak akan terkirim"
+  crit "kanal alert belum dikonfigurasi, CRIT tidak akan terkirim"
 fi
 
 case "$RESULT" in

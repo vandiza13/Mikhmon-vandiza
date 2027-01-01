@@ -64,6 +64,31 @@ echo 'Laporan isi: ' . json_encode($report, JSON_UNESCAPED_SLASHES) . "\n";
 if ($verifyOnly) exit(0);
 
 if ($target === '') bk_fail('Folder storage tujuan wajib diisi.', 2);
+// Tujuan host divalidasi sebelum storage direstore. Bundle yang
+// storage-nya sudah terlanjur direstore tetapi tujuan hostnya
+// ternyata terisi atau symlink meninggalkan pemulihan setengah jadi.
+if ($bundleDir !== '' && $hostTarget !== '') {
+    if (is_link($hostTarget)) bk_fail('Tujuan host restore berupa symlink ditolak.', 2);
+    if (file_exists($hostTarget)) {
+        if (!is_dir($hostTarget)) bk_fail('Tujuan host restore sudah ada dan bukan folder.', 2);
+        $isiHost = array_diff(scandir($hostTarget) ?: [], ['.', '..']);
+        if ($isiHost !== []) bk_fail('Restore ditolak, folder tujuan host tidak kosong. Pakai folder baru.', 2);
+    }
+    $hostParent = dirname($hostTarget);
+    if (!is_dir($hostParent)) bk_fail("Folder induk tujuan host tidak ada: $hostParent", 2);
+    $canonicalHost = rtrim((string)realpath($hostParent), '/') . '/' . basename($hostTarget);
+    $canonicalBundle = rtrim((string)realpath($bundleDir), '/');
+    $canonicalStorageParent = rtrim((string)realpath(dirname($target)), '/');
+    $canonicalStorage = $canonicalStorageParent . '/' . basename($target);
+    if ($canonicalHost === $canonicalBundle
+        || str_starts_with($canonicalHost, $canonicalBundle . '/')
+        || str_starts_with($canonicalBundle, $canonicalHost . '/')
+        || $canonicalHost === $canonicalStorage
+        || str_starts_with($canonicalHost, $canonicalStorage . '/')
+        || str_starts_with($canonicalStorage, $canonicalHost . '/')) {
+        bk_fail('Tujuan host tidak boleh berada di dalam bundle atau tujuan storage.', 2);
+    }
+}
 if (is_link($target)) bk_fail('Tujuan restore berupa symlink ditolak.', 2);
 if (file_exists($target)) {
     if (!is_dir($target)) bk_fail('Tujuan restore sudah ada dan bukan folder.', 2);

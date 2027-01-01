@@ -418,10 +418,60 @@ function bk_verify_bundle(string $bundle): array
         if (is_file($f)) $vpnFiles[] = basename($f);
     }
     sort($vpnFiles);
+    $bundleSchema = 1;
+    if (preg_match('/^bundle_schema=(\d+)$/m', $manifestText, $m) === 1) {
+        $bundleSchema = (int)$m[1];
+    }
     if (str_ends_with($profile, '-vpn')) {
-        foreach (['hub.key', 'desired.json'] as $wajib) {
+        // State VPN wajib lengkap: kunci hub, CA, sertifikat dan
+        // kunci server OpenVPN, desired state, dan material tiap
+        // peer aktif. Tanpa CA atau kunci server, tenant OpenVPN
+        // lama tidak bisa tersambung ke hub hasil restore.
+        foreach (['hub.key', 'desired.json', 'ca.crt', 'ca.key',
+                  'server.crt', 'server.key'] as $wajib) {
             if (!in_array($wajib, $vpnFiles, true)) {
                 throw new RuntimeException("State VPN bundle tanpa $wajib.");
+            }
+        }
+        $desired = json_decode(
+            (string)file_get_contents($bundle . '/vpn-state/desired.json'), true);
+        if (!is_array($desired) || !isset($desired['peers']) || !is_array($desired['peers'])) {
+            throw new RuntimeException('desired.json state VPN bundle tidak valid.');
+        }
+        $hasOpenVpn = false;
+        foreach ($desired['peers'] as $peer) {
+            if (!is_array($peer) || empty($peer['enabled'])) continue;
+            if (($peer['protocol'] ?? '') === 'openvpn') $hasOpenVpn = true;
+            $material = sprintf('materials/%d-%s-%d.json',
+                (int)($peer['account_id'] ?? 0),
+                preg_replace('/[^a-z]/', '', (string)($peer['kind'] ?? '')),
+                (int)($peer['generation'] ?? 0));
+            if (!is_file($bundle . '/vpn-state/' . $material)) {
+                throw new RuntimeException("State VPN bundle tanpa material peer aktif: $material");
+            }
+        }
+        if ($hasOpenVpn && !in_array('auth.json', $vpnFiles, true)) {
+            throw new RuntimeException('State VPN bundle OpenVPN tanpa auth.json.');
+        }
+    }
+    // Bundle schema 2 wajib memuat perlengkapan ops host lengkap.
+    // Bundle lama schema 1 tetap bisa diverifikasi untuk pemulihan
+    // data, kekurangannya terlihat dari laporan, bukan ditolak.
+    $hostFiles = [];
+    foreach (glob($bundle . '/host/*') ?: [] as $f) {
+        if (is_file($f)) $hostFiles[] = basename($f);
+    }
+    sort($hostFiles);
+    if ($bundleSchema >= 2 && str_starts_with($profile, 'production-')) {
+        foreach (['monitor.env', 'backup-ssh-key', 'gpg-public.asc'] as $wajib) {
+            if (!in_array($wajib, $hostFiles, true)) {
+                throw new RuntimeException("Bundle schema 2 tanpa host/$wajib.");
+            }
+        }
+        foreach (['mikhmon-backup.service', 'mikhmon-backup.timer',
+                  'mikhmon-monitor.service', 'mikhmon-monitor.timer'] as $unit) {
+            if (!is_file($bundle . '/host/systemd/' . $unit)) {
+                throw new RuntimeException("Bundle schema 2 tanpa unit host/systemd/$unit.");
             }
         }
     }
@@ -433,6 +483,8 @@ function bk_verify_bundle(string $bundle): array
         'app_backup' => 'app-backup/' . basename($appBackup),
         'env_keys' => count($envKeys),
         'vpn_state_files' => $vpnFiles,
+        'bundle_schema' => $bundleSchema,
+        'host_files' => $hostFiles,
     ];
     return [$appBackup, $report];
 }

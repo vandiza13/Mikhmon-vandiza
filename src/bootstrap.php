@@ -6,7 +6,20 @@ function envv(string $k, string $d = ''): string {
     $v = getenv($k);
     return $v === false || $v === '' ? $d : $v;
 }
-function app_env(): string { return envv('MIKHMON_ENV', 'production'); }
+/**
+ * Lingkungan aplikasi, fail closed. Nilai dinormalisasi trim dan
+ * huruf kecil. Hanya production, staging, dan testing yang dikenal.
+ * Kosong atau nilai tidak dikenal, termasuk salah ketik seperti prod
+ * atau productionn, diperlakukan production untuk semua gerbang
+ * keamanan, jadi salah ketik tidak pernah membuka mode longgar.
+ * Pengembangan dan test lokal wajib memasang staging atau testing
+ * secara eksplisit.
+ */
+function app_env(): string {
+    $env = strtolower(trim(envv('MIKHMON_ENV', 'production')));
+    return in_array($env, ['production', 'staging', 'testing'], true)
+        ? $env : 'production';
+}
 function trial_free_days(): int { return 30; }
 function trial_until_date(?string $startedAt = null): string {
     $start = $startedAt ? strtotime($startedAt) : time();
@@ -884,6 +897,20 @@ function ip_is_denied_for_router(string $ip): bool {
     return !filter_var($ip, FILTER_VALIDATE_IP,
         FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE);
 }
+/**
+ * Alamat host sendiri dari MIKHMON_OWN_IPS yang bentuknya IP valid.
+ * Dipakai penolakan SSRF dan peringatan /readyz production. Nilai
+ * kosong, hanya koma atau spasi, dan nilai bukan IP menghasilkan
+ * daftar kosong, jadi konfigurasi rusak terlihat sebagai belum diisi.
+ */
+function configured_own_ips(): array {
+    $ips = [];
+    foreach (explode(',', envv('MIKHMON_OWN_IPS')) as $candidate) {
+        $candidate = trim($candidate);
+        if (filter_var($candidate, FILTER_VALIDATE_IP)) $ips[] = $candidate;
+    }
+    return array_values(array_unique($ips));
+}
 function own_host_ips(): array {
     static $hostIps = null;
     if ($hostIps === null) {
@@ -893,11 +920,7 @@ function own_host_ips(): array {
             foreach (gethostbynamel($hostname) ?: [] as $candidate) $hostIps[] = $candidate;
         }
     }
-    $ips = $hostIps;
-    foreach (explode(',', envv('MIKHMON_OWN_IPS')) as $candidate) {
-        $candidate = trim($candidate);
-        if (filter_var($candidate, FILTER_VALIDATE_IP)) $ips[] = $candidate;
-    }
+    $ips = array_merge($hostIps, configured_own_ips());
     $serverAddr = trim((string)($_SERVER['SERVER_ADDR'] ?? ''));
     if (filter_var($serverAddr, FILTER_VALIDATE_IP)) $ips[] = $serverAddr;
     return array_values(array_unique($ips));

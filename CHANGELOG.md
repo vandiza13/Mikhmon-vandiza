@@ -2,6 +2,15 @@
 
 ## Belum rilis
 
+- Audit ulang sesudah tahap kedua ditutup lagi. Race penutupan order
+  melawan unggah bukti, nilai MIKHMON_ENV gagal tertutup, preflight
+  MIKHMON_OWN_IPS, deadline RouterOS keseluruhan per koneksi, order
+  gateway satu transaksi, rollback agent lengkap, bukti commit deploy
+  wajib, retry OpenVPN dan supervisi wireguard-go, bundle backup
+  schema 2 lengkap host ops dengan verifikasi checksum tujuan, alert
+  CRIT untuk kanal dan backup belum terkonfigurasi serta kegagalan
+  service backup, dan script RouterOS tidak lagi menimpa port Winbox
+  kustom tenant.
 - Perbaikan audit 1 Januari 2027 tahap kedua sampai tuntas. Worker
   production satu namespace app sehingga retry sync voucher menjangkau
   router tenant VPN lewat route agent, agent hanya loopback. Firewall

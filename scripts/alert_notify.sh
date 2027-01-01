@@ -4,7 +4,7 @@
 #   ./scripts/alert_notify.sh --test
 #   ./scripts/monitor_check.sh | ./scripts/alert_notify.sh --dry-run
 #
-# Bawaan mengirim, bukan dry-run. Alert hanya untuk RESULT=CRIT.
+# Bawaan mengirim, bukan dry-run. Alert untuk RESULT=WARN dan CRIT.
 # Kanal dipilih dari konfigurasi host, urutan Telegram, email, webhook:
 #   MIKHMON_ALERT_TELEGRAM_BOT_TOKEN + MIKHMON_ALERT_TELEGRAM_CHAT_ID
 #   email lewat SMTP yang sudah ada, MIKHMON_SMTP_HOST, PORT, USER,
@@ -17,9 +17,9 @@
 # sandi tidak pernah di repo, tidak dicetak, dan tidak lewat argumen
 # proses, melainkan berkas konfigurasi curl mode 600 sementara.
 #
-# CRIT yang sama tidak dikirim ulang dalam MIKHMON_ALERT_THROTTLE_SECONDS
+# WARN atau CRIT yang sama tidak dikirim ulang dalam MIKHMON_ALERT_THROTTLE_SECONDS
 # (bawaan 1800) agar checker lima menit tidak membanjiri. --test selalu
-# mengirim satu pesan uji bertanda jelas. CRIT tanpa kanal apa pun
+# mengirim satu pesan uji bertanda jelas. Alert tanpa kanal apa pun
 # keluar nonzero supaya kegagalan alert terlihat di jurnal systemd.
 set -eu
 cd "$(dirname "$0")/.."
@@ -30,11 +30,32 @@ MODE="execute"
 case "${1:-}" in
   --dry-run) MODE="dry-run" ;;
   --test) MODE="test" ;;
+  --backup-failed) MODE="backup-failed" ;;
+  --run-monitor)
+    # Jalan dari unit monitor: WARN dan CRIT tidak membuat unit
+    # gagal bila alert terkirim atau tertahan dedupe. Keluar nonzero
+    # hanya bila alert tidak terkirim, atau checker sendiri rusak
+    # di luar kode WARN dan CRIT.
+    monitor_code=0
+    monitor_out="$(./scripts/monitor_check.sh)" || monitor_code=$?
+    printf '%s\n' "$monitor_out"
+    alert_code=0
+    printf '%s\n' "$monitor_out" | ./scripts/alert_notify.sh || alert_code=$?
+    if [ "$monitor_code" -le 2 ]; then
+      exit "$alert_code"
+    fi
+    exit "$monitor_code"
+    ;;
   --execute|"") MODE="execute" ;;
-  *) echo "Pakai: alert_notify.sh [--test|--dry-run]" >&2; exit 2 ;;
+  *) echo "Pakai: alert_notify.sh [--test|--dry-run|--run-monitor|--backup-failed]" >&2; exit 2 ;;
 esac
 
-if [ "$MODE" = "test" ]; then
+if [ "$MODE" = "backup-failed" ]; then
+  LEVEL="CRIT"
+  INPUT="CRIT mikhmon-backup.service gagal, periksa journalctl -u mikhmon-backup.service
+RESULT=CRIT"
+  printf '%s\n' "$INPUT"
+elif [ "$MODE" = "test" ]; then
   INPUT="UJI ALERT Mikhmon $(date -u +%Y-%m-%dT%H:%M:%SZ)
 Ini pesan uji kanal alert monitoring, bukan gangguan.
 RESULT=CRIT"
@@ -42,10 +63,20 @@ else
   INPUT="$(cat)"
   printf '%s\n' "$INPUT"
   case "$INPUT" in
-    *"RESULT=CRIT"*) ;;
-    *) echo "Tidak ada CRIT, alert tidak dikirim."; exit 0 ;;
+    *"RESULT=CRIT"*) LEVEL="CRIT" ;;
+    *"RESULT=WARN"*) LEVEL="WARN" ;;
+    *"RESULT=OK"*) echo "Hasil OK, alert tidak dikirim."; exit 0 ;;
+    *)
+      # Checker yang mati tanpa RESULT adalah gangguan sendiri,
+      # bukan keadaan sehat yang boleh diam.
+      LEVEL="CRIT"
+      INPUT="CRIT checker monitoring tidak melaporkan RESULT
+$INPUT
+RESULT=CRIT"
+      ;;
   esac
 fi
+LEVEL="${LEVEL:-CRIT}"
 
 # Nilai SMTP dan email admin dari berkas environment aplikasi bila
 # belum ada di environment proses. Hanya nama yang dikenal yang dibaca.
@@ -77,11 +108,11 @@ elif [ -n "$WEBHOOK_URL" ]; then
 fi
 
 if [ "$MODE" = "dry-run" ]; then
-  echo "Dry-run alert CRIT. Kanal terkonfigurasi: ${CHANNEL:-tidak ada}."
+  echo "Dry-run alert $LEVEL. Kanal terkonfigurasi: ${CHANNEL:-tidak ada}."
   exit 0
 fi
 if [ -z "$CHANNEL" ]; then
-  echo "Alert CRIT TIDAK terkirim: kanal belum dikonfigurasi." >&2
+  echo "Alert $LEVEL TIDAK terkirim: kanal belum dikonfigurasi." >&2
   echo "Isi salah satu di /etc/mikhmon/monitor.env:" >&2
   echo "  MIKHMON_ALERT_TELEGRAM_BOT_TOKEN dan MIKHMON_ALERT_TELEGRAM_CHAT_ID, atau" >&2
   echo "  MIKHMON_ALERT_EMAIL_TO dengan SMTP aplikasi di MIKHMON_ALERT_ENV_FILE, atau" >&2
@@ -92,14 +123,22 @@ fi
 # Tahan pengulangan CRIT yang persis sama.
 STATE_FILE="${MIKHMON_ALERT_STATE_FILE:-/var/tmp/mikhmon-alert-state}"
 THROTTLE="${MIKHMON_ALERT_THROTTLE_SECONDS:-1800}"
-HASH="$(printf '%s' "$INPUT" | sha256sum | cut -d' ' -f1)"
+# Hash dedupe stabil: hanya baris WARN dan CRIT, angka volatil
+# seperti persen disk, umur jam, detik antrean, dan hitungan restart
+# dibuang supaya gangguan yang sama tidak terkirim ulang tiap checker
+# hanya karena angkanya berubah.
+NORMALIZED="$(printf '%s\n' "$INPUT" | grep -E '^(WARN|CRIT) ' | sed -E 's/[0-9]+([.,][0-9]+)?/N/g; s/[[:space:]]+/ /g' | sort -u)"
+if [ -z "$NORMALIZED" ]; then
+  NORMALIZED="$LEVEL"
+fi
+HASH="$(printf '%s\n%s\n' "$LEVEL" "$NORMALIZED" | sha256sum | cut -d' ' -f1)"
 if [ "$MODE" != "test" ] && [ -f "$STATE_FILE" ]; then
   LAST_HASH="$(sed -n 's/^hash=//p' "$STATE_FILE" | tail -n 1)"
   LAST_AT="$(sed -n 's/^at=//p' "$STATE_FILE" | tail -n 1)"
   NOW="$(date +%s)"
   if [ "$LAST_HASH" = "$HASH" ] && [ -n "$LAST_AT" ] \
      && [ $((NOW - LAST_AT)) -lt "$THROTTLE" ]; then
-    echo "Alert CRIT sama sudah dikirim $((NOW - LAST_AT)) detik lalu, ditahan sampai $THROTTLE detik."
+    echo "Alert $LEVEL sama sudah dikirim $((NOW - LAST_AT)) detik lalu, ditahan sampai $THROTTLE detik."
     exit 0
   fi
 fi
@@ -109,7 +148,7 @@ WORK="$(mktemp -d)"
 chmod 700 "$WORK"
 trap 'rm -rf "$WORK"' EXIT INT TERM
 TEXT="$(printf '%s' "$INPUT" | cut -c1-3000)"
-SUBJECT="Mikhmon CRIT Vandiza-server-02"
+SUBJECT="Mikhmon $LEVEL Vandiza-server-02"
 [ "$MODE" = "test" ] && SUBJECT="[UJI] Alert Mikhmon Vandiza-server-02"
 
 case "$CHANNEL" in
@@ -166,4 +205,4 @@ esac
 
 printf 'hash=%s\nat=%s\nchannel=%s\n' "$HASH" "$(date +%s)" "$CHANNEL" > "$STATE_FILE.tmp" 2>/dev/null \
   && mv "$STATE_FILE.tmp" "$STATE_FILE" 2>/dev/null || true
-echo "Alert CRIT terkirim lewat kanal $CHANNEL."
+echo "Alert $LEVEL terkirim lewat kanal $CHANNEL."

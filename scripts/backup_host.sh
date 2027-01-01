@@ -8,9 +8,13 @@
 #   vpn-state/             state agent VPN, kunci hub dan CA OpenVPN,
 #                          desired state, material tenant, tanpa socket
 #   host/.env              environment production termasuk MIKHMON_APP_KEY
+#   host/monitor.env       konfigurasi backup, alert, dan monitor host
+#   host/backup-ssh-key    kunci SSH khusus upload backup keluar server
+#   host/gpg-public.asc    kunci publik GPG recovery
 #   host/docker-compose.production.yml  override production server
 #   host/deploy-state/     catatan image deploy dan rollback bila ada
-#   host/systemd/          unit proxy dan firewall production bila terbaca
+#   host/systemd/          unit backup, monitor, alert, proxy, firewall
+#   host/etc/              config proxy dan firewall host yang ada
 #   bundle-manifest.txt    label, profil, waktu, dan daftar isi
 #   SHA256SUMS, COMPLETE   checksum seluruh bundle
 #
@@ -61,12 +65,30 @@ if [ "$MIKHMON_DEPLOY_PROFILE_RESOLVED" = "production-vpn" ] \
     --exclude='./openvpn-management.sock' . > "$WORK/vpn-state.tar"
   tar -xf "$WORK/vpn-state.tar" -C "$BUNDLE/vpn-state"
   rm -f "$WORK/vpn-state.tar"
-  for wajib in hub.key desired.json; do
+  # State VPN wajib lengkap untuk pemulihan hub yang sama: kunci hub,
+  # CA dan kunci server OpenVPN, desired state, dan material tenant.
+  # Bundle tanpa salah satunya tidak bisa memulihkan tenant lama.
+  for wajib in hub.key desired.json ca.crt ca.key server.crt server.key; do
     if [ ! -f "$BUNDLE/vpn-state/$wajib" ]; then
       echo "Backup ditolak: state VPN tidak memuat $wajib." >&2
       exit 1
     fi
   done
+  if grep -q '"protocol": "openvpn"' "$BUNDLE/vpn-state/desired.json"; then
+    if [ ! -f "$BUNDLE/vpn-state/auth.json" ]; then
+      echo "Backup ditolak: state VPN OpenVPN tanpa auth.json." >&2
+      exit 1
+    fi
+    if [ -z "$(find "$BUNDLE/vpn-state/materials" -name '*.json' -print 2>/dev/null | head -n 1)" ]; then
+      echo "Backup ditolak: state VPN tanpa material tenant OpenVPN." >&2
+      exit 1
+    fi
+  fi
+  if grep -q '"kind": "router"' "$BUNDLE/vpn-state/desired.json" \
+     && [ -z "$(find "$BUNDLE/vpn-state/materials" -name '*.json' -print 2>/dev/null | head -n 1)" ]; then
+    echo "Backup ditolak: state VPN tanpa material tenant." >&2
+    exit 1
+  fi
 else
   echo "Profil tanpa VPN, state agent dilewati." > "$BUNDLE/vpn-state/TIDAK-ADA-VPN.txt"
 fi
@@ -86,20 +108,132 @@ if [ -d deploy-state ]; then
   mkdir -p "$BUNDLE/host/deploy-state"
   cp deploy-state/*.env "$BUNDLE/host/deploy-state/" 2>/dev/null || true
 fi
-for unit in mikhmon-production-proxy.service mikhmon-production-firewall.service; do
+# Konfigurasi ops host. Tanpa monitor.env, kunci SSH backup, dan
+# kunci publik GPG, host pemulihan tidak bisa melanjutkan backup
+# keluar server dan alert yang sama. Production gagal tertutup bila
+# salah satunya belum terkonfigurasi atau berkasnya hilang.
+IS_PRODUCTION_PROFILE=0
+case "$MIKHMON_DEPLOY_PROFILE_RESOLVED" in
+  production-*) IS_PRODUCTION_PROFILE=1 ;;
+esac
+HOST_ENV_FILE="${MIKHMON_HOST_ENV_FILE:-/etc/mikhmon/monitor.env}"
+if [ -r "$HOST_ENV_FILE" ]; then
+  cp "$HOST_ENV_FILE" "$BUNDLE/host/monitor.env"
+  chmod 600 "$BUNDLE/host/monitor.env"
+elif [ "$IS_PRODUCTION_PROFILE" = "1" ]; then
+  echo "Backup ditolak: $HOST_ENV_FILE tidak terbaca, bundle pemulihan tidak lengkap." >&2
+  exit 1
+fi
+if [ -n "${MIKHMON_BACKUP_SSH_KEY:-}" ]; then
+  if [ ! -r "$MIKHMON_BACKUP_SSH_KEY" ]; then
+    echo "Backup ditolak: kunci SSH backup tidak terbaca: $MIKHMON_BACKUP_SSH_KEY" >&2
+    exit 1
+  fi
+  cp "$MIKHMON_BACKUP_SSH_KEY" "$BUNDLE/host/backup-ssh-key"
+  chmod 600 "$BUNDLE/host/backup-ssh-key"
+  if [ -r "$MIKHMON_BACKUP_SSH_KEY.pub" ]; then
+    cp "$MIKHMON_BACKUP_SSH_KEY.pub" "$BUNDLE/host/backup-ssh-key.pub"
+    chmod 600 "$BUNDLE/host/backup-ssh-key.pub"
+  fi
+elif [ "$IS_PRODUCTION_PROFILE" = "1" ]; then
+  echo "Backup ditolak: MIKHMON_BACKUP_SSH_KEY belum dikonfigurasi, bundle pemulihan tidak lengkap." >&2
+  exit 1
+fi
+if [ -n "${MIKHMON_BACKUP_GPG_PUBLIC_KEY_FILE:-}" ]; then
+  if [ ! -r "$MIKHMON_BACKUP_GPG_PUBLIC_KEY_FILE" ]; then
+    echo "Backup ditolak: kunci publik GPG tidak terbaca: $MIKHMON_BACKUP_GPG_PUBLIC_KEY_FILE" >&2
+    exit 1
+  fi
+  cp "$MIKHMON_BACKUP_GPG_PUBLIC_KEY_FILE" "$BUNDLE/host/gpg-public.asc"
+  chmod 600 "$BUNDLE/host/gpg-public.asc"
+elif [ -n "${MIKHMON_BACKUP_GPG_RECIPIENT:-}" ] && command -v gpg >/dev/null 2>&1; then
+  gpg --batch --armor --export "$MIKHMON_BACKUP_GPG_RECIPIENT" > "$BUNDLE/host/gpg-public.asc" || true
+  if [ ! -s "$BUNDLE/host/gpg-public.asc" ]; then
+    rm -f "$BUNDLE/host/gpg-public.asc"
+    if [ "$IS_PRODUCTION_PROFILE" = "1" ]; then
+      echo "Backup ditolak: kunci publik GPG recipient tidak bisa diekspor, bundle tidak lengkap." >&2
+      exit 1
+    fi
+  else
+    chmod 600 "$BUNDLE/host/gpg-public.asc"
+  fi
+elif [ "$IS_PRODUCTION_PROFILE" = "1" ]; then
+  echo "Backup ditolak: kunci publik GPG belum dikonfigurasi, bundle pemulihan tidak lengkap." >&2
+  exit 1
+fi
+
+# Unit systemd backup, monitor, dan alert wajib ikut, plus unit
+# proxy dan firewall production yang ada di host.
+for unit in mikhmon-backup.service mikhmon-backup.timer \
+            mikhmon-monitor.service mikhmon-monitor.timer \
+            mikhmon-backup-alert.service \
+            mikhmon-production-proxy.service mikhmon-production-firewall.service; do
   if [ -r "/etc/systemd/system/$unit" ]; then
     mkdir -p "$BUNDLE/host/systemd"
     cp "/etc/systemd/system/$unit" "$BUNDLE/host/systemd/$unit"
+    chmod 600 "$BUNDLE/host/systemd/$unit"
+  elif [ "$IS_PRODUCTION_PROFILE" = "1" ]; then
+    case "$unit" in
+      mikhmon-backup.service|mikhmon-backup.timer|mikhmon-monitor.service|mikhmon-monitor.timer)
+        echo "Backup ditolak: unit $unit tidak terbaca di /etc/systemd/system, bundle pemulihan tidak lengkap." >&2
+        exit 1
+        ;;
+    esac
+  fi
+done
+# Config proxy dan firewall host yang ada, hanya path dikenal.
+for host_config in /etc/caddy/Caddyfile /etc/nginx/nginx.conf \
+                   /etc/ufw/user.rules /etc/ufw/user6.rules \
+                   /etc/nftables.conf /etc/iptables/rules.v4 /etc/iptables/rules.v6; do
+  if [ -r "$host_config" ] && [ -f "$host_config" ]; then
+    mkdir -p "$BUNDLE/host$(dirname "$host_config")"
+    cp "$host_config" "$BUNDLE/host$host_config"
+    chmod 600 "$BUNDLE/host$host_config"
+  fi
+done
+for host_config_dir in /etc/caddy/conf.d /etc/nginx/sites-enabled; do
+  if [ -d "$host_config_dir" ]; then
+    for host_config in "$host_config_dir"/*; do
+      [ -f "$host_config" ] && [ -r "$host_config" ] || continue
+      mkdir -p "$BUNDLE/host$host_config_dir"
+      cp "$host_config" "$BUNDLE/host$host_config"
+      chmod 600 "$BUNDLE/host$host_config"
+    done
   fi
 done
 
-IMAGE_TAG="$(grep -E '^MIKHMON_IMAGE_TAG=' .env | tail -n 1 | cut -d= -f2- || true)"
+# Manifest mencatat image yang benar benar berjalan saat bundle
+# dibuat, dibaca dari container, bukan tag di .env yang bisa basi.
+running_image() {
+  _svc_id="$($COMPOSE ps --status running -q "$1" 2>/dev/null || true)"
+  if [ -n "$_svc_id" ]; then
+    docker inspect -f '{{.Config.Image}} {{.Image}}' "$_svc_id" 2>/dev/null || echo "tidak terbaca"
+  else
+    echo "tidak berjalan"
+  fi
+}
+APP_IMAGE="$(running_image mikhmon)"
+WORKER_IMAGE="$(running_image worker)"
+AGENT_IMAGE="tidak ada"
+case "$MIKHMON_DEPLOY_PROFILE_RESOLVED" in
+  *-vpn) AGENT_IMAGE="$(running_image vpn-agent)" ;;
+esac
+APP_CONTAINER_ID="$($COMPOSE ps --status running -q mikhmon 2>/dev/null || true)"
+RUNNING_COMMIT="tidak tercatat"
+if [ -n "$APP_CONTAINER_ID" ]; then
+  RUNNING_COMMIT="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$APP_CONTAINER_ID" 2>/dev/null | sed -n 's/^MIKHMON_GIT_COMMIT=//p' | tail -n 1)"
+  RUNNING_COMMIT="${RUNNING_COMMIT:-tidak tercatat}"
+fi
 {
   echo "bundle=$BUNDLE_NAME"
+  echo "bundle_schema=2"
   echo "created_at=$STAMP"
   echo "label=$LABEL"
   echo "profile=$MIKHMON_DEPLOY_PROFILE_RESOLVED"
-  echo "image_tag=${IMAGE_TAG:-tidak tercatat}"
+  echo "git_commit=$RUNNING_COMMIT"
+  echo "image_app=$APP_IMAGE"
+  echo "image_worker=$WORKER_IMAGE"
+  echo "image_agent=$AGENT_IMAGE"
   echo "app_backup=app-backup/$(basename "$BACKUP_PATH")"
   echo "isi:"
   ( cd "$BUNDLE" && find . -type f | sort | sed 's|^\./|  |' )

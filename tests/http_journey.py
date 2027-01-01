@@ -181,13 +181,54 @@ status, _, html = request('/app/remote')
 status, url, html = request('/app/remote', {
     'csrf': csrf(html), 'action': 'buat_router', 'routeros': '7', 'api_port': '1011'
 })
-check('VPN router terkonfirmasi agent dan script tampil', 'VPN router aktif' in html and 'vandiza-mikhmon' in html and '10.77.' in html)
+# Script router memuat kunci privat, jadi tidak tampil hanya dari sesi
+# login. Halaman sesudah buat router hanya menawarkan formulir kata
+# sandi segar dan peringatan reset menghapus tautan Google.
+check('VPN router aktif tanpa script sebelum kata sandi segar',
+      'VPN router aktif' in html and '10.77.' in html
+      and 'name="reveal_password"' in html
+      and 'vandiza-mikhmon' not in html
+      and 'reset kata sandi menghapus tautan Google' in html)
+status, url, html = request('/app/remote', {
+    'csrf': csrf(html), 'action': 'lihat_script',
+    'reveal_password': 'kata-sandi-salah-123'
+})
+check('reveal script ditolak dengan kata sandi salah',
+      'Kata sandi salah' in html and 'vandiza-mikhmon' not in html)
+status, _, html = request('/app/remote')
+status, url, html = request('/app/remote', {
+    'csrf': csrf(html), 'action': 'lihat_script',
+    'reveal_password': 'kata-sandi-uji-123'
+})
+check('reveal script tampil sesudah kata sandi segar benar',
+      status == 200 and 'Script router Anda' in html
+      and 'vandiza-mikhmon' in html and '10.77.' in html)
 status, url, html = request('/app/remote', {
     'csrf': csrf(html), 'action': 'buat_owner'
 })
 check('VPN owner Plus Remote aktif', 'VPN owner aktif' in html)
-status, _, html = request('/app/remote?unduh=owner')
-check('unduh konfigurasi owner WireGuard', status == 200 and '[Interface]' in html and 'AllowedIPs' in html)
+# Unduhan owner lewat GET ditutup karena konfigurasinya memuat kunci
+# privat. GET lama hanya diarahkan ke formulir kata sandi segar dan
+# tidak pernah mengembalikan konfigurasi.
+status, url, html = request('/app/remote?unduh=owner')
+check('unduh owner lewat GET ditutup tanpa konfigurasi',
+      url.endswith('/app/remote') and '[Interface]' not in html
+      and 'AllowedIPs' not in html and 'PrivateKey' not in html
+      and 'formulir unduh konfigurasi owner' in html)
+status, url, html = request('/app/remote', {
+    'csrf': csrf(html), 'action': 'unduh_owner',
+    'reveal_password': 'kata-sandi-salah-123'
+})
+check('unduh owner ditolak dengan kata sandi salah',
+      'Kata sandi salah' in html and '[Interface]' not in html
+      and 'PrivateKey' not in html)
+status, _, html = request('/app/remote')
+status, _, html = request('/app/remote', {
+    'csrf': csrf(html), 'action': 'unduh_owner',
+    'reveal_password': 'kata-sandi-uji-123'
+})
+check('unduh konfigurasi owner WireGuard sesudah kata sandi segar',
+      status == 200 and '[Interface]' in html and 'AllowedIPs' in html)
 status, _, html = request('/app/langganan')
 status, url, html = request('/app/langganan', {
     'csrf': csrf(html), 'plan': 'plus', 'months': '1'

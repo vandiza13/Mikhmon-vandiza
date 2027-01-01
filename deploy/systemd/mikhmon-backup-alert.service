@@ -1,0 +1,14 @@
+# Alert segera bila mikhmon-backup.service gagal, dipicu OnFailure
+# unit backup. Tidak menunggu checker monitor atau ambang umur
+# backup. Pasang bersama unit mikhmon lain ke /etc/systemd/system.
+[Unit]
+Description=Alert kegagalan backup Mikhmon
+After=docker.service
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/mikhmon-production/app
+EnvironmentFile=-/etc/mikhmon/monitor.env
+ExecStart=/opt/mikhmon-production/app/scripts/alert_notify.sh --backup-failed
+TimeoutStartSec=2min

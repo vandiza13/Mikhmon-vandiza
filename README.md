@@ -104,7 +104,9 @@ penautan Google admin hanya dari sesi penuh sesudah TOTP, dan rotasi
 admin lewat environment menghapus tautan Google terkait.
 Di belakang Caddy, alamat IP klien dan
 skema HTTPS hanya dipercaya dari proxy eksplisit pada
-MIKHMON_TRUSTED_PROXIES, dan endpoint mahal dibatasi laju per akun dan
+MIKHMON_TRUSTED_PROXIES, alamat host sendiri pada MIKHMON_OWN_IPS
+ditolak sebagai tujuan router dan wajib diisi pada production, dan
+endpoint mahal dibatasi laju per akun dan
 per IP. Rincian dan prosedur rotasi ada di docs/production-runbook.md.
 
 Berkas QRIS statis merchant dipasang hanya di server pada jalur

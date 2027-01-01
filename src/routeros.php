@@ -7,10 +7,15 @@ declare(strict_types=1);
  * untuk generate voucher ribuan agar tidak login ulang tiap voucher.
  */
 /**
- * Batas respons RouterOS per perintah. Deadline total mencegah router
- * atau penyerang yang mengendalikan endpoint menahan worker dan
- * permintaan web dengan tetesan byte tanpa akhir, batas baris dan
- * byte mencegah respons raksasa menghabiskan memori.
+ * Batas respons RouterOS. Deadline adalah anggaran keseluruhan per
+ * koneksi, dihitung sejak connect dan mencakup login serta semua
+ * talk sesudahnya dalam batch yang sama. Deadline tidak pernah
+ * di-reset per talk, jadi batch berisi banyak perintah kecil yang
+ * masing masing lambat tetap berhenti pada batas total yang sama.
+ * Batch voucher yang berhenti di tengah ditandai sebagian tersinkron
+ * dan sisanya dicoba lagi antrean, bukan ditahan tanpa akhir.
+ * Batas baris dan byte tetap per perintah agar satu respons raksasa
+ * tidak menghabiskan memori.
  */
 function routeros_response_limits(): array {
     return ['deadline_seconds' => 30, 'max_rows' => 20000,
@@ -38,6 +43,11 @@ final class RouterOsClient {
         $this->tlsVerify = $tlsVerify;
     }
     public function connect(): array {
+        // Anggaran waktu keseluruhan koneksi dimulai di sini, sebelum
+        // socket dibuka, dan dipakai bersama login dan semua perintah
+        // berikutnya. Koneksi baru sesudah close mendapat anggaran baru.
+        $this->deadline = microtime(true)
+            + routeros_response_limits()['deadline_seconds'];
         $connectHost = $this->host;
         if (!$this->allowPrivate) {
             $ips = resolve_public_ips($this->host);
@@ -82,10 +92,23 @@ final class RouterOsClient {
         $packet = $h . $w;
         $written = 0;
         while ($written < strlen($packet)) {
-            $this->checkDeadline();
+            $this->applyRemainingTimeout();
             $n = fwrite($this->sock, substr($packet, $written));
             if ($n === false || $n === 0) throw new RuntimeException('Koneksi router terputus saat mengirim perintah.');
             $written += $n;
+        }
+    }
+    private function applyRemainingTimeout(): void {
+        $this->checkDeadline();
+        if ($this->deadline > 0 && $this->sock) {
+            $remaining = $this->deadline - microtime(true);
+            if ($remaining <= 0) {
+                throw new RuntimeException('Respons router melewati batas waktu total.');
+            }
+            $seconds = (int)floor(min(15.0, $remaining));
+            $micros = (int)round((min(15.0, $remaining) - $seconds) * 1000000);
+            if ($micros >= 1000000) { $seconds++; $micros -= 1000000; }
+            stream_set_timeout($this->sock, $seconds, $micros);
         }
     }
     private function checkDeadline(): void {
@@ -98,11 +121,7 @@ final class RouterOsClient {
     }
     private function readExact(int $len): ?string {
         while (strlen($this->readBuffer) < $len) {
-            $this->checkDeadline();
-            if ($this->deadline > 0) {
-                $remaining = max(1, (int)ceil($this->deadline - microtime(true)));
-                stream_set_timeout($this->sock, min(15, $remaining));
-            }
+            $this->applyRemainingTimeout();
             $chunk = fread($this->sock, 8192);
             if ($chunk === '' || $chunk === false) return null;
             $this->bytesRead += strlen($chunk);
@@ -137,8 +156,14 @@ final class RouterOsClient {
         return $len === 0 ? '' : $this->readExact($len);
     }
     public function talk(array $words): array {
-        $this->deadline = microtime(true)
-            + routeros_response_limits()['deadline_seconds'];
+        // Deadline keseluruhan per koneksi tidak di-reset di sini.
+        // Hanya talk pertama tanpa connect yang memulai anggaran,
+        // talk berikutnya memakai sisa anggaran koneksi yang sama.
+        if ($this->deadline <= 0) {
+            $this->deadline = microtime(true)
+                + routeros_response_limits()['deadline_seconds'];
+        }
+        $this->checkDeadline();
         $this->bytesRead = 0;
         $packet = '';
         foreach (array_merge($words, ['']) as $w) {
@@ -153,7 +178,7 @@ final class RouterOsClient {
         }
         $written = 0;
         while ($written < strlen($packet)) {
-            $this->checkDeadline();
+            $this->applyRemainingTimeout();
             $n = fwrite($this->sock, substr($packet, $written));
             if ($n === false || $n === 0) throw new RuntimeException('Koneksi router terputus saat mengirim perintah.');
             $written += $n;
@@ -316,6 +341,9 @@ final class RouterOsClient {
     public function close(): void {
         if ($this->sock) fclose($this->sock);
         $this->sock = null;
+        $this->deadline = 0.0;
+        $this->bytesRead = 0;
+        $this->readBuffer = '';
     }
 }
 

@@ -112,6 +112,9 @@ func (a *Agent) applySnapshotInternal(snapshot Snapshot) error {
 	desired := snapshot
 	a.ovpnDesired = &desired
 	a.ovpnMu.Unlock()
+	a.wgMu.Lock()
+	a.wgDesired = true
+	a.wgMu.Unlock()
 	if err := a.ensureBaseNetwork(ctx, snapshot); err != nil {
 		return err
 	}
@@ -151,22 +154,29 @@ func (a *Agent) ensureBaseNetwork(ctx context.Context, snapshot Snapshot) error 
 		}
 		_, _ = run(ctx, "ip", "addr", "add", address, "dev", "lo")
 	}
+	a.wgMu.Lock()
+	wgStale := a.wgUserspace && (a.wg == nil || !a.wg.running())
+	a.wgMu.Unlock()
+	if wgStale && commandOK(ctx, "ip", "link", "show", wgInterface) {
+		// Interface sisa proses wireguard-go yang sudah mati tidak
+		// boleh dianggap sehat. Hapus supaya dibuat ulang tersupervisi.
+		_, _ = run(ctx, "ip", "link", "del", wgInterface)
+	}
 	if !commandOK(ctx, "ip", "link", "show", wgInterface) {
 		if _, err := run(ctx, "ip", "link", "add", wgInterface, "type", "wireguard"); err != nil {
 			// Kernel lab atau VPS tertentu tidak punya modul WireGuard.
 			// wireguard-go memberi interface TUN yang sama untuk wg syncconf.
-			cmd := exec.Command("wireguard-go", wgInterface)
-			cmd.Stdout = os.Stdout
-			cmd.Stderr = os.Stderr
-			if startErr := cmd.Start(); startErr != nil {
-				return err
+			// Proses cadangan ini disupervisi: exit tidak terduga
+			// mengulang apply snapshot keinginan dengan backoff, dan
+			// healthcheck tidak sehat selama prosesnya mati.
+			if startErr := a.startWireGuardGo(ctx); startErr != nil {
+				a.scheduleWireGuardRetry()
+				return startErr
 			}
-			for i := 0; i < 50 && !commandOK(ctx, "ip", "link", "show", wgInterface); i++ {
-				time.Sleep(100 * time.Millisecond)
-			}
-			if !commandOK(ctx, "ip", "link", "show", wgInterface) {
-				return err
-			}
+		} else {
+			a.wgMu.Lock()
+			a.wgUserspace = false
+			a.wgMu.Unlock()
 		}
 	}
 	if _, err := run(ctx, "ip", "addr", "replace", snapshot.HubIP+"/32", "dev", wgInterface); err != nil {
@@ -235,7 +245,6 @@ dev-type tun
 topology subnet
 ifconfig %s 255.255.0.0
 ifconfig-pool 10.77.255.1 10.77.255.254 255.255.0.0
-route 10.77.0.0 255.255.0.0
 client-config-dir %s
 ccd-exclusive
 keepalive 10 60
@@ -256,6 +265,7 @@ auth SHA1
 cipher AES-256-CBC
 data-ciphers AES-256-CBC:AES-128-CBC
 management %s unix
+status-version 2
 status %s 5
 verb 3
 `, snapshot.OpenVPNPort, ovpnInterface, snapshot.HubIP,
@@ -326,7 +336,39 @@ func (a *Agent) openVPNStatus() map[string]any {
 	return status
 }
 
+// applyOpenVPN membungkus satu percobaan apply. Kegagalan sebelum
+// proses baru tercipta, misalnya CRL, konfigurasi, atau exec openvpn
+// gagal, tidak punya monitor proses, jadi di sini loop retry backoff
+// dijadwalkan. Kegagalan sesudah proses tercipta dimiliki monitor
+// proses itu sendiri.
 func (a *Agent) applyOpenVPN(ctx context.Context, snapshot Snapshot) error {
+	a.ovpnMu.Lock()
+	before := a.ovpn
+	a.ovpnMu.Unlock()
+	err := a.applyOpenVPNOnce(ctx, snapshot)
+	if err != nil {
+		a.ovpnMu.Lock()
+		after := a.ovpn
+		a.ovpnMu.Unlock()
+		if after == before {
+			a.scheduleOpenVPNRetry()
+		}
+	}
+	return err
+}
+
+func (a *Agent) applyOpenVPNOnce(ctx context.Context, snapshot Snapshot) error {
+	// Catat keinginan dan hash konfigurasi lebih dulu, sebelum CCD
+	// dan CRL ditulis. Kegagalan pada langkah awal itu tetap punya
+	// hash keinginan yang benar untuk loop retry, bukan hash lama
+	// yang membuat retry mengira konfigurasi sudah terpasang.
+	config := a.openVPNConfig(snapshot)
+	hash := openVPNConfigHash(config)
+	a.ovpnMu.Lock()
+	desired := snapshot
+	a.ovpnDesired = &desired
+	a.ovpnDesiredHash = hash
+	a.ovpnMu.Unlock()
 	ccdDir := a.path("ccd")
 	if err := os.MkdirAll(ccdDir, 0700); err != nil {
 		return err
@@ -352,7 +394,6 @@ func (a *Agent) applyOpenVPN(ctx context.Context, snapshot Snapshot) error {
 	if err := a.writeCRL(snapshot); err != nil {
 		return err
 	}
-	config := a.openVPNConfig(snapshot)
 	configPath := a.path("openvpn.conf")
 	if err := writeAtomic(configPath, []byte(config), 0600); err != nil {
 		return err
@@ -363,10 +404,7 @@ func (a *Agent) applyOpenVPN(ctx context.Context, snapshot Snapshot) error {
 	// tenant tidak perlu me-restart proses dan memutus semua tenant
 	// OpenVPN lain. Client lama yang dicabut dimatikan lewat
 	// killDisabledOpenVPNClients sesudah apply.
-	hash := openVPNConfigHash(config)
 	a.ovpnMu.Lock()
-	desired := snapshot
-	a.ovpnDesired = &desired
 	current := a.ovpn
 	a.ovpnMu.Unlock()
 	if current != nil && current.hash == hash && current.running() {
@@ -448,35 +486,275 @@ func (a *Agent) monitorOpenVPN(proc *openVPNProcess) {
 	proc.exitErr = err
 	intentional := proc.intentionalStop && !proc.failedStart
 	isCurrent := a.ovpn == proc
+	if time.Since(proc.startedAt) > time.Minute {
+		a.ovpnRestarts = 0
+	}
 	close(proc.done)
 	a.ovpnMu.Unlock()
 	if intentional || !isCurrent {
 		return
 	}
-	a.ovpnMu.Lock()
-	if time.Since(proc.startedAt) > time.Minute {
-		a.ovpnRestarts = 0
+	log.Printf("OpenVPN keluar tidak terduga: %v, restart dijadwalkan dengan backoff", err)
+	a.scheduleOpenVPNRetry()
+}
+
+// sleepRetry menunggu backoff. Mengembalikan true bila test meminta
+// loop berhenti lewat retryStop.
+func (a *Agent) sleepRetry(delay time.Duration) bool {
+	if a.retryStop == nil {
+		time.Sleep(delay)
+		return false
 	}
-	a.ovpnRestarts++
-	restarts := a.ovpnRestarts
-	a.ovpnMu.Unlock()
-	delay := openVPNRestartDelay(restarts)
-	log.Printf("OpenVPN keluar tidak terduga: %v, restart dalam %s (percobaan %d)", err, delay, restarts)
-	time.Sleep(delay)
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	select {
+	case <-a.retryStop:
+		return true
+	case <-time.After(delay):
+		return false
+	}
+}
+
+// scheduleOpenVPNRetry menjalankan satu loop retry backoff terus
+// menerus sampai OpenVPN keinginan terbaru benar benar berjalan
+// dengan hash konfigurasi keinginan. Restart yang gagal sebelum
+// proses mulai, misalnya exec gagal atau berkas state belum siap,
+// dicoba lagi, bukan berhenti pada kegagalan pertama. Snapshot yang
+// dipakai selalu keinginan terbaru, supaya revoke selama backoff
+// tidak hidup lagi.
+func (a *Agent) scheduleOpenVPNRetry() {
 	a.ovpnMu.Lock()
-	desired := a.ovpnDesired
-	current := a.ovpn
-	a.ovpnMu.Unlock()
-	if desired == nil || current != proc {
-		// Apply lain sudah memulai generasi baru selama backoff.
+	if a.ovpnRetryActive {
+		a.ovpnRetryPending = true
+		a.ovpnMu.Unlock()
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if err := a.applyOpenVPN(ctx, *desired); err != nil {
-		log.Printf("restart OpenVPN gagal: %v", err)
+	a.ovpnRetryActive = true
+	a.ovpnMu.Unlock()
+	go a.openVPNRetryLoop()
+}
+
+func (a *Agent) openVPNRetryLoop() {
+	for {
+		a.ovpnMu.Lock()
+		a.ovpnRestarts++
+		restarts := a.ovpnRestarts
+		a.ovpnMu.Unlock()
+		delay := openVPNRestartDelay(restarts)
+		log.Printf("restart OpenVPN dalam %s (percobaan %d)", delay, restarts)
+		if a.sleepRetry(delay) {
+			a.ovpnMu.Lock()
+			a.ovpnRetryActive = false
+			a.ovpnRetryPending = false
+			a.ovpnMu.Unlock()
+			return
+		}
+		a.mu.Lock()
+		a.ovpnMu.Lock()
+		desired := a.ovpnDesired
+		desiredHash := a.ovpnDesiredHash
+		current := a.ovpn
+		a.ovpnMu.Unlock()
+		if desired == nil || (current != nil && current.running() && current.hash == desiredHash) {
+			a.mu.Unlock()
+			a.ovpnMu.Lock()
+			if a.ovpnRetryPending {
+				a.ovpnRetryPending = false
+				a.ovpnMu.Unlock()
+				continue
+			}
+			a.ovpnRetryActive = false
+			a.ovpnMu.Unlock()
+			return
+		}
+		before := current
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		err := a.applyOpenVPNOnce(ctx, *desired)
+		cancel()
+		a.ovpnMu.Lock()
+		after := a.ovpn
+		a.ovpnMu.Unlock()
+		a.mu.Unlock()
+		if err == nil || (after != before && after != nil && after.running()) {
+			// Berhasil, atau proses baru berjalan dan monitornya
+			// yang memiliki restart berikutnya bila ia keluar.
+			a.ovpnMu.Lock()
+			if a.ovpnRetryPending {
+				a.ovpnRetryPending = false
+				a.ovpnMu.Unlock()
+				continue
+			}
+			a.ovpnRetryActive = false
+			a.ovpnMu.Unlock()
+			return
+		}
+		log.Printf("restart OpenVPN gagal sebelum proses sehat: %v, dicoba lagi dengan backoff", err)
+	}
+}
+
+func (a *Agent) wireGuardStatus() map[string]any {
+	a.wgMu.Lock()
+	defer a.wgMu.Unlock()
+	status := map[string]any{
+		"desired":   a.wgDesired,
+		"userspace": a.wgUserspace,
+		"running":   false,
+		"restarts":  a.wgRestarts,
+	}
+	if a.wg != nil {
+		status["running"] = a.wg.running()
+		if a.wg.cmd != nil && a.wg.cmd.Process != nil {
+			status["pid"] = a.wg.cmd.Process.Pid
+		}
+		status["started_at"] = a.wg.startedAt.UTC().Format(time.RFC3339)
+		if !a.wg.exitedAt.IsZero() {
+			status["last_exit_at"] = a.wg.exitedAt.UTC().Format(time.RFC3339)
+			if a.wg.exitErr != nil {
+				status["last_error"] = a.wg.exitErr.Error()
+			}
+		}
+	}
+	return status
+}
+
+func (a *Agent) startWireGuardGo(ctx context.Context) error {
+	cmd := exec.Command("wireguard-go", wgInterface)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		a.wgMu.Lock()
+		a.wgUserspace = true
+		a.wgMu.Unlock()
+		return err
+	}
+	proc := &openVPNProcess{
+		cmd:       cmd,
+		done:      make(chan struct{}),
+		startedAt: time.Now(),
+	}
+	a.wgMu.Lock()
+	a.wg = proc
+	a.wgUserspace = true
+	a.wgMu.Unlock()
+	go a.monitorWireGuardGo(proc)
+	for i := 0; i < 50; i++ {
+		if !proc.running() {
+			<-proc.done
+			return fmt.Errorf("wireguard-go keluar saat start: %v", proc.exitErr)
+		}
+		if commandOK(ctx, "ip", "link", "show", wgInterface) {
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	a.stopWireGuardGo(proc, true)
+	return fmt.Errorf("interface wireguard-go tidak muncul")
+}
+
+func (a *Agent) stopWireGuardGo(proc *openVPNProcess, failedStart bool) {
+	a.wgMu.Lock()
+	proc.intentionalStop = true
+	proc.failedStart = failedStart
+	a.wgMu.Unlock()
+	if proc.cmd == nil || proc.cmd.Process == nil {
+		return
+	}
+	_ = proc.cmd.Process.Signal(os.Interrupt)
+	select {
+	case <-proc.done:
+	case <-time.After(5 * time.Second):
+		_ = proc.cmd.Process.Kill()
+		<-proc.done
+	}
+}
+
+func (a *Agent) monitorWireGuardGo(proc *openVPNProcess) {
+	err := proc.cmd.Wait()
+	a.wgMu.Lock()
+	proc.exitedAt = time.Now()
+	proc.exitErr = err
+	intentional := proc.intentionalStop && !proc.failedStart
+	isCurrent := a.wg == proc
+	if time.Since(proc.startedAt) > time.Minute {
+		a.wgRestarts = 0
+	}
+	close(proc.done)
+	a.wgMu.Unlock()
+	if intentional || !isCurrent {
+		return
+	}
+	log.Printf("wireguard-go keluar tidak terduga: %v, restart dijadwalkan dengan backoff", err)
+	a.scheduleWireGuardRetry()
+}
+
+// scheduleWireGuardRetry mengulang apply snapshot keinginan terbaru
+// dengan backoff terus menerus sampai wireguard-go berjalan lagi.
+// Apply penuh dipakai karena interface baru kehilangan alamat,
+// konfigurasi peer, dan route interface lama.
+func (a *Agent) scheduleWireGuardRetry() {
+	a.wgMu.Lock()
+	if a.wgRetryActive {
+		a.wgRetryPending = true
+		a.wgMu.Unlock()
+		return
+	}
+	a.wgRetryActive = true
+	a.wgMu.Unlock()
+	go a.wireGuardRetryLoop()
+}
+
+func (a *Agent) wireGuardRetryLoop() {
+	for {
+		a.wgMu.Lock()
+		a.wgRestarts++
+		restarts := a.wgRestarts
+		a.wgMu.Unlock()
+		delay := openVPNRestartDelay(restarts)
+		log.Printf("restart wireguard-go dalam %s (percobaan %d)", delay, restarts)
+		if a.sleepRetry(delay) {
+			a.wgMu.Lock()
+			a.wgRetryActive = false
+			a.wgRetryPending = false
+			a.wgMu.Unlock()
+			return
+		}
+		a.mu.Lock()
+		a.wgMu.Lock()
+		desired := a.wgDesired
+		userspace := a.wgUserspace
+		current := a.wg
+		a.wgMu.Unlock()
+		a.ovpnMu.Lock()
+		snapshot := a.ovpnDesired
+		a.ovpnMu.Unlock()
+		if !desired || !userspace || snapshot == nil || (current != nil && current.running()) {
+			a.mu.Unlock()
+			a.wgMu.Lock()
+			if a.wgRetryPending {
+				a.wgRetryPending = false
+				a.wgMu.Unlock()
+				continue
+			}
+			a.wgRetryActive = false
+			a.wgMu.Unlock()
+			return
+		}
+		before := current
+		err := a.applySnapshotInternal(*snapshot)
+		a.wgMu.Lock()
+		after := a.wg
+		a.wgMu.Unlock()
+		a.mu.Unlock()
+		if err == nil || (after != before && after != nil && after.running()) {
+			a.wgMu.Lock()
+			if a.wgRetryPending {
+				a.wgRetryPending = false
+				a.wgMu.Unlock()
+				continue
+			}
+			a.wgRetryActive = false
+			a.wgMu.Unlock()
+			return
+		}
+		log.Printf("restart wireguard-go gagal: %v, dicoba lagi dengan backoff", err)
 	}
 }
 

@@ -89,9 +89,22 @@ production ditolak sebelum container disentuh. Staging memakai
 
 1. Tag image per commit, bentuk `versi-commit`, dan commit dicatat sebagai
    label image serta environment aplikasi. Image lama tidak tertimpa.
-2. Image yang sedang berjalan dicatat ke `deploy-state/previous.env`,
-   hasil deploy ke `deploy-state/current.env`, lengkap tag, ID image atau
-   digest lokal, commit, dan path backup sebelum deploy.
+   Folder production bukan git, jadi deploy production wajib bukti
+   commit eksplisit `MIKHMON_GIT_COMMIT` hex 7 sampai 40 atau berkas
+   `.git-commit` di folder deploy. Tanpa bukti itu deploy gagal
+   tertutup, commit tidak tercatat tidak lolos lagi. Commit ditulis
+   ke deploy-state, manifest deploy, dan manifest backup aplikasi.
+2. Image aplikasi dan agent yang sedang berjalan dicatat ke
+   `deploy-state/previous.env`, hasil deploy ke
+   `deploy-state/current.env` dan `deploy-state/manifest.env`,
+   lengkap tag, ID image, commit, dan path backup sebelum deploy.
+   Sebelum build, image agent lama ditag ulang ke tag sebelumnya,
+   misalnya `mikhmon-vpn-agent:production-720bb82`, dan keberadaan
+   image rollback aplikasi serta agent dibuktikan. Rollback tidak
+   lengkap membuat deploy gagal tertutup. Render compose production
+   juga diperiksa per service: worker dan agent masing masing
+   `network_mode: service:mikhmon`, image app worker agent satu tag
+   deploy, dan agent hanya loopback.
 3. Backup sebelum deploy gagal tertutup. Container ada tetapi tidak
    berjalan berarti deploy ditolak, kecuali
    `MIKHMON_DEPLOY_ALLOW_NO_BACKUP=1` untuk pemasangan pertama yang benar
@@ -108,7 +121,9 @@ Rollback manual:
     ./scripts/rollback.sh 0.13.0-abcdef123456
 
 Rollback manual juga backup keadaan sekarang lebih dulu dan menolak bila
-image tujuan tidak ada di host. Database tidak direstore otomatis. Bila
+image aplikasi atau agent tujuan tidak ada di host, atau idnya tidak
+sama dengan catatan previous.env. Keadaan sekarang ditag lengkap
+termasuk agentnya sebelum rollback, supaya rollback bisa dibalik. Database tidak direstore otomatis. Bila
 data tidak kompatibel dengan image lama, restore backup sebelum deploy ke
 storage baru mengikuti runbook produksi, jangan menimpa storage aktif.
 Image lama jangan dihapus sebelum masa rollback yang disepakati lewat.
@@ -118,11 +133,17 @@ Image lama jangan dihapus sebelum masa rollback yang disepakati lewat.
     ./scripts/backup_host.sh harian
     ./scripts/backup_offsite.sh --dry-run folder-bundle
 
-backup_host.sh membuat bundle lengkap, bukan hanya database: backup
-aplikasi dari backup.php, state agent VPN tanpa socket, host/.env
-termasuk MIKHMON_APP_KEY, override compose production, deploy-state,
-dan unit systemd proxy serta firewall. Bundle punya
+backup_host.sh membuat bundle lengkap schema 2, bukan hanya database:
+backup aplikasi dari backup.php, state agent VPN tanpa socket
+termasuk hub.key, CA, sertifikat dan kunci server OpenVPN, auth.json,
+dan material tenant, host/.env termasuk MIKHMON_APP_KEY,
+host/monitor.env, kunci SSH backup, kunci publik GPG, override
+compose production, deploy-state, unit systemd backup monitor alert
+proxy serta firewall, dan config proxy serta firewall host yang ada.
+Manifest bundle mencatat image aplikasi, worker, dan agent yang benar
+benar berjalan dari container, bukan tag di .env. Bundle punya
 bundle-manifest.txt, SHA256SUMS seluruh berkas, dan COMPLETE.
+Production gagal tertutup bila perlengkapan host itu belum ada.
 Manifest aplikasi mencatat sidik jari MIKHMON_APP_KEY, bukan kuncinya,
 sehingga restore bisa membuktikan .env pasangan database bundle.
 
@@ -138,7 +159,10 @@ Arsip terenkripsi dikirim rsync ke Vandiza Lab 43.157.197.81 folder
 sehingga kunci itu tidak memberi shell dan tidak bisa membaca atau
 menghapus backup lama. Salinan terenkripsi lokal dipertahankan 7 di
 backups-offsite mode 600, penanda .last-offsite-success dibaca
-monitoring. Plaintext bundle hanya di folder sementara mode 700 dan
+monitoring. Sesudah rsync, checksum arsip di tujuan diverifikasi
+lewat dry-run rsync --checksum tanpa shell rrsync, dan penanda sukses
+hanya ditulis bila tujuan terbukti sama. Plaintext bundle hanya di
+folder sementara mode 700 dan
 dihapus sesudah enkripsi, tidak ada folder backups plaintext di host.
 Konfigurasi host di /etc/mikhmon/monitor.env mode 600, contoh di
 deploy/monitoring/alert.env.example. Tanpa tujuan atau enkripsi yang
@@ -153,7 +177,10 @@ Dekripsi dan drill di mesin pemulihan, bukan di server-02:
 
 Restore bundle memverifikasi checksum seluruh berkas, backup aplikasi
 di dalamnya, keberadaan MIKHMON_APP_KEY dan pasangan sidik jarinya,
-serta hub.key dan desired.json state VPN. Storage aplikasi dan folder
+state VPN lengkap termasuk CA, kunci server, dan material tiap peer
+aktif, serta perlengkapan host bundle schema 2. Tujuan host
+divalidasi sebelum storage direstore, supaya pemulihan tidak
+setengah jadi. Storage aplikasi dan folder
 host hasil restore wajib folder baru, berkas host dan kunci mode 600,
 antrean ditahan secara bawaan. State agent hanya dipasang di host
 pemulihan terisolasi, hub hasil restore tidak boleh menyala bersamaan
@@ -183,18 +210,25 @@ sampai sukses dan arsip tiba di Lab dengan checksum cocok.
 
 Checker host memeriksa healthz, readyz, container mikhmon worker dan
 vpn-agent beserta restart, heartbeat worker, disk, umur backup lokal
-dan backup luar server, antrean termasuk email dan sinkronisasi gagal,
-status tahan antrean, sisa sertifikat TLS, dan keberadaan kanal alert.
+dan backup luar server, keadaan gagal mikhmon-backup.service, antrean
+termasuk email dan sinkronisasi gagal, status tahan antrean, sisa
+sertifikat TLS, dan keberadaan kanal alert. Kanal alert atau tujuan
+backup luar server yang belum terkonfigurasi adalah CRIT, bukan WARN.
 Hasil RESULT=OK, WARN, atau CRIT dengan kode keluar 0, 1, 2.
+Kegagalan mikhmon-backup.service memicu alert segera lewat
+OnFailure ke mikhmon-backup-alert.service, tanpa menunggu checker.
 
-alert_notify.sh bawaan mengirim nyata, bukan dry-run, hanya untuk
-CRIT, dengan penahan pengulangan CRIT yang sama 30 menit. Kanal
+alert_notify.sh bawaan mengirim nyata, bukan dry-run, untuk WARN dan
+CRIT, dengan penahan pengulangan gangguan yang sama 30 menit. Hash
+dedupe stabil membuang angka volatil seperti persen disk dan umur
+jam. Unit monitor tidak gagal bila alert WARN atau CRIT terkirim
+atau tertahan dedupe, unit hanya gagal bila alert tidak terkirim. Kanal
 production adalah email lewat SMTP Resend aplikasi
 mikhmon@vandiza.com ke MIKHMON_ADMIN_EMAIL, dibaca dari .env aplikasi
 tanpa mencetak secret dan tanpa kata sandi di argumen proses. Telegram
 menang atas email bila MIKHMON_ALERT_TELEGRAM_BOT_TOKEN dan
 MIKHMON_ALERT_TELEGRAM_CHAT_ID diisi Bagus di /etc/mikhmon/monitor.env,
-webhook adalah pilihan ketiga. CRIT tanpa kanal keluar nonzero.
+webhook adalah pilihan ketiga. Alert tanpa kanal keluar nonzero.
 Alert uji 1 Januari 2027 terbukti masuk Gmail admin.
 
 Checker ini belum mencakup galat 5xx melonjak, percobaan masuk gagal,

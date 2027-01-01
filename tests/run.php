@@ -453,9 +453,11 @@ check('script firewall VPN memakai address-list bukan src-address daftar koma',
     str_contains($scriptA, 'src-address-list="vandiza-mikhmon-api"')
     && str_contains($scriptA, 'list="vandiza-mikhmon-api" address="10.77.0.3"')
     && !str_contains($scriptA, 'src-address="10.77.0.2,'));
-check('script VPN memastikan service api dan winbox pada port tenant',
+check('script VPN memastikan service api port tenant dan winbox tanpa menimpa port kustom',
     str_contains($scriptA, 'set [find name="api"] port=1011 disabled=no')
-    && str_contains($scriptA, 'set [find name="winbox"] port=8291 disabled=no'));
+    && str_contains($scriptA, 'set [find name="winbox"] disabled=no')
+    && !str_contains($scriptA, 'set [find name="winbox"] port=')
+    && str_contains($scriptA, 'dst-port=$winboxPort'));
 check('script VPN memaksa urutan firewall accept di atas drop',
     strpos($scriptA, 'move [find comment="Vandiza Mikhmon Drop"] destination=0')
         < strpos($scriptA, 'move [find comment="Vandiza Mikhmon API"] destination=0')
@@ -1613,5 +1615,62 @@ $accVpnExpired['sub_until'] = date('Y-m-d', strtotime('-1 day'));
 check('tenant kedaluwarsa tidak bisa mengambil script router atau konfigurasi owner',
     vpn_router_script($accVpnExpired) === ''
     && vpn_owner_config($accVpnExpired) === '');
+// Regresi sisa audit ulang: MIKHMON_ENV fail closed, deadline
+// RouterOS keseluruhan, dan order gateway satu transaksi.
+putenv('MIKHMON_ENV= Production ');
+check('MIKHMON_ENV dinormalisasi trim dan huruf kecil',
+    app_env() === 'production');
+putenv('MIKHMON_ENV=STAGING ');
+check('MIKHMON_ENV staging eksplisit tetap staging',
+    app_env() === 'staging');
+putenv('MIKHMON_ENV=prodution');
+check('MIKHMON_ENV salah ketik diperlakukan production',
+    app_env() === 'production');
+putenv('MIKHMON_ENV=');
+check('MIKHMON_ENV kosong diperlakukan production',
+    app_env() === 'production');
+putenv('MIKHMON_ENV= testing ');
+check('MIKHMON_ENV testing lokal tetap jalan', app_env() === 'testing');
+putenv('MIKHMON_ENV=testing');
+
+$routerDeadline = new RouterOsClient('router.example.test', 8728, 'api', 'secret-uji');
+$deadlineProp = new ReflectionProperty(RouterOsClient::class, 'deadline');
+$deadlineProp->setAccessible(true);
+$deadlineLampau = microtime(true) - 1;
+$deadlineProp->setValue($routerDeadline, $deadlineLampau);
+$deadlineDitolak = false;
+try {
+    $routerDeadline->talk(['/system/identity/print']);
+} catch (Throwable $ex) {
+    $deadlineDitolak = str_contains($ex->getMessage(), 'batas waktu total');
+}
+check('deadline RouterOS keseluruhan tidak di-reset talk berikutnya',
+    $deadlineDitolak
+    && $deadlineProp->getValue($routerDeadline) === $deadlineLampau);
+
+putenv('MIKHMON_PAYMENT_PROVIDER=tripay');
+$gatewayTenantId = buat_tenant($db, 'gateway-limit@test.local',
+    date('Y-m-d', strtotime('+30 days')));
+$accGateway = account_by_id_auth($gatewayTenantId);
+$gatewayOrders = [];
+foreach ([1, 3, 6, 12] as $bulanGateway) {
+    $gatewayOrders[] = create_payment_order($accGateway, 'standar', $bulanGateway);
+}
+$gatewayKelima = create_payment_order($accGateway, 'plus', 1);
+$gatewaySamaLagi = create_payment_order($accGateway, 'standar', 1);
+// Tanpa kredensial gateway di test lokal, order gateway jatuh ke
+// fallback QRIS statis. Yang dibuktikan di sini jalur gateway tetap
+// menghormati batas empat order terbuka dan order sama dipakai ulang,
+// pemeriksaan otoritatifnya berada di BEGIN IMMEDIATE yang sama
+// dengan jalur manual.
+check('order gateway dibatasi empat dan order sama dipakai ulang',
+    count(array_filter($gatewayOrders, fn($o) => empty($o['error'])
+        && !empty($o['gateway_error'])))
+        === payment_max_open_orders_per_account()
+    && !empty($gatewayKelima['error'])
+    && ($gatewayKelima['provider'] ?? '') === 'tripay'
+    && $gatewaySamaLagi['reference'] === $gatewayOrders[0]['reference']);
+putenv('MIKHMON_PAYMENT_PROVIDER=manual');
+
 echo "\nHasil: $pass lulus, $fail gagal\n";
 exit($fail === 0 ? 0 : 1);

@@ -207,26 +207,31 @@ function create_payment_order(array $account, string $plan, int $months = 1): ar
     $uniqueCode = null;
     $amount = $baseAmount;
 
-    if ($provider === 'manual_qris_shopeepay') {
-        // Alokasi kode dan insert order dalam satu transaksi tulis agar dua
-        // order bersamaan tidak mendapat kode yang sama.
-        $db->exec('BEGIN IMMEDIATE');
-        try {
-            $existing = $findOpen();
-            if ($existing) {
-                $db->exec('COMMIT');
-                return $existing;
-            }
-            if (payment_open_order_count($db, (int)$account['id'])
-                >= payment_max_open_orders_per_account()) {
-                $db->exec('ROLLBACK');
-                audit((int)$account['id'], 'payment_order_limit',
-                    $plan . ' ' . $months . ' bulan');
-                return ['error' => 'Anda masih punya order pembayaran terbuka. '
-                    . 'Selesaikan atau tunggu order itu kedaluwarsa sebelum membuat order baru.',
-                    'reference' => '', 'amount' => $baseAmount, 'base_amount' => $baseAmount,
-                    'unique_code' => null, 'status' => 'pending', 'provider' => $provider];
-            }
+    // Manual dan gateway memakai transaksi tulis yang sama. Pemeriksaan
+    // order terbuka yang sama dan batas order terbuka per akun diulang
+    // di dalam BEGIN IMMEDIATE, pemeriksaan sebelum transaksi hanya
+    // jalan cepat. Tanpa ini dua permintaan gateway bersamaan bisa
+    // sama sama lolos pemeriksaan awal lalu membuat order ganda atau
+    // melewati batas. Alokasi kode unik manual juga di transaksi ini
+    // agar dua order bersamaan tidak mendapat kode yang sama.
+    $db->exec('BEGIN IMMEDIATE');
+    try {
+        $existing = $findOpen();
+        if ($existing) {
+            $db->exec('COMMIT');
+            return $existing;
+        }
+        if (payment_open_order_count($db, (int)$account['id'])
+            >= payment_max_open_orders_per_account()) {
+            $db->exec('ROLLBACK');
+            audit((int)$account['id'], 'payment_order_limit',
+                $plan . ' ' . $months . ' bulan');
+            return ['error' => 'Anda masih punya order pembayaran terbuka. '
+                . 'Selesaikan atau tunggu order itu kedaluwarsa sebelum membuat order baru.',
+                'reference' => '', 'amount' => $baseAmount, 'base_amount' => $baseAmount,
+                'unique_code' => null, 'status' => 'pending', 'provider' => $provider];
+        }
+        if ($provider === 'manual_qris_shopeepay') {
             $used = qris_used_unique_codes($db, $baseAmount);
             $free = [];
             for ($code = 1; $code <= 999; $code++) {
@@ -241,20 +246,15 @@ function create_payment_order(array $account, string $plan, int $months = 1): ar
             }
             $uniqueCode = $free[random_int(0, count($free) - 1)];
             $amount = $baseAmount + $uniqueCode;
-            $db->prepare("INSERT INTO payment_orders(account_id,reference,plan,amount,base_amount,unique_code,months,provider,status,expires_at,created_at,updated_at)
-                VALUES(?,?,?,?,?,?,?,?,'pending',?,?,?)")
-                ->execute([(int)$account['id'], $reference, $plan, $amount, $baseAmount, $uniqueCode,
-                    $months, $provider, $expiresAt, $now, $now]);
-            $db->exec('COMMIT');
-        } catch (Throwable $ex) {
-            try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
-            throw $ex;
         }
-    } else {
         $db->prepare("INSERT INTO payment_orders(account_id,reference,plan,amount,base_amount,unique_code,months,provider,status,expires_at,created_at,updated_at)
-            VALUES(?,?,?,?,?,NULL,?,?,'pending',?,?,?)")
-            ->execute([(int)$account['id'], $reference, $plan, $amount, $baseAmount,
+            VALUES(?,?,?,?,?,?,?,?,'pending',?,?,?)")
+            ->execute([(int)$account['id'], $reference, $plan, $amount, $baseAmount, $uniqueCode,
                 $months, $provider, $expiresAt, $now, $now]);
+        $db->exec('COMMIT');
+    } catch (Throwable $ex) {
+        try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
+        throw $ex;
     }
     $order = payment_order_by_reference($reference);
 
@@ -557,21 +557,28 @@ function payment_provider_label(string $provider): string {
  */
 function expire_payment_orders(): int {
     $db = central_db();
-    $st = $db->prepare("SELECT * FROM payment_orders WHERE
-        (status='pending' AND (proof_file IS NULL OR proof_file='')
+    // Syarat kedaluwarsa yang sama dipakai SELECT dan UPDATE. UPDATE
+    // penutup wajib mengulanginya di WHERE, bukan hanya memeriksa
+    // status terbuka: bukti yang diunggah, status yang berubah, atau
+    // expires_at yang bergeser di antara SELECT dan UPDATE membuat
+    // order tidak lagi memenuhi syarat dan tidak boleh ikut tertutup.
+    $expiryCondition = "((status='pending' AND (proof_file IS NULL OR proof_file='')
             AND expires_at IS NOT NULL AND expires_at<?)
         OR (status IN ('awaiting_verification','manual_review')
             AND ((expires_at IS NOT NULL AND expires_at<?)
-                OR (expires_at IS NULL AND created_at<?)))");
+                OR (expires_at IS NULL AND created_at<?))))";
+    $nowCutoff = date('c');
     $graceCutoff = date('c', time() - payment_review_grace_days() * 86400);
-    $st->execute([date('c'), $graceCutoff, $graceCutoff]);
+    $st = $db->prepare("SELECT * FROM payment_orders WHERE $expiryCondition");
+    $st->execute([$nowCutoff, $graceCutoff, $graceCutoff]);
     $rows = $st->fetchAll();
     $closed = 0;
     foreach ($rows as $order) {
         $now = date('c');
         $st = $db->prepare("UPDATE payment_orders SET status='expired', closed_at=?, updated_at=?
-            WHERE id=? AND status IN ('pending','awaiting_verification','manual_review')");
-        $st->execute([$now, $now, (int)$order['id']]);
+            WHERE id=? AND $expiryCondition");
+        $st->execute([$now, $now, (int)$order['id'],
+            $nowCutoff, $graceCutoff, $graceCutoff]);
         if ($st->rowCount() > 0) {
             $closed++;
             audit((int)$order['account_id'], 'payment_expired', (string)$order['reference']

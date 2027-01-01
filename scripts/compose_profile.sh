@@ -116,6 +116,23 @@ mikhmon_resolve_compose() {
 # Dipanggil deploy dan rollback sesudah config dirender, sebelum
 # build atau up. Menolak render yang masih berbau staging atau yang
 # override servernya tidak memuat alamat tetap production.
+# Ambil blok satu service dari render compose. Service berada pada
+# indentasi dua spasi di bawah services, kunci service pada empat.
+mikhmon_service_block() {
+  printf %s "$1" | awk -v svc="$2" '
+    /^services:/ { in_services=1; next }
+    in_services && /^[^ ]/ { in_services=0 }
+    in_services && $0 ~ "^  " svc ":$" { in_svc=1; next }
+    in_svc && /^  [^ ]/ { in_svc=0 }
+    in_svc { print }
+  '
+}
+
+mikhmon_block_has() {
+  # $1 blok, $2 baris persis tanpa indentasi awal.
+  printf %s "$1" | sed 's/^ *//' | grep -qxF "$2"
+}
+
 mikhmon_check_production_topology() {
   if [ "$MIKHMON_DEPLOY_PROFILE_RESOLVED" != "production-vpn" ]; then
     return 0
@@ -124,7 +141,7 @@ mikhmon_check_production_topology() {
     mikhmon_compose_fail "docker compose config profil production-vpn gagal dirender."
     return 1
   }
-  for needle in "network_mode: service:mikhmon" "172.30.77.10" "51820" "1195" "mikhmon-production_vpn_state"; do
+  for needle in "172.30.77.10" "51820" "1195" "mikhmon-production_vpn_state"; do
     case "$rendered" in
       *"$needle"*) ;;
       *)
@@ -133,17 +150,72 @@ mikhmon_check_production_topology() {
         ;;
     esac
   done
-  ns_count=$(printf %s "$rendered" | grep -c "network_mode: service:mikhmon" || true)
-  if [ "$ns_count" -lt 2 ]; then
-    mikhmon_compose_fail "render compose production-vpn wajib agent dan worker satu namespace app, ditemukan $ns_count. Deploy dihentikan."
-    return 1
-  fi
   case "$rendered" in
     *"network_mode: service:vpn-agent"*)
       mikhmon_compose_fail "render compose masih memakai namespace agent khas staging. Deploy dihentikan."
       return 1
       ;;
   esac
+
+  app_block="$(mikhmon_service_block "$rendered" mikhmon)"
+  worker_block="$(mikhmon_service_block "$rendered" worker)"
+  agent_block="$(mikhmon_service_block "$rendered" vpn-agent)"
+  if [ -z "$app_block" ] || [ -z "$worker_block" ] || [ -z "$agent_block" ]; then
+    mikhmon_compose_fail "render compose production-vpn wajib memuat service mikhmon, worker, dan vpn-agent. Deploy dihentikan."
+    return 1
+  fi
+  # Worker dan agent masing masing wajib satu namespace app, bukan
+  # sekadar jumlah network_mode di seluruh render yang bisa dipenuhi
+  # service lain.
+  if ! mikhmon_block_has "$worker_block" "network_mode: service:mikhmon"; then
+    mikhmon_compose_fail "worker production-vpn wajib network_mode service:mikhmon agar route VPN dan retry sinkronisasi jalan. Deploy dihentikan."
+    return 1
+  fi
+  if ! mikhmon_block_has "$agent_block" "network_mode: service:mikhmon"; then
+    mikhmon_compose_fail "vpn-agent production-vpn wajib network_mode service:mikhmon. Deploy dihentikan."
+    return 1
+  fi
+  # Image app, worker, dan agent wajib satu tag deploy yang sama,
+  # supaya rollback satu tag memulihkan ketiganya dan worker atau
+  # agent tidak tertinggal versi lama.
+  deploy_tag="${MIKHMON_IMAGE_TAG:-}"
+  if [ -z "$deploy_tag" ]; then
+    deploy_tag="$(printf %s "$app_block" | sed -n 's/^ *image: mikhmon-vandiza://p' | head -n 1)"
+  fi
+  if [ -z "$deploy_tag" ]; then
+    mikhmon_compose_fail "tag image deploy tidak terbaca dari render compose. Deploy dihentikan."
+    return 1
+  fi
+  if ! mikhmon_block_has "$app_block" "image: mikhmon-vandiza:$deploy_tag"; then
+    mikhmon_compose_fail "image mikhmon wajib mikhmon-vandiza:$deploy_tag sesuai tag deploy. Deploy dihentikan."
+    return 1
+  fi
+  if ! mikhmon_block_has "$worker_block" "image: mikhmon-vandiza:$deploy_tag"; then
+    mikhmon_compose_fail "image worker wajib mikhmon-vandiza:$deploy_tag sama dengan tag deploy. Deploy dihentikan."
+    return 1
+  fi
+  if ! mikhmon_block_has "$agent_block" "image: mikhmon-vpn-agent:$deploy_tag"; then
+    mikhmon_compose_fail "image vpn-agent wajib mikhmon-vpn-agent:$deploy_tag sama dengan tag deploy agar rollback agent nyata. Deploy dihentikan."
+    return 1
+  fi
+  # Agent hanya loopback di namespace app, dan app serta worker
+  # memanggilnya lewat loopback itu.
+  if ! mikhmon_block_has "$agent_block" "VPN_AGENT_LISTEN: 127.0.0.1:8797"; then
+    mikhmon_compose_fail "vpn-agent wajib VPN_AGENT_LISTEN 127.0.0.1:8797 loopback saja. Deploy dihentikan."
+    return 1
+  fi
+  if ! mikhmon_block_has "$agent_block" "VPN_AGENT_ALLOW_CIDR: 127.0.0.1/32"; then
+    mikhmon_compose_fail "vpn-agent wajib VPN_AGENT_ALLOW_CIDR 127.0.0.1/32 loopback saja. Deploy dihentikan."
+    return 1
+  fi
+  if ! mikhmon_block_has "$app_block" "MIKHMON_VPN_AGENT_URL: http://127.0.0.1:8797"; then
+    mikhmon_compose_fail "mikhmon wajib MIKHMON_VPN_AGENT_URL http://127.0.0.1:8797 loopback. Deploy dihentikan."
+    return 1
+  fi
+  if ! mikhmon_block_has "$worker_block" "MIKHMON_VPN_AGENT_URL: http://127.0.0.1:8797"; then
+    mikhmon_compose_fail "worker wajib MIKHMON_VPN_AGENT_URL http://127.0.0.1:8797 loopback. Deploy dihentikan."
+    return 1
+  fi
 }
 
 if [ "${MIKHMON_COMPOSE_PROFILE_PRINT:-0}" = "1" ]; then
