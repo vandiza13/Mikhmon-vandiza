@@ -10,7 +10,7 @@ services:
       context: .
       args:
         GIT_COMMIT: ${MIKHMON_GIT_COMMIT:-tidak-tercatat}
-    image: mikhmon-vandiza:${MIKHMON_IMAGE_TAG:-0.14.1}
+    image: mikhmon-vandiza:${MIKHMON_IMAGE_TAG:-0.14.2}
     restart: unless-stopped
     logging: *default-logging
     ports:
@@ -19,7 +19,7 @@ services:
       MIKHMON_ENV: ${MIKHMON_ENV:-production}
       MIKHMON_BASE_URL: ${MIKHMON_BASE_URL:-https://mikhmon.vandiza.com}
       MIKHMON_GIT_COMMIT: ${MIKHMON_GIT_COMMIT:-tidak-tercatat}
-      MIKHMON_IMAGE_TAG: ${MIKHMON_IMAGE_TAG:-0.14.1}
+      MIKHMON_IMAGE_TAG: ${MIKHMON_IMAGE_TAG:-0.14.2}
       MIKHMON_QUEUE_HOLD: ${MIKHMON_QUEUE_HOLD:-0}
       MIKHMON_BACKUP_RETENTION_DAYS: ${MIKHMON_BACKUP_RETENTION_DAYS:-14}
       MIKHMON_BACKUP_KEEP_MIN: ${MIKHMON_BACKUP_KEEP_MIN:-3}
@@ -79,7 +79,7 @@ services:
       context: .
       args:
         GIT_COMMIT: ${MIKHMON_GIT_COMMIT:-tidak-tercatat}
-    image: mikhmon-vandiza:${MIKHMON_IMAGE_TAG:-0.14.1}
+    image: mikhmon-vandiza:${MIKHMON_IMAGE_TAG:-0.14.2}
     restart: unless-stopped
     logging: *default-logging
     command: ["php", "/var/www/html/scripts/worker.php"]
@@ -87,7 +87,7 @@ services:
       MIKHMON_ENV: ${MIKHMON_ENV:-production}
       MIKHMON_BASE_URL: ${MIKHMON_BASE_URL:-https://mikhmon.vandiza.com}
       MIKHMON_GIT_COMMIT: ${MIKHMON_GIT_COMMIT:-tidak-tercatat}
-      MIKHMON_IMAGE_TAG: ${MIKHMON_IMAGE_TAG:-0.14.1}
+      MIKHMON_IMAGE_TAG: ${MIKHMON_IMAGE_TAG:-0.14.2}
       MIKHMON_QUEUE_HOLD: ${MIKHMON_QUEUE_HOLD:-0}
       MIKHMON_BACKUP_RETENTION_DAYS: ${MIKHMON_BACKUP_RETENTION_DAYS:-14}
       MIKHMON_BACKUP_KEEP_MIN: ${MIKHMON_BACKUP_KEEP_MIN:-3}

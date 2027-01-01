@@ -636,10 +636,12 @@ input[type="checkbox"]:checked{transform:scale(1.12)}
 }
 
 
-/* Zona bahaya hapus router v0.14.1. Terlihat penuh di ponsel tanpa
+/* Zona bahaya hapus router v0.14.2. Terlihat penuh di ponsel tanpa
    menggeser tabel daftar router ke kanan. */
-.danger-zone{margin-top:22px;padding:18px;border:1px solid color-mix(in srgb,var(--bad) 48%,var(--border));border-radius:14px;background:color-mix(in srgb,var(--bad) 7%,var(--card));scroll-margin-top:88px}
-.danger-zone h3{margin:0 0 8px;color:var(--bad)}
+.danger-zone{padding:18px;border:1px solid color-mix(in srgb,var(--bad) 48%,var(--border));border-radius:14px;background:color-mix(in srgb,var(--bad) 7%,var(--card));scroll-margin-top:88px}
+.danger-zone h2{margin:0 0 4px;color:var(--bad)}
+.danger-zone h3{margin:0 0 8px;overflow-wrap:anywhere}
+.danger-zone input[name="confirm_name"]{font-size:16px}
 .danger-zone p{margin:0 0 10px;color:var(--muted);line-height:1.55}
 .danger-zone form{display:grid;gap:14px;margin-top:14px}
 .danger-zone .btn{justify-self:start}

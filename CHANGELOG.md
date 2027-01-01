@@ -2,7 +2,7 @@
 
 ## Belum rilis
 
-- Perbaikan VPN Remote v0.14.1. Peer router, owner, dan god yang
+- Perbaikan VPN Remote v0.14.2. Peer router, owner, dan god yang
   sudah dicabut bisa dibuat ulang tanpa menabrak generation lama.
   Generation direservasi atomik dari semua status termasuk revoked,
   satu reservasi pending per akun dan jenis peer, reservasi gagal

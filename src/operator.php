@@ -1528,29 +1528,55 @@ function op_page_router(array $acc, PDO $db): void {
             $router = $st->fetch();
             if (!$router) { flash('Router tidak ditemukan.', 'err'); redirect('/app/router'); }
             if ($action === 'hapus') {
+                if (!hash_equals((string)$router['name'],
+                        trim((string)($_POST['confirm_name'] ?? '')))) {
+                    flash('Nama router yang diketik tidak sama persis. Router belum dihapus.', 'err');
+                    redirect('/app/router');
+                }
                 $revokeVpn = ($_POST['revoke_vpn'] ?? '') === '1';
+                $vpnPending = false;
                 if ($revokeVpn) {
+                    // Jalur hapus router tidak boleh menjadi jalan
+                    // pintas melewati batas cabut VPN pada menu VPN
+                    // Remote.
+                    if (!expensive_rate_allow('vpn-cabut', (int)$acc['id'], 10, 3600, 30, 3600)) {
+                        flash('Router belum dihapus. Aksi cabut VPN sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
+                        redirect('/app/router');
+                    }
                     try {
-                        // Cabut VPN lebih dulu. Bila agent belum
-                        // mengonfirmasi, router tidak dihapus supaya
-                        // operator tidak mengira akses VPN sudah mati
-                        // padahal peer lama masih hidup.
                         vpn_revoke($acc, 'router');
                         vpn_revoke($acc, 'owner');
                     } catch (Throwable $ex) {
                         error_log('hapus router cabut vpn: ' . $ex->getMessage());
-                        flash('Router belum dihapus. VPN belum bisa dicabut: '
-                            . vpn_friendly_error_message($ex), 'err');
-                        redirect('/app/router');
+                        $allocation = vpn_allocation((int)$acc['id']);
+                        $revokedInSystem = vpn_peer((int)$acc['id'], 'router') === null
+                            && vpn_peer((int)$acc['id'], 'owner') === null
+                            && (!$allocation || $allocation['status'] === 'revoked');
+                        if (!$revokedInSystem) {
+                            flash('Router belum dihapus. VPN belum bisa dicabut: '
+                                . vpn_friendly_error_message($ex), 'err');
+                            redirect('/app/router');
+                        }
+                        // Peer sudah revoked di database dan job
+                        // rekonsiliasi menunggu agent. Hapus router
+                        // boleh lanjut, tetapi jangan klaim sesi hub
+                        // sudah diputus sebelum agent mengonfirmasi.
+                        $vpnPending = true;
                     }
                 }
                 $db->prepare("DELETE FROM routers WHERE id=?")->execute([$id]);
                 setting_set($db, 'operator_snapshot_' . $id, '');
                 op_activity($db, 'router_hapus', $router['name']
-                    . ($revokeVpn ? ' VPN router dan owner dicabut' : ' VPN tidak dicabut'));
+                    . ($revokeVpn
+                        ? ($vpnPending
+                            ? ' VPN dicabut di sistem, penerapan hub menunggu agent'
+                            : ' VPN router dan owner dicabut')
+                        : ' VPN tidak dicabut'));
                 flash('Router ' . $router['name'] . ' dihapus dari akun Anda.'
                     . ($revokeVpn
-                        ? ' VPN router dan owner sudah dicabut.'
+                        ? ($vpnPending
+                            ? ' VPN sudah dicabut di sistem, penerapan ke hub menunggu agent pulih.'
+                            : ' VPN router dan owner sudah dicabut.')
                         : ' Profil, voucher, dan user hotspot tetap ada. VPN tidak ikut dicabut.'));
             } else {
                 if (($router['mode'] ?? 'simulasi') !== 'simulasi' && !account_email_verified($acc)) {
@@ -1635,7 +1661,7 @@ function op_page_router(array $acc, PDO $db): void {
     }
     $snapshot = op_snapshot($db);
     $resource = $snapshot['resource'] ?? [];
-    $rows = []; $editForms = '';
+    $rows = []; $editForms = ''; $dangerForms = '';
     foreach ($db->query("SELECT * FROM routers ORDER BY id")->fetchAll() as $router) {
         $rows[] = ['<strong>' . e($router['name']) . '</strong><br><span class="small muted">' . e($router['identity'] ?: '-') . '</span>',
             e($router['host'] . ':' . (int)$router['api_port']), e($router['username']),
@@ -1649,21 +1675,29 @@ function op_page_router(array $acc, PDO $db): void {
             . 'Profil, voucher, dan user hotspot tetap ada dan akan menempel ke router berikutnya. '
             . 'Data pada router fisik tidak dihapus. '
             . 'VPN hanya dicabut bila kotak cabut VPN dicentang.';
+        $hasVpnPeer = vpn_peer((int)$acc['id'], 'router') !== null
+            || vpn_peer((int)$acc['id'], 'owner') !== null;
         $editForms .= '<section class="card" id="edit-router-' . (int)$router['id'] . '"><h2>Edit router '
-            . e($router['name']) . '</h2>' . op_router_form($router)
-            . '<div class="danger-zone" id="hapus-router-' . (int)$router['id'] . '">'
-            . '<h3>Hapus router ' . e($router['name']) . '</h3>'
+            . e($router['name']) . '</h2>' . op_router_form($router) . '</section>';
+        $dangerForms .= '<section class="card danger-zone" id="hapus-router-' . (int)$router['id'] . '">'
+            . '<h2>Zona bahaya</h2><h3>Hapus router ' . e($router['name']) . '</h3>'
             . '<p>Router dan kredensial API terenkripsi dihapus dari akun Anda. '
             . 'Profil, voucher, user hotspot, dan antrean sync tetap ada. '
             . 'Data pada router fisik tidak dihapus. Cache snapshot router dibersihkan.</p>'
-            . '<p>VPN Remote tidak otomatis dicabut. Centang pilihan di bawah bila peer router '
-            . 'dan owner juga harus dimatikan sekarang.</p>'
+            . ($hasVpnPeer
+                ? '<p>VPN Remote tidak otomatis dicabut. Centang pilihan di bawah bila peer router '
+                    . 'dan owner juga harus dimatikan sekarang.</p>'
+                : '<p>Tidak ada peer VPN aktif untuk akun ini.</p>')
             . '<form method="post" data-confirm="' . e($confirmDelete) . '">' . csrf_field()
             . '<input type="hidden" name="id" value="' . (int)$router['id'] . '">'
-            . '<label class="check-row"><input type="checkbox" name="revoke_vpn" value="1"> '
-            . 'Cabut VPN router dan owner sekalian</label>'
+            . '<div><label>Ketik nama router persis: ' . e($router['name']) . '</label>'
+            . '<input name="confirm_name" required autocomplete="off" maxlength="60"></div>'
+            . ($hasVpnPeer
+                ? '<label class="check-row"><input type="checkbox" name="revoke_vpn" value="1"> '
+                    . 'Cabut VPN router dan owner sekalian</label>'
+                : '')
             . '<button class="btn danger" name="action" value="hapus">Hapus router '
-            . e($router['name']) . '</button></form></div></section>';
+            . e($router['name']) . '</button></form></section>';
     }
     $body = '<h1>Router Saya</h1><p class="muted">Session router, identity, RouterOS, resource, hotspot name, DNS login, dan auto refresh.</p>'
         . op_cards([
@@ -1674,7 +1708,7 @@ function op_page_router(array $acc, PDO $db): void {
         ])
         . '<section class="card"><h2>Daftar router</h2>'
         . op_table(['Nama','Alamat','User API','Mode','RouterOS','Terakhir terlihat','Status','Aksi'], $rows,
-            'Belum ada router.') . '</section>'
+            'Belum ada router.') . '</section>' . $dangerForms
         . '<section class="card"><h2>Tambah router</h2>' . op_router_form() . '</section>' . $editForms;
     layout('Router Saya', $body, $acc, '/app/router');
 }
