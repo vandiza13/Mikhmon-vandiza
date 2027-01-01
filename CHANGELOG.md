@@ -2,6 +2,19 @@
 
 ## Belum rilis
 
+- Poles motion mewah terukur v0.14.0. Transisi antar halaman fade
+  through dengan topbar, sidebar, dan bottom navigation sebagai
+  jangkar, masuk halaman terorkestra sekali, angka dashboard dan
+  ringkasan bergulir tenang sekali, indikator navigasi aktif hidup,
+  tombol terasa ditekan dengan kilau tipis, kartu statistik, harga,
+  langkah, voucher preview, dan kartu voucher terangkat halus,
+  formulir fokus hidup, alert masuk tenang, progress navigasi tipis,
+  skeleton shimmer, reveal landing sekali, tema berganti halus.
+  Bahasa gerak emphasized Material 3, hanya transform dan opacity,
+  tanpa pustaka dan tanpa font baru, menu dan flow familiar tidak
+  berubah, reduced motion dan cetak mematikan gerak. Kontrak desain
+  di docs/kontrak-desain-motion.md.
+
 - Audit ulang sesudah tahap kedua ditutup lagi. Race penutupan order
   melawan unggah bukti, nilai MIKHMON_ENV gagal tertutup, preflight
   MIKHMON_OWN_IPS, deadline RouterOS keseluruhan per koneksi, order

@@ -70,7 +70,7 @@ services:
     # versi plus commit, sama seperti staging dan image aplikasi.
     # Tag production yang selalu ditimpa membuat rollback agent tidak
     # bisa dibedakan versinya.
-    image: mikhmon-vpn-agent:${MIKHMON_IMAGE_TAG:-0.13.0}
+    image: mikhmon-vpn-agent:${MIKHMON_IMAGE_TAG:-0.14.0}
     container_name: mikhmon-production-vpn-agent
     restart: unless-stopped
     logging:

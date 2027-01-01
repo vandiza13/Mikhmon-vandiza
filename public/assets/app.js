@@ -48,3 +48,92 @@
     if (printButton) printButton.addEventListener('click', function(){ window.print(); });
   });
 })();
+
+/* Motion mewah v0.14.0: hitung angka sekali, reveal landing,
+   progress navigasi. Reduced motion dan tanpa JavaScript tetap aman. */
+(function(){
+  var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (!reduced) document.documentElement.classList.add('js-motion');
+  document.addEventListener('DOMContentLoaded', function(){
+    var progress = document.createElement('div');
+    progress.id = 'nav-progress';
+    progress.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(progress);
+    function startProgress(){
+      if (reduced) return;
+      progress.classList.remove('is-done');
+      progress.classList.add('is-active');
+      var main = document.querySelector('.main, .wrap');
+      if (main) main.classList.add('is-navigating');
+    }
+    window.addEventListener('pageshow', function(){
+      progress.classList.remove('is-active');
+      progress.classList.add('is-done');
+      var main = document.querySelector('.main, .wrap');
+      if (main) main.classList.remove('is-navigating');
+    });
+    document.querySelectorAll('a[href]').forEach(function(link){
+      link.addEventListener('click', function(event){
+        if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        if (link.target && link.target !== '_self') return;
+        if (link.hasAttribute('download')) return;
+        var href = link.getAttribute('href') || '';
+        if (!href || href.charAt(0) === '#' || href.indexOf('mailto:') === 0 || href.indexOf('tel:') === 0) return;
+        var url;
+        try { url = new URL(link.href, window.location.href); } catch (e) { return; }
+        if (url.origin !== window.location.origin) return;
+        if (url.pathname === window.location.pathname && url.search === window.location.search) return;
+        startProgress();
+      });
+    });
+    document.querySelectorAll('form').forEach(function(form){
+      form.addEventListener('submit', startProgress);
+    });
+
+    if (reduced) return;
+
+    /* Angka dashboard dan ringkasan bergulir tenang sekali,
+       nilai akhir persis teks aslinya. */
+    function formatId(value){ return value.toLocaleString('id-ID'); }
+    document.querySelectorAll('.stat .num, .summary-num').forEach(function(el){
+      var original = (el.textContent || '').trim();
+      var match = original.match(/^(Rp\s*)?([0-9][0-9.]*)$/);
+      if (!match) return;
+      var target = parseInt(match[2].replace(/\./g, ''), 10);
+      if (!isFinite(target) || target <= 0) return;
+      var prefix = match[1] ? 'Rp' : '';
+      var started = null;
+      var duration = 650;
+      function frame(now){
+        if (!started) started = now;
+        var t = Math.min(1, (now - started) / duration);
+        var eased = 1 - Math.pow(1 - t, 3);
+        el.textContent = prefix + formatId(Math.round(target * eased));
+        if (t < 1) window.requestAnimationFrame(frame);
+        else el.textContent = original;
+      }
+      window.requestAnimationFrame(frame);
+    });
+
+    /* Reveal landing sekali saat masuk layar. Kelas dipasang dari
+       JavaScript, jadi tanpa JavaScript isi tetap terlihat. */
+    var revealItems = document.querySelectorAll(
+      '.landing-section .section-head, .work-grid article, .start-steps li, .price-card, .landing-close'
+    );
+    if ('IntersectionObserver' in window && revealItems.length) {
+      var observer = new IntersectionObserver(function(entries){
+        entries.forEach(function(entry){
+          if (entry.isIntersecting) {
+            entry.target.classList.add('is-visible');
+            observer.unobserve(entry.target);
+          }
+        });
+      }, {threshold: 0.12, rootMargin: '0px 0px -6% 0px'});
+      revealItems.forEach(function(el, index){
+        el.classList.add('reveal');
+        el.style.transitionDelay = Math.min(index % 4, 3) * 55 + 'ms';
+        observer.observe(el);
+      });
+    }
+  });
+})();

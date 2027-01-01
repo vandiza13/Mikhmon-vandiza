@@ -2,7 +2,7 @@ services:
   vpn-agent:
     build:
       context: ./agent
-    image: mikhmon-vpn-agent:${MIKHMON_IMAGE_TAG:-0.13.0}
+    image: mikhmon-vpn-agent:${MIKHMON_IMAGE_TAG:-0.14.0}
     restart: unless-stopped
     logging:
       driver: json-file
