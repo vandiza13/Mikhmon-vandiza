@@ -6,7 +6,12 @@ set -eu
 cd "$(dirname "$0")/.."
 PORT="${MIKHMON_PORT:-8323}"
 BASE="http://127.0.0.1:${PORT}"
-COMPOSE="${MIKHMON_COMPOSE:-docker compose}"
+if [ -n "${MIKHMON_COMPOSE:-}" ]; then
+  COMPOSE="$MIKHMON_COMPOSE"
+else
+  . ./scripts/compose_profile.sh
+  mikhmon_resolve_compose
+fi
 
 ok=0
 i=1

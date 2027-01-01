@@ -247,17 +247,31 @@ Ini gerbang preflight, bukan izin mengubah host atau belanja.
    terbukti sampai. MIKHMON_BASE_URL wajib persis
    https://mikhmon.vandiza.com pada production, skrip deploy menolak
    nilai lain dan aplikasi menolak membuat tautan email bila salah.
-8. Jalankan deploy:
+8. Isi profil deploy production di .env server sebelum deploy.
+   MIKHMON_DEPLOY_PROFILE wajib production-vpn dan
+   MIKHMON_PRODUCTION_COMPOSE_OVERRIDE wajib menunjuk berkas
+   override production server yang tidak masuk Git, berisi jaringan
+   internal 172.30.77.0/24, egress 172.30.78.0/24, app alamat tetap
+   172.30.77.10, worker 172.30.77.11, dan proxy loopback ke app
+   172.30.77.10:8080. Tanpa profil itu, atau dengan profil
+   staging-vpn, deploy ditolak sebelum container disentuh agar
+   topologi staging docker-compose.vpn.yml tidak terpasang di
+   server-02. Urutan compose resmi adalah docker-compose.yml,
+   override server, lalu docker-compose.production-vpn.yml, disusun
+   scripts/compose_profile.sh untuk deploy, rollback, backup host,
+   smoke, dan monitor. Jangan menyusun perintah compose production
+   manual dari berkas staging.
+   Jalankan deploy:
 
         ./scripts/deploy.sh
-        docker compose -f docker-compose.yml -f docker-compose.vpn.yml ps
         curl -fsS http://127.0.0.1:8323/healthz
         curl -fsS http://127.0.0.1:8323/readyz
 
     Skrip deploy menolak secret contoh yang belum diganti, memberi
-    peringatan bila SMTP kosong, membuat backup sebelum deploy bila
-    container lama ada, membangun image, menyalakan agent aplikasi dan
-    worker, lalu menunggu readiness.
+    peringatan bila SMTP kosong, memeriksa render compose production
+    memuat alamat tetap app dan worker serta namespace app, membuat
+    backup sebelum deploy bila container lama ada, membangun image,
+    menyalakan agent aplikasi dan worker, lalu menunggu readiness.
 9. Tambahkan site mikhmon.vandiza.com ke reverse proxy server-02 yang
    sudah ada dengan mengacu deploy/Caddyfile.example, sesudah
    konfigurasi lama dibaca dan dicadangkan. Validasi konfigurasi,
@@ -818,10 +832,11 @@ waktu di storage/backups dengan manifest v2, staging atomik, kunci, cek
 disk, dan retensi aman. Rincian di docs/backup-restore-rollback-monitoring.md.
 
     cd /opt/mikhmon-vandiza
-    docker compose -f docker-compose.yml -f docker-compose.vpn.yml exec -T mikhmon php scripts/backup.php --label=harian
-    docker compose -f docker-compose.yml -f docker-compose.vpn.yml exec -T mikhmon sh -c 'latest=$(ls -dt /var/www/html/storage/backups/backup-* | head -n 1); php scripts/restore.php --verify "$latest"'
-    mkdir -p backups
-    docker compose -f docker-compose.yml -f docker-compose.vpn.yml cp mikhmon:/var/www/html/storage/backups/. backups/
+    ./scripts/backup_host.sh harian
+
+    Script backup host memilih profil compose yang sama dengan
+    deploy dari .env server, jadi perintah compose staging tidak
+    pernah dipakai di production.
 
 Sesudah itu enkripsi dan kirim folder backup terbaru dengan
 scripts/backup_offsite.sh sesudah tujuan dan kunci age dipilih Bagus,

@@ -281,6 +281,104 @@ $db->prepare("UPDATE payment_orders SET expires_at=? WHERE reference=?")
 expire_payment_orders();
 check('order berbukti tidak kedaluwarsa sendiri',
     payment_order_by_reference($orderAwaiting['reference'])['status'] === 'awaiting_verification');
+
+// Race transisi pembayaran. Salinan order lama dari admin yang
+// memeriksa bersamaan tidak boleh menimpa order tertutup, dan masa
+// aktif tidak boleh bertambah dua kali.
+$raceTenantId = buat_tenant($db, 'race@test.local', date('Y-m-d', strtotime('+10 days')));
+$accRace = account_by_id_auth($raceTenantId);
+$orderRace = create_payment_order($accRace, 'standar', 1);
+pasang_bukti_uji($db, $orderRace, 'Bagus Pratama', 'bukti-race-pertama');
+$staleAwaiting = payment_order_by_reference($orderRace['reference']);
+$racePaid = approve_manual_qris($orderRace['reference'], (int)$admin['id'], [
+    'merchant_txn_id' => 'TXN-RACE-001', 'matched_amount' => (int)$orderRace['amount'],
+    'matched_payer_name' => 'Bagus Pratama', 'matched_paid_at' => date('Y-m-d\TH:i'),
+]);
+$raceUntil1 = account_by_id_auth($raceTenantId)['sub_until'];
+$flagStale = flag_payment_manual_review($staleAwaiting, (int)$admin['id'],
+    ['pemeriksaan bersamaan sesudah lunas']);
+check('flag manual review salinan lama tidak menimpa order lunas',
+    $racePaid['ok'] && $flagStale['ok'] === false
+    && empty($flagStale['manual_review'])
+    && payment_order_by_reference($orderRace['reference'])['status'] === 'paid'
+    && account_by_id_auth($raceTenantId)['sub_until'] === $raceUntil1);
+$rejectPaid = reject_payment($orderRace['reference'], (int)$admin['id'], 'Tolak sesudah lunas.');
+check('order lunas tidak bisa ditolak sesudahnya',
+    $rejectPaid['ok'] === false
+    && payment_order_by_reference($orderRace['reference'])['status'] === 'paid'
+    && account_by_id_auth($raceTenantId)['sub_until'] === $raceUntil1);
+$racePaidAgain = approve_manual_qris($orderRace['reference'], (int)$admin['id'], [
+    'merchant_txn_id' => 'TXN-RACE-001', 'matched_amount' => (int)$orderRace['amount'],
+    'matched_payer_name' => 'Bagus Pratama', 'matched_paid_at' => date('Y-m-d\TH:i'),
+]);
+check('aktivasi kedua sesudah flag dan tolak gagal tidak menambah masa aktif',
+    $racePaidAgain['ok']
+    && account_by_id_auth($raceTenantId)['sub_until'] === $raceUntil1);
+
+// Bukti diganti di tengah pemeriksaan admin. Snapshot hash dan nama
+// pembayar yang diperiksa wajib sama saat pelunasan, bila berubah
+// order masuk pemeriksaan manual dan tidak dilunasi.
+$orderSnapshot = create_payment_order(account_by_id_auth($raceTenantId), 'plus', 1);
+$hashSnapshotAwal = pasang_bukti_uji($db, $orderSnapshot, 'Bagus Pratama', 'bukti-snapshot-awal');
+$hashSnapshotBaru = hash('sha256', 'bukti-snapshot-diganti');
+$db->prepare("UPDATE payment_orders SET payer_name=?, proof_hash=? WHERE id=?")
+    ->execute(['Orang Lain', $hashSnapshotBaru, (int)$orderSnapshot['id']]);
+$snapshotConflict = mark_payment_paid($orderSnapshot['reference'],
+    'manual_qris_shopeepay', 'merchant:TXN-RACE-002', [
+        'expected_proof_hash' => $hashSnapshotAwal,
+        'expected_payer_name' => 'Bagus Pratama',
+        'merchant_txn_id' => 'TXN-RACE-002',
+        'matched_amount' => (int)$orderSnapshot['amount'],
+        'matched_payer_name' => 'Bagus Pratama',
+        'matched_paid_at' => date('c'),
+        'reviewed_by' => (int)$admin['id'],
+    ]);
+check('bukti berubah sesudah diperiksa menolak pelunasan snapshot lama',
+    $snapshotConflict['ok'] === false
+    && ($snapshotConflict['conflict'] ?? '') === 'proof_changed'
+    && payment_order_by_reference($orderSnapshot['reference'])['status'] === 'awaiting_verification'
+    && account_by_id_auth($raceTenantId)['sub_until'] === $raceUntil1);
+$db->prepare("INSERT INTO payment_proof_hashes(proof_hash,order_id,account_id,created_at) VALUES(?,?,?,?)")
+    ->execute([$hashSnapshotBaru, (int)$orderSnapshot['id'], $raceTenantId, date('c')]);
+$snapshotManual = approve_manual_qris($orderSnapshot['reference'], (int)$admin['id'], [
+    'merchant_txn_id' => 'TXN-RACE-002', 'matched_amount' => (int)$orderSnapshot['amount'],
+    'matched_payer_name' => 'Bagus Pratama', 'matched_paid_at' => date('Y-m-d\TH:i'),
+]);
+$staleManual = payment_order_by_reference($orderSnapshot['reference']);
+$snapshotPaid = approve_manual_qris($orderSnapshot['reference'], (int)$admin['id'], [
+    'merchant_txn_id' => 'TXN-RACE-002', 'matched_amount' => (int)$orderSnapshot['amount'],
+    'matched_payer_name' => 'Orang Lain', 'matched_paid_at' => date('Y-m-d\TH:i'),
+]);
+$raceUntil2 = account_by_id_auth($raceTenantId)['sub_until'];
+$flagStaleManual = flag_payment_manual_review($staleManual, (int)$admin['id'],
+    ['flag bersamaan sesudah lunas']);
+check('manual review lalu lunas tidak bisa dibuka lagi oleh flag lama',
+    $snapshotManual['ok'] === false && !empty($snapshotManual['manual_review'])
+    && $snapshotPaid['ok'] && $raceUntil2 !== $raceUntil1
+    && $flagStaleManual['ok'] === false
+    && payment_order_by_reference($orderSnapshot['reference'])['status'] === 'paid'
+    && account_by_id_auth($raceTenantId)['sub_until'] === $raceUntil2);
+
+// Order ditolak dan kedaluwarsa tidak bisa dibuka lagi transisi lain.
+$orderRaceReject = create_payment_order(account_by_id_auth($raceTenantId), 'standar', 2);
+pasang_bukti_uji($db, $orderRaceReject, 'Bagus Pratama', 'bukti-race-ditolak');
+$staleReject = payment_order_by_reference($orderRaceReject['reference']);
+$raceReject = reject_payment($orderRaceReject['reference'], (int)$admin['id'], 'Bukti tidak cocok.');
+$flagRejected = flag_payment_manual_review($staleReject, (int)$admin['id'], ['buka lagi']);
+$approveRejected = approve_manual_qris($orderRaceReject['reference'], (int)$admin['id'], [
+    'merchant_txn_id' => 'TXN-RACE-003', 'matched_amount' => (int)$orderRaceReject['amount'],
+    'matched_payer_name' => 'Bagus Pratama', 'matched_paid_at' => date('Y-m-d\TH:i'),
+]);
+$rejectAgain = reject_payment($orderRaceReject['reference'], (int)$admin['id'], 'Tolak lagi.');
+check('order ditolak tidak bisa dibuka disetujui atau ditolak lagi',
+    $raceReject['ok'] && $flagRejected['ok'] === false
+    && $approveRejected['ok'] === false && $rejectAgain['ok'] === false
+    && payment_order_by_reference($orderRaceReject['reference'])['status'] === 'rejected'
+    && account_by_id_auth($raceTenantId)['sub_until'] === $raceUntil2);
+$flagExpired = flag_payment_manual_review($expiredRow, (int)$admin['id'], ['buka lagi']);
+check('order kedaluwarsa tidak bisa masuk pemeriksaan manual',
+    $flagExpired['ok'] === false
+    && payment_order_by_reference($orderExpire['reference'])['status'] === 'expired');
 $auditActions = array_column($db->query("SELECT action FROM audit_log WHERE action LIKE 'payment_%'")->fetchAll(), 'action');
 check('langkah pembayaran teraudit', in_array('payment_order', $auditActions, true)
     && in_array('payment_manual_review', $auditActions, true)
@@ -1197,6 +1295,10 @@ check('akun lama Gmail sama persis ditautkan dan trial mulai',
     $hasilLamaGmail['ok'] && $hasilLamaGmail['trial_started']
     && (int)$hasilLamaGmail['account']['id'] === $lamaGmailId
     && !empty($hasilLamaGmail['account']['email_verified_at']));
+check('klaim Google mencabut kata sandi dan sesi pra-verifikasi penyerang',
+    !empty($hasilLamaGmail['credentials_revoked'])
+    && !password_verify('kata-sandi-uji-panjang', $hasilLamaGmail['account']['pass_hash'])
+    && (int)$hasilLamaGmail['account']['session_version'] === 2);
 
 // Akun lama domain lain tidak ditautkan otomatis, tetapi pemilik yang
 // sudah masuk kata sandi ke akun sama boleh menautkan.
@@ -1216,6 +1318,9 @@ check('pemilik yang sudah masuk kata sandi boleh menautkan Google email sama',
     $hasilDomainTaut['ok'] && $hasilDomainTaut['action'] === 'tertaut'
     && $hasilDomainTaut['trial_started']
     && google_identity_for_account($lamaDomainId) !== null);
+check('penautan dari sesi kata sandi mempertahankan kata sandi pemilik',
+    empty($hasilDomainTaut['credentials_revoked'])
+    && password_verify('kata-sandi-uji-panjang', $hasilDomainTaut['account']['pass_hash']));
 $hasilDomainSubjekLain = google_resolve_identity(
     array_merge($claimsDomain, ['sub' => 'subject-domain-lain']), null, '203.0.113.22');
 check('akun yang sudah punya identitas Google menolak subject lain',
@@ -1278,6 +1383,87 @@ $hasilResetGoogle = consume_password_reset($tokenResetGoogle, 'kata-sandi-baru-u
 check('reset kata sandi menghapus tautan Google lama',
     $hasilResetTaut['ok'] && $hasilResetGoogle['ok']
     && google_identity_for_account($resetGoogleId) === null);
+
+// Account pre-hijacking, penyerang melawan pemilik email. Penyerang
+// mendaftar email korban dengan kata sandi sendiri dan memegang sesi
+// pra-verifikasi. Pemilik membuktikan kotak masuk, sesudah itu kata
+// sandi dan sesi penyerang wajib mati pada semua jalan verifikasi.
+function buat_tenant_penyerang(PDO $db, string $email, string $password): int {
+    $db->prepare("INSERT INTO accounts(name,business,email,pass_hash,role,plan,sub_until,created_at,status) VALUES(?,?,?,?,?,?,?,?,?)")
+        ->execute(['Penyerang', 'Usaha Penyerang', $email,
+            password_hash($password, PASSWORD_DEFAULT), 'tenant', 'plus',
+            date('Y-m-d', strtotime('-1 day')), date('c'), 'active']);
+    return (int)$db->lastInsertId();
+}
+$korbanId = buat_tenant_penyerang($db, 'korban.verifikasi@gmail.com', 'kata-sandi-penyerang-1');
+$db->prepare("INSERT INTO oauth_identities(account_id,provider,subject,email_snapshot,created_at,last_login_at) VALUES(?,?,?,?,?,?)")
+    ->execute([$korbanId, 'google', 'subject-penyerang-lama',
+        'korban.verifikasi@gmail.com', date('c'), date('c')]);
+$versiPenyerang = (int)account_by_id_auth($korbanId)['session_version'];
+issue_email_verification(account_by_id_auth($korbanId), 'uji');
+$tokenKorban = token_dari_outbox($db, 'korban.verifikasi@gmail.com', 'email_verification');
+$verifPendek = consume_email_verification($tokenKorban, 'pendek');
+$verifKorban = consume_email_verification($tokenKorban, 'kata-sandi-pemilik-1');
+$korbanSesudah = account_by_id_auth($korbanId);
+check('verifikasi pemilik mencabut kata sandi sesi dan tautan Google penyerang',
+    $verifPendek['ok'] === false && $verifKorban['ok']
+    && !empty($verifKorban['credentials_revoked'])
+    && !empty($verifKorban['password_set'])
+    && !password_verify('kata-sandi-penyerang-1', $korbanSesudah['pass_hash'])
+    && password_verify('kata-sandi-pemilik-1', $korbanSesudah['pass_hash'])
+    && (int)$korbanSesudah['session_version'] === $versiPenyerang + 1
+    && google_identity_for_account($korbanId) === null
+    && !empty($korbanSesudah['email_verified_at'])
+    && !empty($korbanSesudah['trial_started_at']));
+
+$korbanResetId = buat_tenant_penyerang($db, 'korban.reset@gmail.com', 'kata-sandi-penyerang-2');
+$versiPenyerangReset = (int)account_by_id_auth($korbanResetId)['session_version'];
+issue_email_verification(account_by_id_auth($korbanResetId), 'uji');
+$tokenKorbanReset = token_dari_outbox($db, 'korban.reset@gmail.com', 'email_verification');
+$verifTanpaSandi = consume_email_verification($tokenKorbanReset);
+$korbanResetSesudah = account_by_id_auth($korbanResetId);
+$tokenResetKorban = token_dari_outbox($db, 'korban.reset@gmail.com', 'password_reset');
+$resetKorban = consume_password_reset($tokenResetKorban, 'kata-sandi-pemilik-2');
+check('verifikasi tanpa kata sandi baru mengacak kata sandi penyerang dan mengirim reset pemilik',
+    $verifTanpaSandi['ok'] && !empty($verifTanpaSandi['credentials_revoked'])
+    && !empty($verifTanpaSandi['password_reset_sent'])
+    && !password_verify('kata-sandi-penyerang-2', $korbanResetSesudah['pass_hash'])
+    && (int)$korbanResetSesudah['session_version'] === $versiPenyerangReset + 1
+    && $tokenResetKorban !== '' && $resetKorban['ok']
+    && password_verify('kata-sandi-pemilik-2',
+        account_by_id_auth($korbanResetId)['pass_hash']));
+
+$korbanGoogleId = buat_tenant_penyerang($db, 'korban.google@gmail.com', 'kata-sandi-penyerang-3');
+$versiPenyerangGoogle = (int)account_by_id_auth($korbanGoogleId)['session_version'];
+$klaimGoogle = google_resolve_identity(
+    ['sub' => 'subject-pemilik-google', 'email' => 'korban.google@gmail.com',
+     'email_verified' => true, 'name' => 'Pemilik Google', 'hd' => ''],
+    null, '203.0.113.30');
+check('klaim Google pemilik mencabut kata sandi dan sesi penyerang',
+    $klaimGoogle['ok'] && !empty($klaimGoogle['credentials_revoked'])
+    && (int)$klaimGoogle['account']['id'] === $korbanGoogleId
+    && !password_verify('kata-sandi-penyerang-3', $klaimGoogle['account']['pass_hash'])
+    && (int)$klaimGoogle['account']['session_version'] === $versiPenyerangGoogle + 1
+    && google_identity_for_account($korbanGoogleId) !== null
+    && !empty($klaimGoogle['account']['email_verified_at']));
+
+// Migrasi satu kali mencabut tenant belum terverifikasi yang sudah
+// ada, tanpa menyentuh tenant terverifikasi.
+$migrasiId = buat_tenant_penyerang($db, 'korban.migrasi@gmail.com', 'kata-sandi-penyerang-4');
+$db->prepare("INSERT INTO oauth_identities(account_id,provider,subject,email_snapshot,created_at,last_login_at) VALUES(?,?,?,?,?,?)")
+    ->execute([$migrasiId, 'google', 'subject-penyerang-migrasi',
+        'korban.migrasi@gmail.com', date('c'), date('c')]);
+$versiMigrasi = (int)account_by_id_auth($migrasiId)['session_version'];
+$db->exec('BEGIN IMMEDIATE');
+$jumlahDicabut = revoke_unverified_tenant_credentials($db);
+$db->exec('COMMIT');
+$migrasiSesudah = account_by_id_auth($migrasiId);
+check('migrasi mencabut kredensial tenant belum terverifikasi saja',
+    $jumlahDicabut >= 1
+    && !password_verify('kata-sandi-penyerang-4', $migrasiSesudah['pass_hash'])
+    && (int)$migrasiSesudah['session_version'] === $versiMigrasi + 1
+    && google_identity_for_account($migrasiId) === null
+    && password_verify('kata-sandi-pemilik-1', account_by_id_auth($korbanId)['pass_hash']));
 
 // Audit Google tidak memuat subject polos, code, access token, atau secret.
 $auditGoogle = $db->query("SELECT detail FROM audit_log WHERE action LIKE '%google%'")->fetchAll();

@@ -13,7 +13,11 @@ declare(strict_types=1);
  * riwayat merchant, lalu memasukkan ID transaksi merchant. ID transaksi
  * merchant dan berkas bukti yang sama tidak bisa dipakai untuk order lain.
  * Nominal yang tidak cocok masuk pemeriksaan manual, bukan aktivasi.
- * Aktivasi idempotent dan setiap langkah teraudit.
+ * Aktivasi idempotent dan setiap langkah teraudit. Semua transisi
+ * status, lunas, pemeriksaan manual, ditolak, dan unggah bukti,
+ * atomik bersyarat status terbuka di dalam BEGIN IMMEDIATE dengan
+ * pemeriksaan rowCount, jadi order yang sudah tertutup tidak bisa
+ * ditimpa transisi lain dan masa aktif tidak bertambah dua kali.
  *
  * Kolom amount selalu total yang harus ditransfer. Kolom base_amount adalah
  * harga paket sebelum kode unik. Order gateway lama yang belum aktif tetap
@@ -266,6 +270,25 @@ function mark_payment_paid(string $reference, string $provider, string $provider
             $db->exec('ROLLBACK');
             return ['ok' => false, 'message' => 'Order tidak bisa dilunasi.'];
         }
+        // Snapshot bukti yang sudah diperiksa admin wajib sama dengan
+        // bukti pada order saat transaksi pelunasan berjalan. Bila
+        // pelanggan mengganti bukti atau nama pembayar di tengah
+        // pemeriksaan, pelunasan berhenti dan admin memeriksa ulang,
+        // bukan melunasi bukti yang belum pernah ia lihat.
+        if (array_key_exists('expected_proof_hash', $match)
+            && (string)($order['proof_hash'] ?? '') !== (string)$match['expected_proof_hash']) {
+            $db->exec('ROLLBACK');
+            return ['ok' => false, 'conflict' => 'proof_changed',
+                'message' => 'Bukti pembayaran berubah sesudah diperiksa. Periksa bukti terbaru dulu.',
+                'order' => $order];
+        }
+        if (array_key_exists('expected_payer_name', $match)
+            && (string)($order['payer_name'] ?? '') !== (string)$match['expected_payer_name']) {
+            $db->exec('ROLLBACK');
+            return ['ok' => false, 'conflict' => 'proof_changed',
+                'message' => 'Nama pembayar berubah sesudah diperiksa. Periksa bukti terbaru dulu.',
+                'order' => $order];
+        }
         if ($merchantTxnId !== '') {
             $st = $db->prepare("SELECT reference FROM payment_orders
                 WHERE merchant_txn_id IS NOT NULL AND UPPER(merchant_txn_id)=UPPER(?) AND id<>?");
@@ -293,22 +316,31 @@ function mark_payment_paid(string $reference, string $provider, string $provider
         $base = max(strtotime((string)$account['sub_until']), strtotime(date('Y-m-d')));
         $until = date('Y-m-d', strtotime('+' . (30 * (int)$order['months']) . ' days', $base));
         $now = date('c');
-        $db->prepare("UPDATE accounts SET plan=?, sub_until=? WHERE id=?")
-            ->execute([$order['plan'], $until, (int)$account['id']]);
-        $db->prepare("UPDATE payment_orders SET status='paid', provider=?, provider_reference=?,
+        // Transisi order lebih dulu dan bersyarat status terbuka.
+        // Masa aktif hanya bertambah bila transisi ini yang menang,
+        // jadi pelunasan bersamaan tidak menambah masa aktif dua kali.
+        $st = $db->prepare("UPDATE payment_orders SET status='paid', provider=?, provider_reference=?,
                 merchant_txn_id=?, matched_amount=?, matched_payer_name=?, matched_paid_at=?,
                 review_note=?, reviewed_by=?, reviewed_at=?, paid_at=?, closed_at=?, updated_at=?
-            WHERE id=?")
-            ->execute([$provider,
-                $providerReference !== '' ? $providerReference : $order['provider_reference'],
-                $merchantTxnId !== '' ? $merchantTxnId : $order['merchant_txn_id'],
-                isset($match['matched_amount']) ? (int)$match['matched_amount'] : $order['matched_amount'],
-                isset($match['matched_payer_name']) ? (string)$match['matched_payer_name'] : $order['matched_payer_name'],
-                isset($match['matched_paid_at']) ? (string)$match['matched_paid_at'] : $order['matched_paid_at'],
-                isset($match['review_note']) ? (string)$match['review_note'] : $order['review_note'],
-                isset($match['reviewed_by']) ? (int)$match['reviewed_by'] : $order['reviewed_by'],
-                isset($match['reviewed_by']) ? $now : $order['reviewed_at'],
-                $now, $now, $now, (int)$order['id']]);
+            WHERE id=? AND status IN ('pending','awaiting_verification','manual_review')");
+        $st->execute([$provider,
+            $providerReference !== '' ? $providerReference : $order['provider_reference'],
+            $merchantTxnId !== '' ? $merchantTxnId : $order['merchant_txn_id'],
+            isset($match['matched_amount']) ? (int)$match['matched_amount'] : $order['matched_amount'],
+            isset($match['matched_payer_name']) ? (string)$match['matched_payer_name'] : $order['matched_payer_name'],
+            isset($match['matched_paid_at']) ? (string)$match['matched_paid_at'] : $order['matched_paid_at'],
+            isset($match['review_note']) ? (string)$match['review_note'] : $order['review_note'],
+            isset($match['reviewed_by']) ? (int)$match['reviewed_by'] : $order['reviewed_by'],
+            isset($match['reviewed_by']) ? $now : $order['reviewed_at'],
+            $now, $now, $now, (int)$order['id']]);
+        if ($st->rowCount() !== 1) {
+            $db->exec('ROLLBACK');
+            return ['ok' => false, 'conflict' => 'status_changed',
+                'message' => 'Status order berubah sesudah diperiksa. Muat ulang order ini.',
+                'order' => payment_order_by_reference($reference)];
+        }
+        $db->prepare("UPDATE accounts SET plan=?, sub_until=? WHERE id=?")
+            ->execute([$order['plan'], $until, (int)$account['id']]);
         $db->exec('COMMIT');
     } catch (Throwable $ex) {
         try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
@@ -565,13 +597,20 @@ function upload_payment_proof(string $reference, int $accountId, array $file, st
         $now = date('c');
         if ($sameProof) {
             @unlink(payment_file_dir('proof') . '/' . $stored['file']);
-            $db->prepare("UPDATE payment_orders SET payer_name=?, status='awaiting_verification', updated_at=? WHERE id=?")
-                ->execute([$payerName, $now, (int)$order['id']]);
+            $st = $db->prepare("UPDATE payment_orders SET payer_name=?, status='awaiting_verification', updated_at=?
+                WHERE id=? AND status IN ('pending','awaiting_verification','manual_review')");
+            $st->execute([$payerName, $now, (int)$order['id']]);
         } else {
-            $db->prepare("UPDATE payment_orders SET payer_name=?, proof_file=?, proof_mime=?, proof_hash=?,
-                    proof_uploaded_at=?, status='awaiting_verification', updated_at=? WHERE id=?")
-                ->execute([$payerName, $stored['file'], $stored['mime'], $stored['hash'],
-                    $now, $now, (int)$order['id']]);
+            $st = $db->prepare("UPDATE payment_orders SET payer_name=?, proof_file=?, proof_mime=?, proof_hash=?,
+                    proof_uploaded_at=?, status='awaiting_verification', updated_at=?
+                WHERE id=? AND status IN ('pending','awaiting_verification','manual_review')");
+            $st->execute([$payerName, $stored['file'], $stored['mime'], $stored['hash'],
+                $now, $now, (int)$order['id']]);
+        }
+        if ($st->rowCount() !== 1) {
+            $db->exec('ROLLBACK');
+            @unlink(payment_file_dir('proof') . '/' . $stored['file']);
+            return ['ok' => false, 'message' => 'Order tidak bisa menerima bukti.'];
         }
         $db->exec('COMMIT');
     } catch (Throwable $ex) {
@@ -598,38 +637,99 @@ function upload_payment_proof(string $reference, int $accountId, array $file, st
         'order' => payment_order_by_reference($reference)];
 }
 
+/**
+ * Masukkan order terbuka ke pemeriksaan manual secara atomik. Order
+ * dibaca ulang di dalam transaksi dan transisi bersyarat status
+ * terbuka, jadi salinan order lama tidak bisa menimpa order yang
+ * sudah lunas, ditolak, atau kedaluwarsa. Tanpa ini order lunas bisa
+ * kembali terbuka lalu disetujui lagi dan masa aktif bertambah dua
+ * kali.
+ */
 function flag_payment_manual_review(array $order, int $adminId, array $problems): array {
     $note = implode('; ', $problems);
-    $wasManualReview = ($order['status'] ?? '') === 'manual_review';
-    central_db()->prepare("UPDATE payment_orders SET status='manual_review', review_note=?,
-            reviewed_by=?, reviewed_at=?, updated_at=? WHERE id=?")
-        ->execute([mb_substr($note, 0, 500), $adminId, date('c'), date('c'), (int)$order['id']]);
-    audit((int)$order['account_id'], 'payment_manual_review',
-        $order['reference'] . ' admin ' . $adminId . ' ' . $note);
+    $db = central_db();
+    $db->exec('BEGIN IMMEDIATE');
+    try {
+        $st = $db->prepare("SELECT * FROM payment_orders WHERE id=?");
+        $st->execute([(int)($order['id'] ?? 0)]);
+        $fresh = $st->fetch() ?: null;
+        $st->closeCursor();
+        if (!$fresh || !in_array($fresh['status'], payment_open_statuses(), true)) {
+            $db->exec('ROLLBACK');
+            return ['ok' => false, 'manual_review' => false,
+                'conflict' => 'status_changed',
+                'message' => 'Order sudah tertutup dan tidak bisa masuk pemeriksaan manual.',
+                'order' => $fresh];
+        }
+        $wasManualReview = $fresh['status'] === 'manual_review';
+        $now = date('c');
+        $st = $db->prepare("UPDATE payment_orders SET status='manual_review', review_note=?,
+                reviewed_by=?, reviewed_at=?, updated_at=?
+            WHERE id=? AND status IN ('pending','awaiting_verification','manual_review')");
+        $st->execute([mb_substr($note, 0, 500), $adminId, $now, $now, (int)$fresh['id']]);
+        if ($st->rowCount() !== 1) {
+            $db->exec('ROLLBACK');
+            return ['ok' => false, 'manual_review' => false,
+                'conflict' => 'status_changed',
+                'message' => 'Status order berubah sesudah diperiksa. Muat ulang order ini.',
+                'order' => payment_order_by_reference((string)$fresh['reference'])];
+        }
+        $db->exec('COMMIT');
+    } catch (Throwable $ex) {
+        try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
+        throw $ex;
+    }
+    audit((int)$fresh['account_id'], 'payment_manual_review',
+        $fresh['reference'] . ' admin ' . $adminId . ' ' . $note);
     if (!$wasManualReview) {
-        $account = payment_account_by_id((int)$order['account_id']);
+        $account = payment_account_by_id((int)$fresh['account_id']);
         if ($account) {
-            queue_email((string)$account['email'], 'Pembayaran Mikhmon sedang diperiksa ' . $order['reference'],
-                "Halo {$account['name']},\n\nPembayaran order {$order['reference']} sedang kami periksa manual. "
+            queue_email((string)$account['email'], 'Pembayaran Mikhmon sedang diperiksa ' . $fresh['reference'],
+                "Halo {$account['name']},\n\nPembayaran order {$fresh['reference']} sedang kami periksa manual. "
                 . "Jangan membayar lagi untuk order ini. Kami kabari hasil pemeriksaannya, atau hubungi Vandiza Tech pada pukul 08.00 sampai 21.00 WIB bila perlu.\n\nVandiza Tech");
         }
     }
     return ['ok' => false, 'manual_review' => true,
         'message' => 'Order masuk pemeriksaan manual: ' . $note,
-        'order' => payment_order_by_reference((string)$order['reference'])];
+        'order' => payment_order_by_reference((string)$fresh['reference'])];
 }
 
+/**
+ * Tolak order terbuka secara atomik. Order dibaca ulang di dalam
+ * transaksi dan transisi bersyarat status terbuka, jadi penolakan
+ * yang balapan dengan pelunasan tidak menimpa order yang sudah
+ * lunas dan tidak membuka jalan aktivasi kedua.
+ */
 function reject_payment(string $reference, int $adminId, string $reason): array {
-    $order = payment_order_by_reference($reference);
-    if (!$order || !in_array($order['status'], payment_open_statuses(), true)) {
-        return ['ok' => false, 'message' => 'Order tidak bisa ditolak.'];
-    }
     $reason = trim(mb_substr($reason, 0, 300));
     $reason = trim(str_ireplace(['QRIS statis ShopeePay Merchant', 'QRIS dinamis ShopeePay Merchant nomor Vandiza Tech', 'ShopeePay Merchant nomor Vandiza Tech', 'ShopeePay Merchant', 'ShopeePay', 'nomor Vandiza Tech'], 'pembayaran', $reason));
     if ($reason === '') $reason = 'Pembayaran belum bisa diverifikasi.';
-    $now = date('c');
-    central_db()->prepare("UPDATE payment_orders SET status='rejected', review_note=?, reviewed_by=?, reviewed_at=?, closed_at=?, updated_at=? WHERE id=?")
-        ->execute([$reason, $adminId, $now, $now, $now, (int)$order['id']]);
+    $db = central_db();
+    $db->exec('BEGIN IMMEDIATE');
+    try {
+        $st = $db->prepare("SELECT * FROM payment_orders WHERE reference=?");
+        $st->execute([$reference]);
+        $order = $st->fetch() ?: null;
+        $st->closeCursor();
+        if (!$order || !in_array($order['status'], payment_open_statuses(), true)) {
+            $db->exec('ROLLBACK');
+            return ['ok' => false, 'message' => 'Order tidak bisa ditolak.',
+                'order' => $order];
+        }
+        $now = date('c');
+        $st = $db->prepare("UPDATE payment_orders SET status='rejected', review_note=?, reviewed_by=?, reviewed_at=?, closed_at=?, updated_at=?
+            WHERE id=? AND status IN ('pending','awaiting_verification','manual_review')");
+        $st->execute([$reason, $adminId, $now, $now, $now, (int)$order['id']]);
+        if ($st->rowCount() !== 1) {
+            $db->exec('ROLLBACK');
+            return ['ok' => false, 'message' => 'Order tidak bisa ditolak.',
+                'order' => payment_order_by_reference($reference)];
+        }
+        $db->exec('COMMIT');
+    } catch (Throwable $ex) {
+        try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
+        throw $ex;
+    }
     audit((int)$order['account_id'], 'payment_rejected', $reference . ' admin ' . $adminId
         . ' kode unik ' . (int)($order['unique_code'] ?? 0) . ' masuk karantina');
     $account = payment_account_by_id((int)$order['account_id']);
@@ -730,6 +830,8 @@ function approve_manual_qris(string $reference, int $adminId, array $match = [])
         . date('d M Y H:i', $matchedPaidAt) . ' WIB.'
         . ($note !== '' ? ' Catatan admin: ' . $note : '');
     $result = mark_payment_paid($reference, 'manual_qris_shopeepay', 'merchant:' . $merchantTxnId, [
+        'expected_proof_hash' => (string)($order['proof_hash'] ?? ''),
+        'expected_payer_name' => (string)($order['payer_name'] ?? ''),
         'merchant_txn_id' => $merchantTxnId,
         'matched_amount' => $matchedAmount,
         'matched_payer_name' => $matchedPayer,

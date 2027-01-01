@@ -552,6 +552,8 @@ if ($path === '/auth/google/callback') {
     start_account_session($acc);
     if ($result['action'] === 'daftar') {
         flash('Akun Mikhmon Anda sudah dibuat dan masa coba gratis full 1 bulan (30 hari) mulai berjalan. Selamat mencoba.');
+    } elseif (!empty($result['credentials_revoked'])) {
+        flash('Email terverifikasi lewat Google dan masa coba gratis full 1 bulan (30 hari) mulai berjalan. Demi keamanan kata sandi sebelum verifikasi dicabut dan sesi lama dikeluarkan. Masuk dengan Google, atau minta tautan reset bila ingin memakai kata sandi.');
     } elseif ($result['trial_started']) {
         flash('Email terverifikasi lewat Google dan masa coba gratis full 1 bulan (30 hari) mulai berjalan.');
     }
@@ -881,12 +883,32 @@ if ($path === '/verifikasi-email') {
                 flash('Terlalu banyak percobaan verifikasi. Tunggu sebentar lalu coba lagi.', 'err');
                 redirect('/verifikasi-email');
             }
-            $result = consume_email_verification((string)($_POST['token'] ?? ''));
+            $result = consume_email_verification((string)($_POST['token'] ?? ''),
+                (string)($_POST['password'] ?? ''));
             if (!$result['ok']) {
                 flash($result['message'] . ' Minta tautan baru di bawah ini.', 'err');
                 redirect('/verifikasi-email');
             }
             flash($result['message']);
+            if (!empty($result['password_set'])) {
+                // Token email dan kata sandi baru membuktikan pemilik
+                // kotak masuk pada browser ini. Sesi pra-verifikasi
+                // mana pun, termasuk sesi pendaftar pertama, sudah
+                // gugur lewat session_version.
+                $fresh = account_by_id_auth((int)$result['account_id']);
+                start_account_session($fresh);
+                redirect('/app');
+            }
+            if (!empty($result['credentials_revoked'])) {
+                // Kata sandi diacak dan tautan reset dikirim. Sesi
+                // sekarang tidak diteruskan ke akun terverifikasi.
+                $_SESSION = [];
+                session_regenerate_id(true);
+                $_SESSION['csrf'] = bin2hex(random_bytes(24));
+                $_SESSION['created_at'] = time();
+                flash($result['message']);
+                redirect('/masuk');
+            }
             if ($acc && (int)$acc['id'] === (int)$result['account_id']) {
                 $fresh = account_by_id_auth((int)$acc['id']);
                 start_account_session($fresh);
@@ -925,6 +947,9 @@ if ($path === '/verifikasi-email') {
         . '<input type="hidden" name="action" value="konfirmasi">'
         . '<label>Kode verifikasi dari tautan email</label>'
         . '<input name="token" value="' . e($token) . '" autocomplete="off" spellcheck="false" placeholder="Terisi otomatis dari tautan email">'
+        . '<label for="verifikasi-password">Buat kata sandi baru</label>'
+        . '<input id="verifikasi-password" name="password" type="password" required minlength="10" autocomplete="new-password" placeholder="Minimal 10 karakter">'
+        . '<p class="small muted">Demi keamanan, kata sandi yang dibuat sebelum email terverifikasi dicabut saat verifikasi dan sesi lama dikeluarkan. Kata sandi baru ini yang dipakai masuk sesudahnya.</p>'
         . '<p><button class="btn" type="submit">Verifikasi email saya</button></p></form>'
         . '<h2>Belum menerima email?</h2>'
         . '<p class="muted">Periksa folder spam. Tautan berlaku 24 jam dan hanya bisa dipakai sekali. '

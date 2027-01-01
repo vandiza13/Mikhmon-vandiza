@@ -2,6 +2,21 @@
 
 ## Belum rilis
 
+- Perbaikan audit 1 Januari 2027 tahap pertama. Anti account
+  pre-hijacking: verifikasi email pertama dan klaim Google otomatis
+  atas akun tenant belum terverifikasi mencabut kata sandi dan sesi
+  pra-verifikasi dalam transaksi yang sama, halaman verifikasi
+  meminta kata sandi baru pemilik, dan migrasi satu kali mencabut
+  kredensial tenant belum terverifikasi yang sudah ada. Transisi
+  pembayaran lunas, pemeriksaan manual, ditolak, dan unggah bukti
+  atomik bersyarat status terbuka dengan snapshot hash bukti dan
+  nama pembayar saat pelunasan, jadi order tertutup tidak bisa
+  ditimpa dan masa aktif tidak bertambah dua kali. Deploy production
+  wajib profil production-vpn plus override production server lewat
+  scripts/compose_profile.sh, profil staging pada production ditolak
+  deploy, rollback, backup host, smoke, dan monitor sebelum
+  container disentuh. Belum deploy.
+
 - Gratis Mikhmon menjadi full 1 bulan (30 hari), keputusan Bagus
   27 Desember 2026 pukul 22.36 WIB. Akun baru mendapat 30 hari sejak
   email terverifikasi, akun trial lama yang belum pernah membayar

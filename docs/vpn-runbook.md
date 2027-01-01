@@ -52,12 +52,33 @@ sendiri. VPN bukan jalur internet umum dan tidak memberi akses router
 pelanggan lain. Jalur yang belum lulus uji fisik tidak dijanjikan di
 halaman publik.
 
+## Deploy production
+
+Production Vandiza-server-02 hanya lewat profil eksplisit. Isi di
+.env server MIKHMON_ENV=production, MIKHMON_VPN_ENABLED=1,
+MIKHMON_DEPLOY_PROFILE=production-vpn, dan
+MIKHMON_PRODUCTION_COMPOSE_OVERRIDE menunjuk berkas override
+production server yang tidak masuk Git. Override itu wajib memuat
+jaringan internal 172.30.77.0/24, egress 172.30.78.0/24, app alamat
+tetap 172.30.77.10, worker 172.30.77.11, dan proxy loopback ke app
+172.30.77.10:8080. scripts/compose_profile.sh menyusun compose
+dengan urutan docker-compose.yml, override server, lalu
+docker-compose.production-vpn.yml, dan deploy memeriksa render
+compose memuat alamat tetap itu serta agent berbagi namespace app.
+Profil kosong atau staging-vpn pada production ditolak deploy,
+rollback, backup host, smoke, dan monitor sebelum container
+disentuh. Jangan menjalankan docker-compose.vpn.yml staging di
+server-02. Rollback dan backup memakai profil yang sama dari .env,
+jadi tidak ada perintah compose manual yang perlu dihafal.
+
 ## Deploy staging
 
 1. Backup storage aplikasi dan verifikasi manifest.
 2. Isi MIKHMON_VPN_ENDPOINT dan MIKHMON_VPN_AGENT_TOKEN di .env server.
 3. Atur MIKHMON_IMAGE_TAG ke versi release.
-4. Jalankan MIKHMON_VPN_ENABLED=1 ./scripts/deploy.sh.
+4. Jalankan MIKHMON_ENV=staging MIKHMON_VPN_ENABLED=1 ./scripts/deploy.sh.
+   Profil staging-vpn dipilih otomatis dan hanya sah di luar
+   production.
 5. Periksa health aplikasi, worker, agent, halaman VPN Remote, dan log.
 6. Admin memasukkan kunci publik WireGuard god. Private key god tidak
    pernah masuk aplikasi atau agent.

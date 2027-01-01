@@ -1,5 +1,8 @@
 #!/usr/bin/env sh
-# Deploy Mikhmon pada host khusus Mikhmon.
+# Deploy Mikhmon. Profil compose dipilih scripts/compose_profile.sh
+# dari MIKHMON_ENV, MIKHMON_VPN_ENABLED, dan MIKHMON_DEPLOY_PROFILE.
+# Production Vandiza-server-02 wajib profil production-vpn plus
+# MIKHMON_PRODUCTION_COMPOSE_OVERRIDE, staging memakai staging-vpn.
 # Pakai: ./scripts/deploy.sh
 # Gerbang: backup sebelum deploy gagal tertutup bila aplikasi sudah ada,
 # antrean ditahan selama deploy, tag image per commit, smoke test, dan
@@ -107,12 +110,15 @@ export MIKHMON_IMAGE_TAG
 export MIKHMON_GIT_COMMIT="$GIT_COMMIT"
 echo "Deploy versi $VERSION commit $GIT_COMMIT image mikhmon-vandiza:$MIKHMON_IMAGE_TAG"
 
-COMPOSE="docker compose"
-if [ "${MIKHMON_VPN_ENABLED:-0}" = "1" ]; then
-  COMPOSE="docker compose -f docker-compose.yml -f docker-compose.vpn.yml"
-fi
-export MIKHMON_COMPOSE="$COMPOSE"
+# Profil compose satu pintu. Production tanpa profil production-vpn
+# dan override server berhenti di sini, sebelum container disentuh,
+# agar topologi staging tidak terpasang di Vandiza-server-02.
+. ./scripts/compose_profile.sh
+mikhmon_resolve_compose
+echo "Profil deploy: $MIKHMON_DEPLOY_PROFILE_RESOLVED"
+echo "Compose: $COMPOSE"
 $COMPOSE config --quiet
+mikhmon_check_production_topology
 
 HOLD_OURS=0
 release_hold() {

@@ -16,8 +16,17 @@ if [ -z "${MIKHMON_PORT:-}" ] && [ -f .env ]; then
   PORT="$(grep -E '^MIKHMON_PORT=' .env | tail -n 1 | cut -d= -f2- || true)"
   PORT="${PORT:-8323}"
 fi
-COMPOSE="${MIKHMON_COMPOSE:-docker compose}"
 RESULT=0
+if [ -n "${MIKHMON_COMPOSE:-}" ]; then
+  COMPOSE="$MIKHMON_COMPOSE"
+else
+  . ./scripts/compose_profile.sh
+  if ! mikhmon_resolve_compose; then
+    echo "CRIT profil compose tidak valid, periksa MIKHMON_DEPLOY_PROFILE dan override production"
+    echo "RESULT=CRIT"
+    exit 2
+  fi
+fi
 warn() { echo "WARN $1"; [ "$RESULT" -lt 1 ] && RESULT=1; }
 crit() { echo "CRIT $1"; RESULT=2; }
 ok() { echo "OK $1"; }

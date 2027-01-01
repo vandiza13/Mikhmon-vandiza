@@ -13,7 +13,12 @@ dengan halaman publik.
    Gmail atau Google Workspace wajib masuk kata sandi dulu lalu
    menautkan Google dari halaman Akun. Untuk daftar email, tautan
    verifikasi berlaku 24 jam
-   dan hanya bisa dipakai sekali. Masa coba gratis full 1 bulan (30 hari) untuk satu
+   dan hanya bisa dipakai sekali. Halaman verifikasi meminta kata
+   sandi baru karena kata sandi sebelum email terverifikasi dicabut
+   demi keamanan, supaya orang yang mendaftarkan email pelanggan
+   tidak mempertahankan kata sandi atau sesi sesudah pemilik email
+   memverifikasi. Klaim Google atas akun belum terverifikasi juga
+   mencabut kata sandi dan sesi lama. Masa coba gratis full 1 bulan (30 hari) untuk satu
    router mulai pada hari email terverifikasi, bukan hari pendaftaran.
    Sebelum terverifikasi, pelanggan hanya bisa membuka halaman
    verifikasi, akun, dan bantuan. Trial penuh, router nyata, VPN, dan
@@ -78,7 +83,9 @@ dengan halaman publik.
    atau kode reset, kata sandi API router, kunci privat, atau berkas
    konfigurasi VPN lewat email atau chat.
 5. Bila email pelanggan didaftarkan orang lain, pemilik email bisa
-   mengambil alih akun lewat reset kata sandi dari emailnya sendiri.
+   mengambil alih akun lewat tautan verifikasi, masuk Google dengan
+   email yang sama, atau reset kata sandi dari emailnya sendiri.
+   Ketiganya mencabut kata sandi dan sesi pendaftar pertama.
    Reset yang berhasil juga memverifikasi email dan memulai masa coba
    bila belum pernah mulai. Ganti atau reset kata sandi mengeluarkan
    semua sesi masuk lain. Reset juga menghapus tautan Google lama,

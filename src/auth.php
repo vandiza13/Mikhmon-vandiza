@@ -30,6 +30,19 @@ declare(strict_types=1);
  *    sesi lain yang masih memegang versi lama ditolak pada permintaan
  *    berikutnya. Sesi yang sedang mengganti kata sandi diperbarui ke
  *    versi baru dan tetap masuk.
+ * 7. Anti account pre-hijacking. Kata sandi dan sesi yang dibuat sebelum
+ *    email terverifikasi tidak dipercaya, karena pendaftar pertama bisa
+ *    saja orang lain yang memakai email korban. Pada verifikasi pertama
+ *    lewat tautan email atau klaim Google otomatis, kata sandi lama
+ *    dicabut dan session_version naik dalam transaksi yang sama, jadi
+ *    kata sandi dan sesi pendaftar pertama mati begitu pemilik email
+ *    membuktikan kepemilikan kotak masuk. Pemilik membuat kata sandi
+ *    baru pada formulir verifikasi, atau menerima tautan reset. Satu
+ *    satunya pengecualian adalah penautan Google dari sesi yang sudah
+ *    masuk kata sandi ke akun yang sama dengan email Google yang sama
+ *    persis, karena pelaku membuktikan kata sandi dan kotak masuk
+ *    sekaligus. Reset kata sandi juga pengecualian karena kata sandi
+ *    baru baru saja dibuat pemilik kotak masuk.
  */
 
 function email_verification_ttl_seconds(): int { return 24 * 3600; }
@@ -748,20 +761,58 @@ function scrub_pending_sensitive_email(string $recipient, string $kind): void {
  * Tandai email terverifikasi dan mulai masa coba bila belum pernah mulai.
  * Pemanggil yang sedang berada di dalam transaksi memakai koneksi yang
  * sama. Mengembalikan true bila masa coba baru saja dimulai.
+ *
+ * Bila $revokePreverificationCredentials benar, transisi verifikasi
+ * pertama sekaligus mencabut kredensial pra-verifikasi: kata sandi
+ * diganti acak atau kata sandi baru pemilik bila $newPassword diisi,
+ * session_version naik, dan token reset serta verifikasi lama gugur.
+ * Ini menutup account pre-hijacking, pendaftar pertama yang memakai
+ * email orang lain tidak mempertahankan kata sandi atau sesi sesudah
+ * pemilik email memverifikasi. Bila $deleteOauthIdentities benar,
+ * tautan Google lama ikut dihapus pada transaksi yang sama.
  */
-function mark_email_verified(PDO $db, array $account): bool {
+function mark_email_verified(PDO $db, array $account,
+        bool $revokePreverificationCredentials = false,
+        ?string $newPassword = null,
+        bool $deleteOauthIdentities = false): bool {
     if (!empty($account['email_verified_at'])) return false;
     $now = date('c');
-    $trialStarted = false;
-    if (empty($account['trial_started_at'])) {
-        $trialUntil = trial_until_date();
-        $until = max((string)$account['sub_until'], $trialUntil);
-        $db->prepare("UPDATE accounts SET email_verified_at=?, trial_started_at=?, sub_until=? WHERE id=?")
-            ->execute([$now, $now, $until, (int)$account['id']]);
-        $trialStarted = true;
-    } else {
-        $db->prepare("UPDATE accounts SET email_verified_at=? WHERE id=?")
-            ->execute([$now, (int)$account['id']]);
+    $trialStarted = empty($account['trial_started_at']);
+    $sets = ['email_verified_at=?'];
+    $params = [$now];
+    if ($trialStarted) {
+        $until = max((string)$account['sub_until'], trial_until_date());
+        $sets[] = 'trial_started_at=?';
+        $params[] = $now;
+        $sets[] = 'sub_until=?';
+        $params[] = $until;
+    }
+    if ($revokePreverificationCredentials) {
+        $sets[] = 'pass_hash=?';
+        $params[] = password_hash(
+            $newPassword !== null && $newPassword !== ''
+                ? $newPassword : bin2hex(random_bytes(32)),
+            PASSWORD_DEFAULT);
+        $sets[] = 'password_changed_at=?';
+        $params[] = $now;
+        $sets[] = 'session_version=session_version+1';
+    }
+    $params[] = (int)$account['id'];
+    $st = $db->prepare("UPDATE accounts SET " . implode(', ', $sets)
+        . " WHERE id=? AND email_verified_at IS NULL");
+    $st->execute($params);
+    if ($st->rowCount() !== 1) return false;
+    // Token verifikasi lama selalu gugur pada transisi, termasuk
+    // penautan Google dari sesi kata sandi, agar tautan lama tidak
+    // bisa dipakai sesudah email terverifikasi.
+    $db->prepare("UPDATE email_verifications SET used_at=? WHERE account_id=? AND used_at IS NULL")
+        ->execute([time(), (int)$account['id']]);
+    if ($revokePreverificationCredentials) {
+        $db->prepare("UPDATE password_resets SET used_at=? WHERE account_id=? AND used_at IS NULL")
+            ->execute([time(), (int)$account['id']]);
+        if ($deleteOauthIdentities) {
+            delete_oauth_identity_rows($db, (int)$account['id']);
+        }
     }
     return $trialStarted;
 }
@@ -785,7 +836,8 @@ function issue_email_verification(array $account, string $reason = 'daftar'): bo
     queue_email((string)$account['email'], 'Verifikasi email Mikhmon',
         "Halo {$account['name']},\n\n"
         . "Buka tautan ini lalu tekan tombol verifikasi untuk mengaktifkan akun Mikhmon Anda. "
-        . "Tautan berlaku 24 jam dan hanya bisa dipakai sekali. Masa coba gratis full 1 bulan (30 hari) mulai sesudah email terverifikasi.\n\n"
+        . "Tautan berlaku 24 jam dan hanya bisa dipakai sekali. Masa coba gratis full 1 bulan (30 hari) mulai sesudah email terverifikasi. "
+        . "Demi keamanan, kata sandi yang dibuat sebelum email terverifikasi dicabut saat verifikasi, jadi halaman verifikasi meminta Anda membuat kata sandi baru.\n\n"
         . "$link\n\n"
         . "Bila Anda tidak merasa mendaftar, abaikan email ini. Akun tidak bisa memakai trial, router, VPN, atau pembayaran sebelum email terverifikasi.\n\n"
         . "Vandiza Tech",
@@ -820,11 +872,22 @@ function request_email_verification_resend(string $email, string $ip): bool {
     return issue_email_verification($account, 'kirim_ulang');
 }
 
-/** Konsumsi token verifikasi tepat satu kali. */
-function consume_email_verification(string $token): array {
+/**
+ * Konsumsi token verifikasi tepat satu kali. Verifikasi pertama
+ * mencabut kata sandi dan sesi pra-verifikasi serta tautan Google
+ * lama. Pemilik boleh langsung membuat kata sandi baru lewat
+ * $newPassword, bila kosong kata sandi diacak dan tautan reset
+ * dikirim ke email yang sama agar pemilik tetap bisa masuk.
+ */
+function consume_email_verification(string $token, ?string $newPassword = null): array {
     $token = trim($token);
     if (!preg_match('/^[a-f0-9]{64}$/', $token)) {
         return ['ok' => false, 'message' => 'Tautan verifikasi tidak berlaku atau sudah dipakai.'];
+    }
+    $passwordSet = $newPassword !== null && $newPassword !== '';
+    if ($passwordSet && mb_strlen((string)$newPassword) < 10) {
+        return ['ok' => false,
+            'message' => 'Kata sandi baru minimal 10 karakter. Tautan verifikasi belum terpakai.'];
     }
     $db = central_db();
     $db->exec('BEGIN IMMEDIATE');
@@ -845,21 +908,47 @@ function consume_email_verification(string $token): array {
             $db->exec('ROLLBACK');
             return ['ok' => false, 'message' => 'Tautan verifikasi tidak berlaku atau sudah dipakai.'];
         }
+        $wasUnverified = empty($account['email_verified_at']);
         $db->prepare("UPDATE email_verifications SET used_at=? WHERE account_id=? AND used_at IS NULL")
             ->execute([time(), (int)$account['id']]);
-        $trialStarted = mark_email_verified($db, $account);
+        $trialStarted = mark_email_verified($db, $account, true,
+            $passwordSet ? $newPassword : null, true);
         $db->exec('COMMIT');
     } catch (Throwable $ex) {
         try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
         throw $ex;
     }
     scrub_pending_sensitive_email((string)$account['email'], 'email_verification');
-    audit((int)$account['id'], 'email_verified', $trialStarted ? 'trial_mulai' : 'trial_sudah_pernah');
+    $credentialsRevoked = $wasUnverified;
+    $passwordResetSent = false;
+    if ($credentialsRevoked && !$passwordSet) {
+        $passwordResetSent = issue_password_reset($account);
+    }
+    audit((int)$account['id'], 'email_verified',
+        ($trialStarted ? 'trial_mulai' : 'trial_sudah_pernah')
+        . ($credentialsRevoked ? ' kredensial_praverifikasi_dicabut' : '')
+        . ($credentialsRevoked && $passwordSet ? ' kata_sandi_baru_dibuat' : '')
+        . ($passwordResetSent ? ' tautan_reset_dikirim' : ''));
+    $message = $trialStarted
+        ? 'Email terverifikasi. Masa coba gratis full 1 bulan (30 hari) Anda mulai hari ini.'
+        : 'Email terverifikasi.';
+    if (!$credentialsRevoked && $passwordSet) {
+        $message .= ' Email sudah terverifikasi sebelumnya, kata sandi tidak diubah.';
+    }
+    if ($credentialsRevoked && $passwordSet) {
+        $message .= ' Kata sandi baru Anda sudah aktif dan sesi lama dikeluarkan.';
+    } elseif ($credentialsRevoked) {
+        $message .= ' Demi keamanan kata sandi sebelum verifikasi dicabut dan sesi lama dikeluarkan.'
+            . ($passwordResetSent
+                ? ' Tautan buat kata sandi baru sudah dikirim ke email Anda, berlaku 30 menit.'
+                : ' Minta tautan reset kata sandi dari halaman masuk untuk membuat kata sandi baru.');
+    }
     return ['ok' => true, 'account_id' => (int)$account['id'],
         'trial_started' => $trialStarted,
-        'message' => $trialStarted
-            ? 'Email terverifikasi. Masa coba gratis full 1 bulan (30 hari) Anda mulai hari ini.'
-            : 'Email terverifikasi.'];
+        'credentials_revoked' => $credentialsRevoked,
+        'password_set' => $credentialsRevoked && $passwordSet,
+        'password_reset_sent' => $passwordResetSent,
+        'message' => $message];
 }
 
 /**

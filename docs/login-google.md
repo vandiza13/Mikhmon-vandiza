@@ -21,7 +21,13 @@ dipasang. Publik mikhmon.vandiza.com belum dibuka oleh tahap ini.
 4. Akun baru dengan email Google terverifikasi dibuat sebagai tenant
    Standar dan masa coba gratis full 1 bulan (30 hari) langsung mulai.
 5. Akun lama hanya ditautkan bila email Google sama persis dan
-   terverifikasi. Penautan otomatis hanya untuk Gmail dan Google
+   terverifikasi. Klaim otomatis atas akun tenant yang belum
+   terverifikasi mencabut kata sandi dan sesi pra-verifikasi pada
+   transaksi yang sama, jadi pendaftar pertama yang memakai email
+   orang lain tidak bisa masuk lagi sesudah pemilik email masuk
+   Google. Penautan dari sesi yang sudah masuk kata sandi ke akun
+   yang sama mempertahankan kata sandi karena kedua bukti dipegang
+   pelaku yang sama. Penautan otomatis hanya untuk Gmail dan Google
    Workspace dengan claim hd yang cocok dengan domain email. Akun lama
    email domain lain wajib masuk dulu dengan email dan kata sandi,
    lalu menautkan Google dari halaman Akun. Ini mencegah

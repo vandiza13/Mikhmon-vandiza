@@ -296,6 +296,31 @@ function central_db(): PDO {
         }
     }
 
+    $migration = $pdo->prepare("SELECT version FROM schema_migrations WHERE version=?");
+    $migration->execute(['2027.01.01.1']);
+    $migrationRow = $migration->fetch();
+    $migration->closeCursor();
+    if (!$migrationRow) {
+        // Anti account pre-hijacking untuk akun yang sudah ada sebelum
+        // perbaikan. Tenant belum terverifikasi bisa saja didaftarkan
+        // orang lain memakai email korban, jadi kata sandi dan sesinya
+        // dicabut sekali di sini. Sesudah migrasi ini, verifikasi
+        // pertama juga mencabut kredensial pra-verifikasi di
+        // mark_email_verified. Tenant yang sudah terverifikasi dan
+        // admin tidak diubah migrasi ini.
+        $now = date('c');
+        $pdo->exec('BEGIN IMMEDIATE');
+        try {
+            revoke_unverified_tenant_credentials($pdo);
+            $pdo->prepare("INSERT INTO schema_migrations(version, applied_at) VALUES(?,?)")
+                ->execute(['2027.01.01.1', $now]);
+            $pdo->exec('COMMIT');
+        } catch (Throwable $ex) {
+            try { $pdo->exec('ROLLBACK'); } catch (Throwable $ignored) {}
+            throw $ex;
+        }
+    }
+
     ensure_admin_from_env($pdo);
     return $pdo;
 }
@@ -336,6 +361,39 @@ function delete_admin_totp_rows(PDO $pdo, int $accountId): void {
         ->execute([$accountId]);
     $pdo->prepare("DELETE FROM admin_totp WHERE account_id=?")
         ->execute([$accountId]);
+}
+/**
+ * Cabut kredensial semua tenant yang emailnya belum terverifikasi.
+ * Dipakai migrasi anti account pre-hijacking satu kali: kata sandi
+ * pendaftar pertama diacak, sesi lama gugur lewat session_version,
+ * token reset dan verifikasi lama gugur, tautan Google lama dihapus.
+ * Akun dan datanya tidak dihapus. Pemilik email tetap bisa masuk
+ * lewat tautan verifikasi baru yang meminta kata sandi baru, tautan
+ * reset, atau klaim Google. Mengembalikan jumlah akun yang dicabut.
+ * Pemanggil wajib berada di dalam transaksi tulis.
+ */
+function revoke_unverified_tenant_credentials(PDO $pdo): int {
+    $rows = $pdo->query("SELECT id FROM accounts
+        WHERE role='tenant' AND email_verified_at IS NULL")->fetchAll();
+    $now = date('c');
+    foreach ($rows as $row) {
+        $accountId = (int)$row['id'];
+        $pdo->prepare("UPDATE accounts SET pass_hash=?, password_changed_at=?,
+                session_version=session_version+1
+            WHERE id=? AND role='tenant' AND email_verified_at IS NULL")
+            ->execute([password_hash(bin2hex(random_bytes(32)), PASSWORD_DEFAULT),
+                $now, $accountId]);
+        $pdo->prepare("UPDATE password_resets SET used_at=? WHERE account_id=? AND used_at IS NULL")
+            ->execute([time(), $accountId]);
+        $pdo->prepare("UPDATE email_verifications SET used_at=? WHERE account_id=? AND used_at IS NULL")
+            ->execute([time(), $accountId]);
+        delete_oauth_identity_rows($pdo, $accountId);
+        $pdo->prepare("INSERT INTO audit_log(account_id,action,detail,at) VALUES(?,?,?,?)")
+            ->execute([$accountId, 'kredensial_praverifikasi_dicabut',
+                'migrasi anti pre-hijacking, pemilik masuk lewat verifikasi reset atau Google',
+                $now]);
+    }
+    return count($rows);
 }
 function delete_oauth_identity_rows(PDO $pdo, int $accountId): void {
     $pdo->prepare("DELETE FROM oauth_identities WHERE account_id=?")

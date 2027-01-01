@@ -7,13 +7,8 @@ set -eu
 cd "$(dirname "$0")/.."
 LABEL="${1:-harian}"
 
-if [ -z "${MIKHMON_VPN_ENABLED:-}" ] && [ -f .env ]; then
-  MIKHMON_VPN_ENABLED="$(grep -E '^MIKHMON_VPN_ENABLED=' .env | tail -n 1 | cut -d= -f2- || true)"
-fi
-COMPOSE="docker compose"
-if [ "${MIKHMON_VPN_ENABLED:-0}" = "1" ]; then
-  COMPOSE="docker compose -f docker-compose.yml -f docker-compose.vpn.yml"
-fi
+. ./scripts/compose_profile.sh
+mikhmon_resolve_compose
 
 OUT="$($COMPOSE exec -T mikhmon php scripts/backup.php --label="$LABEL")"
 echo "$OUT"

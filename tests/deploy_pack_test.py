@@ -422,6 +422,44 @@ check("runbook dan checklist gerbang login Google",
       and "docs/login-google.md" in runbook
       and "Login Google aman" in checklist)
 
+# Gerbang anti pre-hijacking, race pembayaran, dan profil deploy.
+check("auth mencabut kredensial pra-verifikasi",
+      "revokePreverificationCredentials" in auth
+      and "kredensial_praverifikasi_dicabut" in auth
+      and "credentials_revoked" in google_auth
+      and "revoke_unverified_tenant_credentials" in bootstrap
+      and "2027.01.01.1" in bootstrap)
+check("formulir verifikasi meminta kata sandi baru pemilik",
+      'id="verifikasi-password"' in index
+      and "consume_email_verification((string)($_POST['token'] ?? '')," in index)
+check("transisi pembayaran atomik bersyarat status terbuka",
+      payments.count("status IN ('pending','awaiting_verification','manual_review')") >= 5
+      and payments.count("rowCount() !== 1") >= 4
+      and "expected_proof_hash" in payments
+      and "expected_payer_name" in payments
+      and "proof_changed" in payments)
+profile = read("scripts/compose_profile.sh")
+check("profil deploy production menolak staging dan wajib override",
+      "production-vpn" in profile
+      and "MIKHMON_PRODUCTION_COMPOSE_OVERRIDE" in profile
+      and "Profil kosong atau staging-vpn ditolak" in profile
+      and "-f docker-compose.yml -f $MIKHMON_PRODUCTION_COMPOSE_OVERRIDE_RESOLVED -f docker-compose.production-vpn.yml" in profile
+      and "mikhmon_check_production_topology" in profile)
+for script in ["scripts/deploy.sh", "scripts/rollback.sh",
+               "scripts/backup_host.sh", "scripts/smoke.sh",
+               "scripts/monitor_check.sh"]:
+    text = read(script)
+    check(script + " memakai profil compose satu pintu",
+          "compose_profile.sh" in text
+          and "docker-compose.vpn.yml" not in text)
+check("env contoh profil production eksplisit",
+      "MIKHMON_DEPLOY_PROFILE=production-vpn" in env
+      and "MIKHMON_PRODUCTION_COMPOSE_OVERRIDE=/opt/mikhmon-vandiza/docker-compose.production-server.yml" in env)
+check("runbook deploy production tanpa compose staging manual",
+      "MIKHMON_DEPLOY_PROFILE wajib production-vpn" in runbook
+      and "docker compose -f docker-compose.yml -f docker-compose.vpn.yml" not in runbook
+      and "## Deploy production" in vpn_doc)
+
 if failures:
     print("\nHasil: %d gagal" % len(failures))
     sys.exit(1)

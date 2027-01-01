@@ -3,6 +3,18 @@
 # server (jaringan internal 172.30.77.0/24, egress 172.30.78.0/24, proxy
 # loopback ke app 172.30.77.10:8080, worker 172.30.77.11).
 #
+# Jalur resmi hanya lewat scripts/deploy.sh dengan
+# MIKHMON_DEPLOY_PROFILE=production-vpn dan
+# MIKHMON_PRODUCTION_COMPOSE_OVERRIDE menunjuk override server itu.
+# scripts/compose_profile.sh menyusun urutan berkas base, override
+# server, lalu berkas ini, dan menolak profil staging pada
+# production. Jangan menjalankan compose staging
+# docker-compose.vpn.yml di server-02, topologinya berlawanan.
+# Override server tidak masuk Git karena memuat topologi host,
+# tetapi isinya wajib dibuktikan dari render compose sebelum deploy:
+# app 172.30.77.10, worker 172.30.77.11, agent network_mode
+# service:mikhmon, port publik hanya 51820/udp dan 1195/tcp.
+#
 # Agent berbagi namespace jaringan app supaya koneksi API aplikasi ke
 # router tenant berasal dari 10.77.0.3 dan firewall nft agent berlaku
 # untuk seluruh namespace itu: input policy drop, hanya WireGuard

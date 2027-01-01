@@ -33,11 +33,11 @@ if ! docker image inspect "mikhmon-vandiza:$TARGET_TAG" >/dev/null 2>&1; then
 fi
 TARGET_ID="$(docker image inspect -f '{{.Id}}' "mikhmon-vandiza:$TARGET_TAG")"
 
-COMPOSE="docker compose"
-if [ "${MIKHMON_VPN_ENABLED:-0}" = "1" ]; then
-  COMPOSE="docker compose -f docker-compose.yml -f docker-compose.vpn.yml"
-fi
-export MIKHMON_COMPOSE="$COMPOSE"
+. ./scripts/compose_profile.sh
+mikhmon_resolve_compose
+echo "Profil rollback: $MIKHMON_DEPLOY_PROFILE_RESOLVED"
+$COMPOSE config --quiet
+mikhmon_check_production_topology
 
 CURRENT_TAG="$(state_value IMAGE_TAG "$STATE_DIR/current.env")"
 HOLD_OURS=0

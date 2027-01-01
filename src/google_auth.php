@@ -496,12 +496,13 @@ function google_account_would_be_new(array $claims): bool {
  * sesi terbatas TOTP admin, atau mempertahankan sesi penautan yang
  * sudah masuk penuh sesuai hasil dan peran akun.
  *
- * @return array{ok:bool,message:string,account:?array,action:string,trial_started:bool}
+ * @return array{ok:bool,message:string,account:?array,action:string,trial_started:bool,credentials_revoked:bool}
  */
 function google_resolve_identity(array $claims, ?array $linkIntent, string $ip): array {
     $fail = fn(string $message): array => [
         'ok' => false, 'message' => $message, 'account' => null,
         'action' => 'ditolak', 'trial_started' => false,
+        'credentials_revoked' => false,
     ];
     $subject = (string)($claims['sub'] ?? '');
     $email = strtolower(trim((string)($claims['email'] ?? '')));
@@ -545,10 +546,18 @@ function google_resolve_identity(array $claims, ?array $linkIntent, string $ip):
                 return $fail('Akun Google ini sudah tertaut ke akun Mikhmon lain. Masuk dengan akun Google yang emailnya sama dengan akun ini.');
             }
             $trialStarted = false;
+            $credentialsRevoked = false;
             if (($account['role'] ?? '') === 'tenant'
                 && strtolower((string)$account['email']) === $email
                 && (google_email_authoritative($claims) || $linkIntent !== null)) {
-                $trialStarted = mark_email_verified($db, $account);
+                // Klaim lewat Google tanpa sesi kata sandi mencabut
+                // kredensial pra-verifikasi. Penautan dari sesi yang
+                // sudah masuk kata sandi membuktikan kata sandi dan
+                // kotak masuk sekaligus, jadi kata sandi dipertahankan.
+                $credentialsRevoked = empty($account['email_verified_at'])
+                    && $linkIntent === null;
+                $trialStarted = mark_email_verified($db, $account,
+                    $credentialsRevoked);
                 $account = $fetchAccount((int)$account['id']);
             }
             $db->prepare("UPDATE oauth_identities SET email_snapshot=?, last_login_at=? WHERE id=?")
@@ -568,13 +577,15 @@ function google_resolve_identity(array $claims, ?array $linkIntent, string $ip):
                     ->execute([$now, (int)$account['id']]);
                 $audit((int)$account['id'], 'google_login',
                     'subjek_hash ' . $subjectHash . ' ip ' . $ip
-                    . ($trialStarted ? ' trial_mulai' : ''));
+                    . ($trialStarted ? ' trial_mulai' : '')
+                    . ($credentialsRevoked ? ' kredensial_praverifikasi_dicabut' : ''));
                 $action = 'login';
                 $account = $fetchAccount((int)$account['id']);
             }
             $db->exec('COMMIT');
             return ['ok' => true, 'message' => '', 'account' => $account,
-                'action' => $action, 'trial_started' => $trialStarted];
+                'action' => $action, 'trial_started' => $trialStarted,
+                'credentials_revoked' => $credentialsRevoked];
         }
 
         if ($linkIntent) {
@@ -603,6 +614,9 @@ function google_resolve_identity(array $claims, ?array $linkIntent, string $ip):
             }
             $db->prepare("INSERT INTO oauth_identities(account_id,provider,subject,email_snapshot,created_at,last_login_at) VALUES(?,?,?,?,?,?)")
                 ->execute([(int)$account['id'], 'google', $subject, $email, $now, $now]);
+            // Sesi kata sandi akun yang sama dan email Google yang
+            // sama persis membuktikan kedua faktor sekaligus, jadi
+            // kata sandi yang sedang dipakai tidak dicabut.
             $trialStarted = ($account['role'] ?? '') === 'tenant'
                 ? mark_email_verified($db, $account) : false;
             $audit((int)$account['id'], 'google_taut_berhasil',
@@ -619,7 +633,8 @@ function google_resolve_identity(array $claims, ?array $linkIntent, string $ip):
                 }
             }
             return ['ok' => true, 'message' => '', 'account' => $account,
-                'action' => 'tertaut', 'trial_started' => $trialStarted];
+                'action' => 'tertaut', 'trial_started' => $trialStarted,
+                'credentials_revoked' => false];
         }
 
         $st = $db->prepare("SELECT * FROM accounts WHERE email=?");
@@ -650,8 +665,17 @@ function google_resolve_identity(array $claims, ?array $linkIntent, string $ip):
             }
             $db->prepare("INSERT INTO oauth_identities(account_id,provider,subject,email_snapshot,created_at,last_login_at) VALUES(?,?,?,?,?,?)")
                 ->execute([(int)$existing['id'], 'google', $subject, $email, $now, $now]);
+            // Klaim otomatis akun tenant yang belum terverifikasi
+            // mencabut kata sandi dan sesi pra-verifikasi pada
+            // transaksi yang sama. Tanpa ini pendaftar pertama yang
+            // memakai email korban tetap bisa masuk sesudah pemilik
+            // email masuk Google. Akun admin tidak dicabut karena
+            // kata sandinya bersumber dari environment server dan
+            // panelnya tetap wajib TOTP.
+            $credentialsRevoked = ($existing['role'] ?? '') === 'tenant'
+                && empty($existing['email_verified_at']);
             $trialStarted = ($existing['role'] ?? '') === 'tenant'
-                ? mark_email_verified($db, $existing) : false;
+                ? mark_email_verified($db, $existing, true) : false;
             $db->prepare("DELETE FROM login_attempts WHERE email=?")->execute([$email]);
             if (($existing['role'] ?? '') !== 'admin') {
                 $db->prepare("UPDATE accounts SET last_login_at=? WHERE id=?")
@@ -661,7 +685,8 @@ function google_resolve_identity(array $claims, ?array $linkIntent, string $ip):
                 ($existing['role'] ?? '') === 'admin' ? 'admin_login_google' : 'google_login',
                 'tautan_baru subjek_hash ' . $subjectHash . ' ip ' . $ip
                 . (($existing['role'] ?? '') === 'admin' ? ' menunggu_totp' : '')
-                . ($trialStarted ? ' trial_mulai' : ''));
+                . ($trialStarted ? ' trial_mulai' : '')
+                . ($credentialsRevoked ? ' kredensial_praverifikasi_dicabut' : ''));
             $account = $fetchAccount((int)$existing['id']);
             $db->exec('COMMIT');
             if (($account['role'] ?? '') === 'tenant') {
@@ -674,7 +699,8 @@ function google_resolve_identity(array $claims, ?array $linkIntent, string $ip):
             }
             return ['ok' => true, 'message' => '', 'account' => $account,
                 'action' => ($account['role'] ?? '') === 'admin' ? 'login_admin' : 'login',
-                'trial_started' => $trialStarted];
+                'trial_started' => $trialStarted,
+                'credentials_revoked' => $credentialsRevoked];
         }
 
         $adminEmail = strtolower(trim(envv('MIKHMON_ADMIN_EMAIL')));
@@ -711,7 +737,8 @@ function google_resolve_identity(array $claims, ?array $linkIntent, string $ip):
         setting_set($tenantDb, 'voucher_theme', 'klasik-rapi');
         setting_set($tenantDb, 'hotspot_theme', 'terang-bersih');
         return ['ok' => true, 'message' => '', 'account' => $account,
-            'action' => 'daftar', 'trial_started' => true];
+            'action' => 'daftar', 'trial_started' => true,
+            'credentials_revoked' => false];
     } catch (Throwable $ex) {
         try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
         throw $ex;

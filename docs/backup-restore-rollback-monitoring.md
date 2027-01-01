@@ -76,6 +76,14 @@ deploy tidak dilepas script.
 
 ## Deploy dan rollback
 
+Profil compose dipilih satu pintu oleh `scripts/compose_profile.sh`
+untuk deploy, rollback, backup host, smoke, dan monitor. Production
+wajib `MIKHMON_DEPLOY_PROFILE=production-vpn` plus
+`MIKHMON_PRODUCTION_COMPOSE_OVERRIDE` menunjuk override production
+server yang tidak masuk Git. Profil kosong atau staging pada
+production ditolak sebelum container disentuh. Staging memakai
+`staging-vpn`. Rincian topologi ada di `docs/vpn-runbook.md`.
+
 `scripts/deploy.sh` sekarang:
 
 1. Tag image per commit, bentuk `versi-commit`, dan commit dicatat sebagai
@@ -135,7 +143,7 @@ Template di `deploy/systemd/` belum terpasang: `mikhmon-backup` harian
 user dan folder kerja dengan folder proyek terisolasi Mikhmon,
 pastikan nama timer tidak bentrok layanan lain dan zona waktu benar,
 lalu pasang dengan systemctl sesudah izin deploy. Template backup
-memakai compose dengan VPN.
+memakai profil compose dari .env server yang sama dengan deploy.
 
 ## Monitoring dan alert
 

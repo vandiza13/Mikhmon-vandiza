@@ -105,7 +105,8 @@ if not verification_token:
     raise SystemExit(2)
 status, _, html = request('/verifikasi-email')
 status, url, html = request('/verifikasi-email', {
-    'csrf': csrf(html), 'action': 'konfirmasi', 'token': verification_token
+    'csrf': csrf(html), 'action': 'konfirmasi', 'token': verification_token,
+    'password': 'kata-sandi-uji-123'
 })
 check('verifikasi email memulai trial Plus Remote',
       status == 200 and url.endswith('/app') and 'Dashboard Hotspot' in html)
