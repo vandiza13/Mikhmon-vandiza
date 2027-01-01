@@ -1528,9 +1528,30 @@ function op_page_router(array $acc, PDO $db): void {
             $router = $st->fetch();
             if (!$router) { flash('Router tidak ditemukan.', 'err'); redirect('/app/router'); }
             if ($action === 'hapus') {
+                $revokeVpn = ($_POST['revoke_vpn'] ?? '') === '1';
+                if ($revokeVpn) {
+                    try {
+                        // Cabut VPN lebih dulu. Bila agent belum
+                        // mengonfirmasi, router tidak dihapus supaya
+                        // operator tidak mengira akses VPN sudah mati
+                        // padahal peer lama masih hidup.
+                        vpn_revoke($acc, 'router');
+                        vpn_revoke($acc, 'owner');
+                    } catch (Throwable $ex) {
+                        error_log('hapus router cabut vpn: ' . $ex->getMessage());
+                        flash('Router belum dihapus. VPN belum bisa dicabut: '
+                            . vpn_friendly_error_message($ex), 'err');
+                        redirect('/app/router');
+                    }
+                }
                 $db->prepare("DELETE FROM routers WHERE id=?")->execute([$id]);
-                op_activity($db, 'router_hapus', $router['name']);
-                flash('Router dihapus dari akun Anda.');
+                setting_set($db, 'operator_snapshot_' . $id, '');
+                op_activity($db, 'router_hapus', $router['name']
+                    . ($revokeVpn ? ' VPN router dan owner dicabut' : ' VPN tidak dicabut'));
+                flash('Router ' . $router['name'] . ' dihapus dari akun Anda.'
+                    . ($revokeVpn
+                        ? ' VPN router dan owner sudah dicabut.'
+                        : ' Profil, voucher, dan user hotspot tetap ada. VPN tidak ikut dicabut.'));
             } else {
                 if (($router['mode'] ?? 'simulasi') !== 'simulasi' && !account_email_verified($acc)) {
                     flash('Verifikasi email Anda dulu sebelum menguji router nyata.', 'err');
@@ -1623,11 +1644,26 @@ function op_page_router(array $acc, PDO $db): void {
             '<div class="row"><form method="post">' . csrf_field() . '<input type="hidden" name="id" value="' . (int)$router['id'] . '">'
                 . '<button class="btn small" name="action" value="uji">Uji koneksi</button></form>'
                 . '<a class="btn ghost small" href="#edit-router-' . (int)$router['id'] . '">Edit</a>'
-                . '<form method="post" onsubmit="return confirm(\'Hapus router ini?\')">' . csrf_field()
-                . '<input type="hidden" name="id" value="' . (int)$router['id'] . '">'
-                . '<button class="btn ghost small" name="action" value="hapus">Hapus</button></form></div>'];
+                . '<a class="btn danger small" href="#hapus-router-' . (int)$router['id'] . '">Hapus</a></div>'];
+        $confirmDelete = 'Hapus router ' . $router['name'] . ' dari akun Anda? '
+            . 'Profil, voucher, dan user hotspot tetap ada dan akan menempel ke router berikutnya. '
+            . 'Data pada router fisik tidak dihapus. '
+            . 'VPN hanya dicabut bila kotak cabut VPN dicentang.';
         $editForms .= '<section class="card" id="edit-router-' . (int)$router['id'] . '"><h2>Edit router '
-            . e($router['name']) . '</h2>' . op_router_form($router) . '</section>';
+            . e($router['name']) . '</h2>' . op_router_form($router)
+            . '<div class="danger-zone" id="hapus-router-' . (int)$router['id'] . '">'
+            . '<h3>Hapus router ' . e($router['name']) . '</h3>'
+            . '<p>Router dan kredensial API terenkripsi dihapus dari akun Anda. '
+            . 'Profil, voucher, user hotspot, dan antrean sync tetap ada. '
+            . 'Data pada router fisik tidak dihapus. Cache snapshot router dibersihkan.</p>'
+            . '<p>VPN Remote tidak otomatis dicabut. Centang pilihan di bawah bila peer router '
+            . 'dan owner juga harus dimatikan sekarang.</p>'
+            . '<form method="post" data-confirm="' . e($confirmDelete) . '">' . csrf_field()
+            . '<input type="hidden" name="id" value="' . (int)$router['id'] . '">'
+            . '<label class="check-row"><input type="checkbox" name="revoke_vpn" value="1"> '
+            . 'Cabut VPN router dan owner sekalian</label>'
+            . '<button class="btn danger" name="action" value="hapus">Hapus router '
+            . e($router['name']) . '</button></form></div></section>';
     }
     $body = '<h1>Router Saya</h1><p class="muted">Session router, identity, RouterOS, resource, hotspot name, DNS login, dan auto refresh.</p>'
         . op_cards([

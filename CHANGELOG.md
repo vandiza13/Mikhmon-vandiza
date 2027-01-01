@@ -2,6 +2,18 @@
 
 ## Belum rilis
 
+- Perbaikan VPN Remote v0.14.1. Peer router, owner, dan god yang
+  sudah dicabut bisa dibuat ulang tanpa menabrak generation lama.
+  Generation direservasi atomik dari semua status termasuk revoked,
+  satu reservasi pending per akun dan jenis peer, reservasi gagal
+  atau basi tidak memakai ulang nomornya, dan mutasi VPN
+  diserialisasi antar proses app dan worker. Error VPN ke pengguna
+  tidak lagi memuat SQLSTATE, nama tabel, path server, atau alamat
+  agent mentah. Menu Hapus router kini terlihat di ponsel sebagai
+  zona bahaya pada kartu Edit dengan nama router, akibat penghapusan,
+  pembersihan cache snapshot, dan pilihan mencabut VPN router serta
+  owner sekalian.
+
 - Poles motion mewah terukur v0.14.0. Transisi antar halaman fade
   through dengan topbar, sidebar, dan bottom navigation sebagai
   jangkar, masuk halaman terorkestra sekali, angka dashboard dan

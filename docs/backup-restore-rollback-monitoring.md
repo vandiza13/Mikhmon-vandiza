@@ -118,7 +118,7 @@ production ditolak sebelum container disentuh. Staging memakai
 Rollback manual:
 
     ./scripts/rollback.sh
-    ./scripts/rollback.sh 0.14.0-abcdef123456
+    ./scripts/rollback.sh 0.14.1-abcdef123456
 
 Rollback manual juga backup keadaan sekarang lebih dulu dan menolak bila
 image aplikasi atau agent tujuan tidak ada di host, atau idnya tidak

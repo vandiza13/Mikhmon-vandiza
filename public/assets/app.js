@@ -32,6 +32,14 @@
       render();
     });
     var topbar=document.querySelector('.topbar'); if(topbar){var logout=topbar.querySelector('.logout-form'); topbar.insertBefore(b,logout||null);}else{document.body.appendChild(b);}
+    document.querySelectorAll('form[data-confirm]').forEach(function(form){
+      form.addEventListener('submit', function(event){
+        if (!window.confirm(form.getAttribute('data-confirm') || 'Lanjutkan?')) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+        }
+      });
+    });
     document.querySelectorAll('form').forEach(function(form){
       form.addEventListener('submit', function(){
         var submitter=document.activeElement;

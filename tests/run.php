@@ -495,6 +495,82 @@ $keputusanPublik = vpn_router_host_decision($allocAActive, '203.0.113.10', 'nyat
 check('alamat publik tanpa VPN tetap mode nyata',
     $keputusanPublik['ok'] && $keputusanPublik['mode'] === 'nyata' && $keputusanPublik['host'] === '203.0.113.10');
 
+// Regresi screenshot 1 Januari 2027: router peer generation 1 sudah
+// dicabut, lalu Buat VPN memilih generation 1 lagi dan menabrak
+// UNIQUE(account_id,kind,generation) sampai SQL mentah tampil.
+$db->prepare("INSERT INTO vpn_peers(account_id,kind,protocol,address,generation,status,created_at,updated_at,revoked_at)
+    VALUES(?,?,?,?,?,'revoked',?,?,?)")
+    ->execute([$tenantC, 'router', 'wireguard', $allocC['router_ip'], 1,
+        date('c'), date('c'), date('c')]);
+$db->prepare("UPDATE vpn_allocations SET status='revoked' WHERE account_id=?")
+    ->execute([$tenantC]);
+check('peer router dicabut tidak dianggap peer aktif',
+    vpn_peer($tenantC, 'router') === null
+    && (int)vpn_latest_peer($tenantC, 'router')['generation'] === 1);
+$reservasiRouter = vpn_reserve_peer($tenantC, 'router', 'wireguard', $allocC['router_ip']);
+check('buat ulang sesudah dicabut memakai generation berikutnya',
+    (int)$reservasiRouter['generation'] === 2
+    && $reservasiRouter['status'] === 'pending'
+    && vpn_peer($tenantC, 'router') === null);
+$dbKedua = new PDO('sqlite:' . $tmp . '/central.sqlite');
+$dbKedua->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+$dbKedua->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
+$dbKedua->exec('PRAGMA busy_timeout=10000');
+$reservasiBersamaanDitolak = false;
+try {
+    vpn_reserve_peer($tenantC, 'router', 'wireguard', $allocC['router_ip'], $dbKedua);
+} catch (RuntimeException $ex) {
+    $reservasiBersamaanDitolak = str_contains($ex->getMessage(), 'VPN sedang dibuat')
+        && !str_contains($ex->getMessage(), 'SQLSTATE');
+}
+check('reservasi VPN bersamaan ditolak ramah tanpa generation ganda',
+    $reservasiBersamaanDitolak
+    && (int)$db->query("SELECT COUNT(*) c FROM vpn_peers
+        WHERE account_id=$tenantC AND kind='router' AND status='pending'")->fetch()['c'] === 1);
+vpn_fail_reserved_peer((int)$reservasiRouter['id']);
+$reservasiRouterBaru = vpn_reserve_peer($tenantC, 'router', 'wireguard', $allocC['router_ip']);
+check('generation reservasi gagal tidak dipakai ulang',
+    (int)$reservasiRouterBaru['generation'] === 3);
+$peerRouterBaru = vpn_activate_reserved_peer($reservasiRouterBaru, [
+    'private_key' => 'private-c-baru',
+    'preshared_key' => 'psk-c-baru',
+    'public_key' => str_repeat('C', 43) . '=',
+    'hub_public_key' => str_repeat('B', 43) . '=',
+], 100);
+check('peer buat ulang aktif dan alokasi hidup lagi',
+    (int)$peerRouterBaru['generation'] === 3
+    && $peerRouterBaru['status'] === 'active'
+    && vpn_allocation($tenantC)['status'] === 'active'
+    && (int)$db->query("SELECT COUNT(*) c FROM vpn_peers
+        WHERE account_id=$tenantC AND kind='router' AND status='revoked'")->fetch()['c'] === 2);
+$db->prepare("INSERT INTO vpn_peers(account_id,kind,protocol,address,generation,status,created_at,updated_at,revoked_at)
+    VALUES(?,?,?,?,?,'revoked',?,?,?)")
+    ->execute([$tenantC, 'owner', 'wireguard', $allocC['owner_ip'], 1,
+        date('c'), date('c'), date('c')]);
+$reservasiOwner = vpn_reserve_peer($tenantC, 'owner', 'wireguard', $allocC['owner_ip']);
+check('owner buat ulang sesudah dicabut memakai generation berikutnya',
+    (int)$reservasiOwner['generation'] === 2);
+vpn_fail_reserved_peer((int)$reservasiOwner['id']);
+$db->prepare("INSERT INTO vpn_peers(account_id,kind,protocol,address,generation,status,created_at,updated_at)
+    VALUES(?,?,?,?,?,'pending',?,?)")
+    ->execute([$tenantC, 'owner', 'wireguard', $allocC['owner_ip'], 3,
+        date('c', time() - 121), date('c', time() - 121)]);
+$reservasiOwnerBaru = vpn_reserve_peer($tenantC, 'owner', 'wireguard', $allocC['owner_ip']);
+check('reservasi pending basi dicabut dan generation tetap naik',
+    (int)$reservasiOwnerBaru['generation'] === 4
+    && $db->query("SELECT status FROM vpn_peers
+        WHERE account_id=$tenantC AND kind='owner' AND generation=3")->fetch()['status'] === 'revoked');
+vpn_fail_reserved_peer((int)$reservasiOwnerBaru['id']);
+$pesanSqlRamah = vpn_friendly_error_message(new PDOException(
+    'SQLSTATE[23000]: Integrity constraint violation: 19 UNIQUE constraint failed: vpn_peers.account_id'));
+$pesanAgentRamah = vpn_friendly_error_message(new RuntimeException(
+    'Agent VPN tidak terjangkau: Failed to connect to 127.0.0.1 port 8797'));
+check('error VPN ke pengguna tidak memuat SQL atau alamat agent mentah',
+    !str_contains($pesanSqlRamah, 'SQLSTATE')
+    && !str_contains($pesanSqlRamah, 'vpn_peers')
+    && !str_contains($pesanAgentRamah, '127.0.0.1')
+    && str_contains($pesanAgentRamah, 'belum bisa dihubungi'));
+
 
 // Area operator setara Mikhmon asli.
 $profileCols = array_column($dba->query("PRAGMA table_info(profiles)")->fetchAll(), 'name');
@@ -832,6 +908,13 @@ $auditGod2 = $db->query("SELECT detail FROM audit_log WHERE action='vpn_god_rota
 check('rotasi god kedua mencatat sidik lama dan baru',
     $auditGod2 && str_contains((string)$auditGod2['detail'], 'sidik lama ' . $godSidik1)
     && str_contains((string)$auditGod2['detail'], 'sidik baru ' . vpn_public_key_fingerprint($godKey2)));
+$db->exec("UPDATE vpn_peers SET status='revoked', revoked_at='" . date('c')
+    . "' WHERE account_id=0 AND kind='god' AND status IN ('active','frozen')");
+$godKey3 = base64_encode(str_repeat("\x03", 32));
+try { vpn_set_god_public_key($godKey3, (int)$admin['id']); } catch (Throwable $ex) {}
+check('god buat ulang sesudah dicabut memakai generation berikutnya',
+    (int)vpn_latest_peer(0, 'god')['generation'] === 3
+    && vpn_peer(0, 'god')['public_key'] === $godKey3);
 
 // Rotasi admin lewat environment tidak meninggalkan admin lama.
 $adminLamaId = (int)$admin['id'];

@@ -22,12 +22,12 @@ def read(path):
     return (ROOT / path).read_text(encoding="utf-8")
 
 
-check("VERSION tetap 0.14.0", read("VERSION").strip() == "0.14.0")
+check("VERSION tetap 0.14.1", read("VERSION").strip() == "0.14.1")
 
 env = read(".env.example")
 for needle in [
     "MIKHMON_BASE_URL=https://mikhmon.vandiza.com",
-    "MIKHMON_IMAGE_TAG=0.14.0",
+    "MIKHMON_IMAGE_TAG=0.14.1",
     "MIKHMON_PAYMENT_PROVIDER=manual",
     "MIKHMON_QRIS_STATIC_IMAGE=/var/www/html/storage/payment_qr/qris-statis.png",
     "MIKHMON_QRIS_MERCHANT_NAME=Vandiza Tech",
@@ -47,7 +47,7 @@ for needle in ["MIKHMON_QRIS_STATIC_IMAGE", "MIKHMON_QRIS_MERCHANT_NAME",
 
 for compose in ["docker-compose.yml", "docker-compose.vpn.yml"]:
     text = read(compose)
-    check(compose + " memakai tag bawaan 0.14.0", "0.14.0" in text and "0.11.1" not in text)
+    check(compose + " memakai tag bawaan 0.14.1", "0.14.1" in text and "0.11.1" not in text)
 check(
     "compose endpoint VPN produksi",
     read("docker-compose.yml").count("vpn.mikhmon.vandiza.com") >= 2
@@ -221,7 +221,7 @@ check("compose VPN production agent dan worker berbagi namespace app",
       and prod_vpn.count("MIKHMON_VPN_AGENT_URL: http://127.0.0.1:8797") == 2
       and "172.30.77.11" not in prod_vpn
       and "172.30.77.10:8797" not in prod_vpn
-      and "image: mikhmon-vpn-agent:${MIKHMON_IMAGE_TAG:-0.14.0}" in prod_vpn
+      and "image: mikhmon-vpn-agent:${MIKHMON_IMAGE_TAG:-0.14.1}" in prod_vpn
       and "MIKHMON_VPN_IMAGE_TAG" not in prod_vpn)
 agent_dockerfile = read("agent/Dockerfile")
 check("base image agent dipin tag eksplisit dan digest",
@@ -527,6 +527,39 @@ check("script RouterOS mendeteksi port Winbox tenant",
       and 'set [find name="winbox"] port=' not in vpn2
       and vpn2.count("dst-port=\\$winboxPort") == 4
       and vpn2.count('set [find name="api"] port=$apiPort disabled=no') == 2)
+
+
+# Regresi VPN dicabut lalu dibuat ulang dan zona bahaya hapus router.
+vpn3 = read("src/vpn.php")
+check("generation VPN dihitung dari semua status termasuk revoked",
+      vpn3.count("COALESCE(MAX(generation),0)+1") >= 2
+      and "function vpn_reserve_peer" in vpn3
+      and "idx_vpn_peers_one_pending" in vpn3
+      and "status IN ('active','frozen')" in vpn3)
+check("mutasi VPN diserialisasi antar proses",
+      "function vpn_with_mutation_lock" in vpn3
+      and "vpn-mutation.lock" in vpn3
+      and "vpn_provision_locked" in vpn3
+      and "vpn_revoke_locked" in vpn3
+      and "vpn_reconcile_all_locked" in vpn3)
+index_php = read("public/index.php")
+check("flash VPN memakai pesan ramah bukan SQL mentah",
+      index_php.count("vpn_friendly_error_message($ex)") >= 3
+      and "flash('VPN belum aktif: ' . $ex->getMessage()" not in index_php
+      and "flash('God VPN belum aktif: ' . $ex->getMessage()" not in index_php)
+operator = read("src/operator.php")
+check("hapus router terlihat sebagai zona bahaya dengan akibat jelas",
+      "danger-zone" in operator
+      and "Hapus router " in operator
+      and "data-confirm" in operator
+      and "Profil, voucher, user hotspot, dan antrean sync tetap ada" in operator
+      and "Data pada router fisik tidak dihapus" in operator
+      and "Cabut VPN router dan owner sekalian" in operator
+      and "setting_set($db, 'operator_snapshot_' . $id, '')" in operator)
+check("konfirmasi hapus dan zona bahaya ramah ponsel",
+      "form[data-confirm]" in read("public/assets/app.js")
+      and ".danger-zone" in read("public/assets/app.css")
+      and ".danger-zone .btn{width:100%" in read("public/assets/app.css"))
 
 if failures:
     print("\nHasil: %d gagal" % len(failures))

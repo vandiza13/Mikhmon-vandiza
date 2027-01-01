@@ -43,6 +43,11 @@ function vpn_schema(?PDO $db = null): PDO {
         revoked_at TEXT,
         UNIQUE(account_id, kind, generation))");
     $db->exec("CREATE INDEX IF NOT EXISTS idx_vpn_peers_account ON vpn_peers(account_id, kind, status)");
+    // Satu reservasi provisioning per akun dan jenis peer. Indeks parsial
+    // ini menjadi pagar terakhir bila dua permintaan tiba bersamaan,
+    // selain transaksi BEGIN IMMEDIATE pada vpn_reserve_peer.
+    $db->exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_vpn_peers_one_pending
+        ON vpn_peers(account_id, kind) WHERE status='pending'");
     $db->exec("CREATE TABLE IF NOT EXISTS vpn_jobs(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         account_id INTEGER NOT NULL DEFAULT 0,
@@ -78,6 +83,86 @@ function vpn_config(): array {
         'agent_token' => envv('MIKHMON_VPN_AGENT_TOKEN'),
         'agent_ca' => envv('MIKHMON_VPN_AGENT_CA'),
     ];
+}
+
+/**
+ * Serialisasi mutasi VPN antar proses app dan worker.
+ *
+ * Provisioning, pencabutan, freeze, rotasi god, dan rekonsiliasi sama
+ * sama mengubah database lalu meminta agent menerapkan snapshot.
+ * Tanpa kunci bersama, dua aksi bisa saling menimpa urutan agent
+ * walau generation masing masing sudah unik. Storage app dan worker
+ * adalah volume yang sama pada compose production dan staging.
+ * Kedalaman statis membuat pemanggilan bersarang dalam proses yang
+ * sama tidak mengunci dirinya sendiri.
+ */
+function vpn_with_mutation_lock(callable $operation): mixed {
+    static $depth = 0;
+    static $handle = null;
+    if ($depth > 0) {
+        $depth++;
+        try {
+            return $operation();
+        } finally {
+            $depth--;
+        }
+    }
+    $path = storage_dir() . '/vpn-mutation.lock';
+    $handle = @fopen($path, 'c');
+    if ($handle === false || !flock($handle, LOCK_EX)) {
+        if (is_resource($handle)) fclose($handle);
+        $handle = null;
+        throw new RuntimeException('VPN sedang diproses. Tunggu sebentar lalu coba lagi.');
+    }
+    $depth = 1;
+    try {
+        return $operation();
+    } finally {
+        $depth = 0;
+        flock($handle, LOCK_UN);
+        fclose($handle);
+        $handle = null;
+    }
+}
+
+/**
+ * Pesan VPN yang aman ditampilkan ke pengguna.
+ *
+ * Hanya pesan validasi dan keadaan yang memang ditulis untuk
+ * pengguna yang diteruskan. SQLSTATE, nama tabel, path server,
+ * pesan curl, dan error mentah agent dicatat di log server oleh
+ * pemanggil, tetapi tidak pernah menjadi flash atau catatan agent
+ * pada halaman tenant.
+ */
+function vpn_friendly_error_message(Throwable $ex): string {
+    $message = trim($ex->getMessage());
+    if (str_starts_with($message, 'Agent VPN tidak terjangkau')) {
+        return 'Agent VPN belum bisa dihubungi. Tunggu sebentar lalu coba lagi.';
+    }
+    $safePrefixes = [
+        'Jenis peer VPN tidak valid.',
+        'Verifikasi email Anda dulu sebelum membuat VPN.',
+        'Langganan tidak aktif, VPN dibekukan.',
+        'Peer owner hanya untuk paket Plus Remote.',
+        'Peer owner memakai WireGuard.',
+        'Agent VPN belum dikonfigurasi.',
+        'Agent VPN belum mengonfirmasi',
+        'Agent VPN menolak permintaan.',
+        'Respons agent VPN tidak',
+        'Tanda tangan respons agent VPN tidak valid.',
+        'Blok alamat VPN habis.',
+        'Email pelanggan belum terverifikasi',
+        'Status VPN tidak valid.',
+        'Kunci publik WireGuard god tidak valid.',
+        'Kunci publik god itu sudah aktif',
+        'VPN sedang diproses.',
+        'VPN sedang dibuat.',
+        'Pembuatan VPN ini sudah digantikan permintaan yang lebih baru.',
+    ];
+    foreach ($safePrefixes as $prefix) {
+        if (str_starts_with($message, $prefix)) return mb_substr($message, 0, 300);
+    }
+    return 'VPN belum bisa diproses saat ini. Tunggu sebentar lalu coba lagi.';
 }
 
 function vpn_subscription_active(array $account): bool {
@@ -136,13 +221,167 @@ function vpn_router_host_decision(?array $allocation, string $host, string $mode
 }
 
 function vpn_peer(int $accountId, string $kind): ?array {
+    // Peer yang sedang berlaku hanya active atau frozen. Peer pending
+    // adalah reservasi provisioning dan peer revoked adalah riwayat,
+    // keduanya tidak boleh dianggap script atau konfigurasi yang bisa
+    // dipakai.
     $db = vpn_schema();
-    $st = $db->prepare("SELECT * FROM vpn_peers WHERE account_id=? AND kind=? AND status!='revoked' ORDER BY generation DESC LIMIT 1");
+    $st = $db->prepare("SELECT * FROM vpn_peers
+        WHERE account_id=? AND kind=? AND status IN ('active','frozen')
+        ORDER BY generation DESC LIMIT 1");
     $st->execute([$accountId, $kind]);
     return $st->fetch() ?: null;
 }
 
+function vpn_latest_peer(int $accountId, string $kind): ?array {
+    $db = vpn_schema();
+    $st = $db->prepare("SELECT * FROM vpn_peers
+        WHERE account_id=? AND kind=? ORDER BY generation DESC LIMIT 1");
+    $st->execute([$accountId, $kind]);
+    return $st->fetch() ?: null;
+}
+
+/**
+ * Reservasi generation peer berikutnya secara atomik.
+ *
+ * Generation dihitung dari semua status, termasuk revoked. Inilah
+ * perbaikan bug peer dicabut lalu dibuat ulang: peer aktif memang
+ * tidak ada, tetapi generation lama tetap sudah terpakai dan tidak
+ * boleh dipilih lagi. Baris pending ditulis dalam BEGIN IMMEDIATE
+ * sebelum agent dipanggil, jadi dua permintaan bersamaan tidak bisa
+ * memilih generation yang sama. Permintaan kedua yang tiba saat
+ * reservasi masih segar ditolak dengan pesan ramah. Reservasi yang
+ * ditinggal proses mati lebih dari dua menit dicabut agar akun tidak
+ * terkunci selamanya, generationnya tetap tidak dipakai ulang.
+ */
+function vpn_reserve_peer(int $accountId, string $kind, string $protocol,
+        string $address, ?PDO $db = null): array {
+    $db = vpn_schema($db);
+    $db->exec('BEGIN IMMEDIATE');
+    try {
+        $st = $db->prepare("SELECT id, updated_at FROM vpn_peers
+            WHERE account_id=? AND kind=? AND status='pending'
+            ORDER BY generation DESC");
+        $st->execute([$accountId, $kind]);
+        $pending = $st->fetchAll();
+        $st->closeCursor();
+        foreach ($pending as $row) {
+            $updatedAt = strtotime((string)$row['updated_at']);
+            if ($updatedAt !== false && $updatedAt < time() - 120) {
+                $db->prepare("UPDATE vpn_peers
+                    SET status='revoked', secret_enc=NULL, revoked_at=?, updated_at=?
+                    WHERE id=? AND status='pending'")
+                    ->execute([date('c'), date('c'), (int)$row['id']]);
+            } else {
+                throw new RuntimeException(
+                    'VPN sedang dibuat. Tunggu sebentar lalu muat ulang halaman ini.');
+            }
+        }
+        $st = $db->prepare("SELECT COALESCE(MAX(generation),0)+1 AS generation
+            FROM vpn_peers WHERE account_id=? AND kind=?");
+        $st->execute([$accountId, $kind]);
+        $generation = (int)$st->fetch()['generation'];
+        $st->closeCursor();
+        $db->prepare("INSERT INTO vpn_peers(
+                account_id,kind,protocol,address,generation,status,created_at,updated_at)
+            VALUES(?,?,?,?,?,'pending',?,?)")
+            ->execute([$accountId, $kind, $protocol, $address, $generation,
+                date('c'), date('c')]);
+        $id = (int)$db->lastInsertId();
+        $db->exec('COMMIT');
+    } catch (Throwable $ex) {
+        try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
+        throw $ex;
+    }
+    $st = $db->prepare('SELECT * FROM vpn_peers WHERE id=?');
+    $st->execute([$id]);
+    return $st->fetch();
+}
+
+function vpn_fail_reserved_peer(int $peerId): void {
+    try {
+        vpn_schema()->prepare("UPDATE vpn_peers
+            SET status='revoked', secret_enc=NULL, revoked_at=?, updated_at=?
+            WHERE id=? AND status='pending'")
+            ->execute([date('c'), date('c'), $peerId]);
+    } catch (Throwable $ex) {
+        error_log('vpn reservasi gagal dicabut: ' . $ex->getMessage());
+    }
+}
+
+/**
+ * Aktifkan reservasi sesudah agent mengonfirmasi material.
+ *
+ * Peer lama dicabut dan reservasi diaktifkan dalam satu transaksi.
+ * Bila reservasi ternyata sudah digantikan generation yang lebih
+ * baru, reservasi ini dicabut dan tidak boleh menimpa peer baru.
+ */
+function vpn_activate_reserved_peer(array $reserved, array $material, int $version): array {
+    $db = vpn_schema();
+    $db->exec('BEGIN IMMEDIATE');
+    try {
+        $st = $db->prepare('SELECT * FROM vpn_peers WHERE id=?');
+        $st->execute([(int)$reserved['id']]);
+        $current = $st->fetch();
+        $st->closeCursor();
+        if (!$current || $current['status'] !== 'pending') {
+            throw new RuntimeException(
+                'Pembuatan VPN ini sudah digantikan permintaan yang lebih baru. Muat ulang halaman ini.');
+        }
+        $st = $db->prepare("SELECT COUNT(*) c FROM vpn_peers
+            WHERE account_id=? AND kind=? AND generation>? AND status!='revoked'");
+        $st->execute([(int)$current['account_id'], $current['kind'],
+            (int)$current['generation']]);
+        $newer = (int)$st->fetch()['c'];
+        $st->closeCursor();
+        if ($newer > 0) {
+            $db->prepare("UPDATE vpn_peers
+                SET status='revoked', secret_enc=NULL, revoked_at=?, updated_at=?
+                WHERE id=? AND status='pending'")
+                ->execute([date('c'), date('c'), (int)$current['id']]);
+            $db->exec('COMMIT');
+            throw new RuntimeException(
+                'Pembuatan VPN ini sudah digantikan permintaan yang lebih baru. Muat ulang halaman ini.');
+        }
+        $db->prepare("UPDATE vpn_peers
+            SET status='revoked', secret_enc=NULL, revoked_at=?, updated_at=?
+            WHERE account_id=? AND kind=? AND id<>?
+              AND status IN ('active','frozen')")
+            ->execute([date('c'), date('c'), (int)$current['account_id'],
+                $current['kind'], (int)$current['id']]);
+        $db->prepare("UPDATE vpn_peers
+            SET public_key=?, username=?, secret_enc=?, cert_fingerprint=?,
+                status='active', updated_at=?
+            WHERE id=? AND status='pending'")
+            ->execute([
+                $material['public_key'] ?? null,
+                $material['username'] ?? null,
+                encrypt_secret(json_encode($material, JSON_UNESCAPED_SLASHES)),
+                $material['cert_fingerprint'] ?? null,
+                date('c'),
+                (int)$current['id'],
+            ]);
+        $db->prepare("UPDATE vpn_allocations
+            SET status='active', desired_version=?, applied_version=?,
+                last_error=NULL, updated_at=?
+            WHERE account_id=?")
+            ->execute([$version, $version, date('c'), (int)$current['account_id']]);
+        $db->exec('COMMIT');
+    } catch (Throwable $ex) {
+        try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
+        throw $ex;
+    }
+    $st = $db->prepare('SELECT * FROM vpn_peers WHERE id=?');
+    $st->execute([(int)$reserved['id']]);
+    return $st->fetch();
+}
+
 function vpn_allocate(array $account, int $apiPort, string $protocol): array {
+    return vpn_with_mutation_lock(
+        static fn(): array => vpn_allocate_locked($account, $apiPort, $protocol));
+}
+
+function vpn_allocate_locked(array $account, int $apiPort, string $protocol): array {
     $db = vpn_schema();
     $apiPort = max(1, min(65535, $apiPort));
     $protocol = $protocol === 'openvpn' ? 'openvpn' : 'wireguard';
@@ -330,13 +569,18 @@ function vpn_apply_snapshot(string $action = 'apply', int $accountId = 0): array
             ->execute([mb_substr($ex->getMessage(), 0, 500)]);
         if ($accountId > 0) {
             $db->prepare('UPDATE vpn_allocations SET last_error=?, updated_at=? WHERE account_id=?')
-                ->execute([mb_substr($ex->getMessage(), 0, 500), date('c'), $accountId]);
+                ->execute([vpn_friendly_error_message($ex), date('c'), $accountId]);
         }
         throw $ex;
     }
 }
 
 function vpn_provision(array $account, string $kind, string $protocol, int $apiPort): array {
+    return vpn_with_mutation_lock(
+        static fn(): array => vpn_provision_locked($account, $kind, $protocol, $apiPort));
+}
+
+function vpn_provision_locked(array $account, string $kind, string $protocol, int $apiPort): array {
     if (!in_array($kind, ['router', 'owner'], true)) throw new InvalidArgumentException('Jenis peer VPN tidak valid.');
     // Baca ulang akun agar salinan sesi lama tidak bisa melewati gerbang.
     $stAccount = central_db()->prepare("SELECT * FROM accounts WHERE id=?");
@@ -354,57 +598,57 @@ function vpn_provision(array $account, string $kind, string $protocol, int $apiP
         throw new RuntimeException('Peer owner memakai WireGuard.');
     }
     $allocation = vpn_allocate($account, $apiPort, $kind === 'router' ? $protocol : (string)(vpn_allocation((int)$account['id'])['protocol'] ?? $protocol));
-    $db = vpn_schema();
     $old = vpn_peer((int)$account['id'], $kind);
-    $generation = $old ? (int)$old['generation'] + 1 : 1;
+    $previousLatest = vpn_latest_peer((int)$account['id'], $kind);
     $address = $kind === 'router' ? $allocation['router_ip'] : $allocation['owner_ip'];
 
-    // Snapshot kandidat dikirim ke agent. Agent membuat material, memasang
-    // peer dan firewall, lalu mengembalikan material tenant satu kali.
-    $version = vpn_next_desired_version();
-    $snapshot = vpn_desired_snapshot($version);
-    foreach ($snapshot['allocations'] as &$item) {
-        if ($item['account_id'] === (int)$account['id']) $item['active'] = true;
-    }
-    unset($item);
-    $response = vpn_agent_request('/v1/provision', [
-        'snapshot' => $snapshot,
-        'peer' => [
-            'account_id' => (int)$account['id'],
-            'kind' => $kind,
-            'protocol' => $protocol,
-            'address' => $address,
-            'generation' => $generation,
-            'enabled' => true,
-        ],
-    ]);
-    if ((int)($response['applied_version'] ?? -1) !== $version || empty($response['material'])) {
-        throw new RuntimeException('Agent VPN belum mengonfirmasi provisioning.');
-    }
-    $material = $response['material'];
-    $db->beginTransaction();
+    // Reservasi generation ditulis dulu secara atomik. Peer revoked
+    // tetap dihitung, jadi membuat ulang sesudah dicabut tidak pernah
+    // memilih generation lama yang menabrak UNIQUE.
+    $reserved = vpn_reserve_peer((int)$account['id'], $kind, $protocol, $address);
+    $generation = (int)$reserved['generation'];
+
     try {
-        if ($old) {
-            $db->prepare("UPDATE vpn_peers SET status='revoked', secret_enc=NULL, revoked_at=?, updated_at=? WHERE id=?")
-                ->execute([date('c'), date('c'), (int)$old['id']]);
+        // Snapshot kandidat dikirim ke agent. Agent membuat material,
+        // memasang peer dan firewall, lalu mengembalikan material
+        // tenant satu kali. Baris pending tidak masuk snapshot, peer
+        // lama tetap berlaku sampai kandidat terkonfirmasi.
+        $version = vpn_next_desired_version();
+        $snapshot = vpn_desired_snapshot($version);
+        foreach ($snapshot['allocations'] as &$item) {
+            if ($item['account_id'] === (int)$account['id']) $item['active'] = true;
         }
-        $db->prepare('INSERT INTO vpn_peers(account_id,kind,protocol,address,public_key,username,secret_enc,cert_fingerprint,generation,status,created_at,updated_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
-            ->execute([(int)$account['id'], $kind, $protocol, $address,
-                $material['public_key'] ?? null, $material['username'] ?? null,
-                encrypt_secret(json_encode($material, JSON_UNESCAPED_SLASHES)),
-                $material['cert_fingerprint'] ?? null, $generation, 'active', date('c'), date('c')]);
-        $db->prepare("UPDATE vpn_allocations SET status='active', desired_version=?, applied_version=?, last_error=NULL, updated_at=? WHERE account_id=?")
-            ->execute([$version, $version, date('c'), (int)$account['id']]);
-        $db->commit();
+        unset($item);
+        $response = vpn_agent_request('/v1/provision', [
+            'snapshot' => $snapshot,
+            'peer' => [
+                'account_id' => (int)$account['id'],
+                'kind' => $kind,
+                'protocol' => $protocol,
+                'address' => $address,
+                'generation' => $generation,
+                'enabled' => true,
+            ],
+        ]);
+        if ((int)($response['applied_version'] ?? -1) !== $version || empty($response['material'])) {
+            throw new RuntimeException('Agent VPN belum mengonfirmasi provisioning.');
+        }
+        $peer = vpn_activate_reserved_peer($reserved, $response['material'], $version);
     } catch (Throwable $ex) {
-        if ($db->inTransaction()) $db->rollBack();
+        // Generation reservasi yang gagal tetap dikonsumsi sebagai
+        // revoked. Percobaan berikutnya naik ke generation sesudahnya,
+        // bukan memakai ulang nomor yang mungkin sudah dilihat agent.
+        vpn_fail_reserved_peer((int)$reserved['id']);
         throw $ex;
     }
     vpn_record_agent_success($response);
     if ($kind === 'router') vpn_attach_router($account, $allocation);
-    audit((int)$account['id'], $old ? 'vpn_rotate' : 'vpn_provision', $kind . ' ' . $protocol . ' generasi ' . $generation);
-    return vpn_peer((int)$account['id'], $kind);
+    $auditAction = $old ? 'vpn_rotate'
+        : (($previousLatest && $previousLatest['status'] === 'revoked')
+            ? 'vpn_recreate' : 'vpn_provision');
+    audit((int)$account['id'], $auditAction,
+        $kind . ' ' . $protocol . ' generasi ' . $generation);
+    return $peer;
 }
 
 function vpn_attach_router(array $account, ?array $allocation = null): void {
@@ -420,10 +664,25 @@ function vpn_attach_router(array $account, ?array $allocation = null): void {
 }
 
 function vpn_revoke(array $account, string $kind): void {
+    vpn_with_mutation_lock(static function () use ($account, $kind): void {
+        vpn_revoke_locked($account, $kind);
+    });
+}
+
+function vpn_revoke_locked(array $account, string $kind): void {
     if (!in_array($kind, ['router', 'owner'], true)) throw new InvalidArgumentException('Jenis peer VPN tidak valid.');
     $db = vpn_schema();
     $peer = vpn_peer((int)$account['id'], $kind);
-    if (!$peer) return;
+    if (!$peer) {
+        // Reservasi pending yang ditinggal proses mati ikut dicabut.
+        // Kunci mutasi memastikan tidak ada provisioning hidup yang
+        // sedang memakai reservasi ini pada proses lain.
+        $db->prepare("UPDATE vpn_peers
+            SET status='revoked', secret_enc=NULL, revoked_at=?, updated_at=?
+            WHERE account_id=? AND kind=? AND status='pending'")
+            ->execute([date('c'), date('c'), (int)$account['id'], $kind]);
+        return;
+    }
     $db->prepare("UPDATE vpn_peers SET status='revoked', secret_enc=NULL, revoked_at=?, updated_at=? WHERE id=?")
         ->execute([date('c'), date('c'), (int)$peer['id']]);
     if ($kind === 'router') {
@@ -440,6 +699,12 @@ function vpn_revoke(array $account, string $kind): void {
 }
 
 function vpn_set_allocation_status(array $account, string $status, string $reason): void {
+    vpn_with_mutation_lock(static function () use ($account, $status, $reason): void {
+        vpn_set_allocation_status_locked($account, $status, $reason);
+    });
+}
+
+function vpn_set_allocation_status_locked(array $account, string $status, string $reason): void {
     if (!in_array($status, ['active', 'frozen'], true)) throw new InvalidArgumentException('Status VPN tidak valid.');
     if ($status === 'active') {
         $stAccount = central_db()->prepare("SELECT * FROM accounts WHERE id=?");
@@ -483,6 +748,11 @@ function vpn_god_fingerprint(): string {
  * yang melakukan, termasuk bila agent belum mengonfirmasi penerapan.
  */
 function vpn_set_god_public_key(string $publicKey, int $actorId = 0): array {
+    return vpn_with_mutation_lock(
+        static fn(): array => vpn_set_god_public_key_locked($publicKey, $actorId));
+}
+
+function vpn_set_god_public_key_locked(string $publicKey, int $actorId = 0): array {
     $publicKey = trim($publicKey);
     $raw = base64_decode($publicKey, true);
     if ($raw === false || strlen($raw) !== 32) throw new InvalidArgumentException('Kunci publik WireGuard god tidak valid.');
@@ -493,9 +763,16 @@ function vpn_set_god_public_key(string $publicKey, int $actorId = 0): array {
     if ($old && hash_equals((string)$old['public_key'], $publicKey)) {
         throw new InvalidArgumentException('Kunci publik god itu sudah aktif, sidiknya ' . $newFingerprint . '.');
     }
-    $generation = $old ? (int)$old['generation'] + 1 : 1;
-    $db->beginTransaction();
+    $generation = 1;
+    $db->exec('BEGIN IMMEDIATE');
     try {
+        // Generation god juga dihitung dari riwayat revoked di dalam
+        // transaksi tulis, bukan hanya peer aktif yang terlihat.
+        $st = $db->prepare("SELECT COALESCE(MAX(generation),0)+1 AS generation
+            FROM vpn_peers WHERE account_id=0 AND kind='god'");
+        $st->execute();
+        $generation = (int)$st->fetch()['generation'];
+        $st->closeCursor();
         if ($old) {
             $db->prepare("UPDATE vpn_peers SET status='revoked', revoked_at=?, updated_at=? WHERE id=?")
                 ->execute([date('c'), date('c'), (int)$old['id']]);
@@ -503,9 +780,9 @@ function vpn_set_god_public_key(string $publicKey, int $actorId = 0): array {
         $db->prepare("INSERT INTO vpn_peers(account_id,kind,protocol,address,public_key,generation,status,created_at,updated_at)
             VALUES(0,'god','wireguard','10.77.0.2',?,?, 'active',?,?)")
             ->execute([$publicKey, $generation, date('c'), date('c')]);
-        $db->commit();
+        $db->exec('COMMIT');
     } catch (Throwable $ex) {
-        if ($db->inTransaction()) $db->rollBack();
+        try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
         throw $ex;
     }
     $auditDetail = 'admin ' . $actorId . ' generasi ' . $generation
@@ -523,6 +800,11 @@ function vpn_set_god_public_key(string $publicKey, int $actorId = 0): array {
 }
 
 function vpn_reconcile_all(): array {
+    return vpn_with_mutation_lock(
+        static fn(): array => vpn_reconcile_all_locked());
+}
+
+function vpn_reconcile_all_locked(): array {
     $db = vpn_schema();
     $changed = 0;
     $rows = $db->query("SELECT a.*, acc.plan, acc.sub_until, acc.status account_status, acc.role, acc.email_verified_at

@@ -1248,7 +1248,8 @@ if ($path === '/admin' || $path === '/admin/pelanggan') {
                     . ($godResult['old_fingerprint'] !== '' ? $godResult['old_fingerprint'] : 'belum ada')
                     . ', sidik baru ' . $godResult['new_fingerprint'] . '.');
             } catch (Throwable $ex) {
-                flash('God VPN belum aktif: ' . $ex->getMessage(), 'err');
+                error_log('vpn god: ' . $ex->getMessage());
+                flash('God VPN belum aktif: ' . vpn_friendly_error_message($ex), 'err');
             }
             redirect('/admin');
         }
@@ -1264,7 +1265,9 @@ if ($path === '/admin' || $path === '/admin/pelanggan') {
                     else vpn_revoke($target, 'owner');
                     flash('VPN pelanggan diperbarui dan agent mengonfirmasi.');
                 } catch (Throwable $ex) {
-                    flash('VPN belum terkonfirmasi agent: ' . $ex->getMessage(), 'err');
+                    error_log('vpn admin: ' . $ex->getMessage());
+                    flash('VPN belum terkonfirmasi agent: '
+                        . vpn_friendly_error_message($ex), 'err');
                 }
             }
             redirect('/admin');
@@ -1950,7 +1953,8 @@ if (str_starts_with($path, '/app')) {
                     flash('Aksi VPN tidak dikenal.', 'err');
                 }
             } catch (Throwable $ex) {
-                flash('VPN belum aktif: ' . $ex->getMessage(), 'err');
+                error_log('vpn tenant: ' . $ex->getMessage());
+                flash('VPN belum aktif: ' . vpn_friendly_error_message($ex), 'err');
             }
             redirect('/app/remote');
         }
@@ -1972,7 +1976,12 @@ if (str_starts_with($path, '/app')) {
             . '<div class="card"><h2>Status VPN</h2><table><tr><th>Bagian</th><th>Status</th><th>Alamat</th><th>Handshake terakhir</th></tr>'
             . '<tr><td>Router</td><td><span class="badge">' . e($statusLabel) . '</span></td><td>' . e($allocation['router_ip'] ?? '-') . '</td><td>' . e($routerPeer['last_handshake_at'] ?? 'Belum terlihat') . '</td></tr>'
             . '<tr><td>Owner Plus Remote</td><td><span class="badge">' . e($ownerPeer ? $ownerPeer['status'] : 'Belum dibuat') . '</span></td><td>' . e($allocation['owner_ip'] ?? '-') . '</td><td>' . e($ownerPeer['last_handshake_at'] ?? 'Belum terlihat') . '</td></tr>'
-            . '</table>' . (!empty($allocation['last_error']) ? '<p class="small muted">Catatan agent: ' . e($allocation['last_error']) . '</p>' : '') . '</div>'
+            . '</table>' . (!empty($allocation['last_error'])
+                ? '<p class="small muted">Catatan agent: '
+                    . e(vpn_friendly_error_message(
+                        new RuntimeException((string)$allocation['last_error'])))
+                    . '</p>'
+                : '') . '</div>'
             . '<div class="card"><h2>' . ($routerPeer ? 'Rotasi VPN router' : 'Buat VPN router') . '</h2>'
             . '<form method="post">' . csrf_field()
             . '<label>Versi RouterOS</label><select name="routeros"><option value="7">RouterOS 7, WireGuard</option><option value="6">RouterOS 6, OpenVPN</option></select>'
