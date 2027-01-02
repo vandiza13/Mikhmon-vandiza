@@ -317,7 +317,20 @@ function vpn_fail_reserved_peer(int $peerId): void {
  * Bila reservasi ternyata sudah digantikan generation yang lebih
  * baru, reservasi ini dicabut dan tidak boleh menimpa peer baru.
  */
+function vpn_material_complete(array $material, string $protocol): bool {
+    $wajib = $protocol === 'openvpn'
+        ? ['username', 'password', 'ca_pem', 'cert_pem', 'key_pem']
+        : ['private_key', 'preshared_key', 'public_key', 'hub_public_key'];
+    foreach ($wajib as $kunci) {
+        if (!is_string($material[$kunci] ?? null) || $material[$kunci] === '') return false;
+    }
+    return true;
+}
+
 function vpn_activate_reserved_peer(array $reserved, array $material, int $version): array {
+    if (!vpn_material_complete($material, (string)($reserved['protocol'] ?? 'wireguard'))) {
+        throw new RuntimeException('Material VPN dari agent tidak lengkap, peer tidak diaktifkan.');
+    }
     $db = vpn_schema();
     $db->exec('BEGIN IMMEDIATE');
     try {

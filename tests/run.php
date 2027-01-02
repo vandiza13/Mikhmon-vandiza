@@ -1975,5 +1975,32 @@ check('M1/H11 script VPN RouterOS 7 blackhole=yes dan rentang fallback port 6553
     && vpn_fallback_port_ranges(65535, 8291) === '0-8290,8292-65534'
     && vpn_fallback_port_ranges(8291, 8291) === '0-8290,8292-65535');
 
+// Regresi sesudah audit v0.14.8: material tanpa secret ditolak,
+// promosi segmen yang sudah sinkron tidak mengubah apa apa, login
+// sah mengembalikan catatan burst, dan ganti sandi admin ditolak jelas.
+check('material VPN tanpa private key tidak lengkap dan tidak diaktifkan',
+    !vpn_material_complete(['public_key' => 'x', 'preshared_key' => 'y', 'hub_public_key' => 'z'], 'wireguard')
+    && vpn_material_complete(['private_key' => 'a', 'preshared_key' => 'b', 'public_key' => 'c', 'hub_public_key' => 'd'], 'wireguard')
+    && !vpn_material_complete(['username' => 'u'], 'openvpn'));
+check('promosi segmen yang sudah sinkron tidak mengubah akun lagi',
+    promote_due_subscription_segments($dayAfterPlus) === 0
+    && account_by_id_auth($segTenantId)['plan'] === 'standar');
+$burstUji = [['masuk-burst-uji:' . bin2hex(random_bytes(4)), 1, 900]];
+$burstPertama = rate_limit_allow($burstUji);
+$burstKedua = rate_limit_allow($burstUji);
+rate_limit_refund($burstUji);
+check('login sah mengembalikan catatan burst, kegagalan tetap mengunci',
+    $burstPertama && !$burstKedua && rate_limit_allow($burstUji));
+$hashAdminSebelum = (string)$db->query("SELECT pass_hash FROM accounts WHERE role='admin' LIMIT 1")->fetch()['pass_hash'];
+$adminGantiDitolak = false;
+try {
+    change_account_password((int)$adminAcc['id'], 'kata-sandi-admin-baru-panjang');
+} catch (InvalidArgumentException $ex) {
+    $adminGantiDitolak = true;
+}
+check('ganti kata sandi admin dari halaman akun ditolak jelas, hash tidak berubah',
+    $adminGantiDitolak
+    && (string)$db->query("SELECT pass_hash FROM accounts WHERE role='admin' LIMIT 1")->fetch()['pass_hash'] === $hashAdminSebelum);
+
 echo "\nHasil: $pass lulus, $fail gagal\n";
 exit($fail === 0 ? 0 : 1);

@@ -1177,9 +1177,16 @@ function change_account_password(int $accountId, string $newPassword): int {
     $db = central_db();
     $db->exec('BEGIN IMMEDIATE');
     try {
-        $db->prepare("UPDATE accounts SET pass_hash=?, password_changed_at=?, password_is_set=1,
-                session_version=session_version+1 WHERE id=? AND role='tenant'")
-            ->execute([password_hash($newPassword, PASSWORD_DEFAULT), date('c'), $accountId]);
+        $upd = $db->prepare("UPDATE accounts SET pass_hash=?, password_changed_at=?, password_is_set=1,
+                session_version=session_version+1 WHERE id=? AND role='tenant'");
+        $upd->execute([password_hash($newPassword, PASSWORD_DEFAULT), date('c'), $accountId]);
+        if ($upd->rowCount() !== 1) {
+            // Kata sandi admin berasal dari environment server, bukan
+            // halaman akun. Diam diam tidak mengubah apa apa sambil
+            // melapor berhasil adalah bug, jadi tolak dengan jelas.
+            throw new InvalidArgumentException(
+                'Kata sandi akun ini tidak bisa diganti dari halaman akun.');
+        }
         $db->prepare("UPDATE password_resets SET used_at=? WHERE account_id=? AND used_at IS NULL")
             ->execute([time(), $accountId]);
         $st = $db->prepare("SELECT session_version, email FROM accounts WHERE id=?");

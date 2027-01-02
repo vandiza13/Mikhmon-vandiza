@@ -195,6 +195,18 @@ func materialPath(peer Peer) string {
 	return fmt.Sprintf("materials/%d-%s-%d.json", peer.AccountID, peer.Kind, peer.Generation)
 }
 
+func materialComplete(material Material, protocol string) bool {
+	if protocol == "wireguard" {
+		return material.PrivateKey != "" && material.PresharedKey != "" &&
+			material.PublicKey != "" && material.HubPublicKey != ""
+	}
+	if protocol == "openvpn" {
+		return material.Username != "" && material.Password != "" &&
+			material.CAPEM != "" && material.CertPEM != "" && material.KeyPEM != ""
+	}
+	return false
+}
+
 func (a *Agent) loadOrCreateMaterial(peer Peer) (Material, error) {
 	if peer.Kind != "router" && peer.Kind != "owner" && peer.Kind != "god" {
 		return Material{}, fmt.Errorf("jenis peer tidak dikenal")
@@ -210,9 +222,15 @@ func (a *Agent) loadOrCreateMaterial(peer Peer) (Material, error) {
 	}
 	if data, err := os.ReadFile(path); err == nil {
 		var material Material
-		if err := json.Unmarshal(data, &material); err == nil {
+		if err := json.Unmarshal(data, &material); err == nil && materialComplete(material, peer.Protocol) {
 			return material, nil
 		}
+		// Material tersimpan hanya metadata hub, private key dan
+		// password klien sengaja tidak ada di disk. Provision ulang
+		// generation yang sama, misalnya sesudah aplikasi gagal
+		// menyimpan respons pertama, wajib membuat material baru
+		// yang lengkap. Mengembalikan metadata saja akan mengaktifkan
+		// peer tanpa secret yang bisa dipakai tenant.
 	}
 	var material Material
 	var err error

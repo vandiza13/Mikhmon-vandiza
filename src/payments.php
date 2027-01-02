@@ -509,11 +509,21 @@ function sync_account_plan_projection(PDO $db, int $accountId, ?string $today = 
 function promote_due_subscription_segments(?string $today = null): int {
     $today ??= date('Y-m-d');
     $db = central_db();
-    $st = $db->prepare("SELECT DISTINCT id FROM accounts WHERE role='tenant' AND (
-        (pending_plan IS NOT NULL AND pending_plan_at IS NOT NULL AND pending_plan_at < ?)
-        OR id IN (SELECT account_id FROM subscription_segments WHERE starts_at <= ? AND ends_at >= ?)
+    // Hanya akun yang proyeksinya benar benar basi. Memilih semua
+    // akun bersegmen aktif membuat worker mengambil lock tulis
+    // SQLite per tenant tiap putaran 30 detik walau tidak ada
+    // perubahan paket sama sekali.
+    $st = $db->prepare("SELECT DISTINCT a.id FROM accounts a WHERE a.role='tenant' AND (
+        (a.pending_plan IS NOT NULL AND a.pending_plan_at IS NOT NULL AND a.pending_plan_at < ?)
+        OR EXISTS (SELECT 1 FROM subscription_segments s WHERE s.account_id=a.id
+            AND s.starts_at <= ? AND s.ends_at >= ? AND s.plan <> a.plan)
+        OR EXISTS (SELECT 1 FROM subscription_segments s WHERE s.account_id=a.id
+            AND s.starts_at > ? AND s.plan <> a.plan
+            AND (a.pending_plan IS NULL OR a.pending_plan <> s.plan
+                OR a.pending_plan_at IS NULL
+                OR a.pending_plan_at <> date(s.starts_at, '-1 day')))
     )");
-    $st->execute([$today, $today, $today]);
+    $st->execute([$today, $today, $today, $today]);
     $ids = array_map(static fn(array $r): int => (int)$r['id'], $st->fetchAll());
     $st->closeCursor();
     $changed = 0;

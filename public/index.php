@@ -800,11 +800,12 @@ if ($path === '/masuk') {
         // login lain commit lebih dulu, terbukti pada uji beban
         // 27 Desember 2026.
         $counts = login_attempt_counts($email, client_ip(), time() - 900);
+        $burstLimits = [
+            ['masuk-burst-email:' . hash('sha256', $email), 10, 900],
+            ['masuk-burst-ip:' . hash('sha256', client_ip()), 30, 900],
+        ];
         if ($counts['email'] >= 5 || $counts['ip'] >= 20
-            || !rate_limit_allow([
-                ['masuk-burst-email:' . hash('sha256', $email), 10, 900],
-                ['masuk-burst-ip:' . hash('sha256', client_ip()), 30, 900],
-            ])) {
+            || !rate_limit_allow($burstLimits)) {
             flash('Terlalu banyak percobaan masuk. Tunggu 15 menit lalu coba lagi.', 'err'); redirect('/masuk');
         }
         $acc = account_by_email($email);
@@ -817,6 +818,10 @@ if ($path === '/masuk') {
                 isset($acc['id']) ? (int)$acc['id'] : null);
             flash('Email atau kata sandi salah.', 'err'); redirect('/masuk');
         }
+        // Kata sandi benar, catatan burst dikembalikan agar login sah
+        // tidak menghabiskan jendela NAT bersama. Kegagalan di atas
+        // tetap tercatat dan tetap mengunci penyerang.
+        rate_limit_refund($burstLimits);
         if ($acc['role'] === 'admin') {
             $mode = admin_access_mode();
             if ($mode === 'totp') {

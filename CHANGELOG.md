@@ -2,6 +2,14 @@
 
 ## Belum rilis
 
+- Perbaikan regresi audit v0.14.8 sebelum deploy: provision ulang
+  generation peer yang sama membuat material lengkap baru karena
+  secret klien memang tidak disimpan di disk agent, aplikasi menolak
+  mengaktifkan material tanpa secret, promosi segmen langganan hanya
+  menyentuh akun yang proyeksinya basi, login sah mengembalikan
+  catatan burst agar NAT bersama tidak saling mengunci, dan ganti
+  kata sandi admin dari halaman akun ditolak jelas.
+
 - Perbaikan keamanan & stabilitas audit menyeluruh v0.14.8 (Fase 0–2):
   - Go VPN Agent: validasi ketat `peer.Kind`/`peer.Username` (cegah path
     traversal & injeksi socket OpenVPN), validasi kunci publik WireGuard

@@ -415,3 +415,38 @@ func TestSecurityHardeningAuditV0148(t *testing.T) {
 		t.Fatalf("respons status tidak valid: %s", recOk.Body.String())
 	}
 }
+
+func TestMaterialTersimpanTanpaSecretDibuatUlangLengkap(t *testing.T) {
+	agent := &Agent{stateDir: t.TempDir()}
+	// Tanpa binary wg di mesin test: kunci publik hub dummy 44
+	// karakter dan CA dibuat langsung, material OpenVPN tidak
+	// membutuhkan wg sama sekali.
+	if err := os.WriteFile(agent.path("hub.pub"), []byte(testWGKey(9)+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := agent.createCAAndServer(); err != nil {
+		t.Fatal(err)
+	}
+	peer := Peer{AccountID: 7, Kind: "router", Protocol: "openvpn", Address: "10.77.0.57", Generation: 3, Enabled: true}
+	first, err := agent.loadOrCreateMaterial(peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !materialComplete(first, "openvpn") {
+		t.Fatal("material pertama harus lengkap")
+	}
+	stored, err := os.ReadFile(agent.path(materialPath(peer)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(stored), first.Password) || strings.Contains(string(stored), "PRIVATE KEY") {
+		t.Fatal("material tersimpan tidak boleh memuat password atau private key klien")
+	}
+	second, err := agent.loadOrCreateMaterial(peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !materialComplete(second, "openvpn") {
+		t.Fatal("provision ulang generation sama harus mengembalikan material lengkap, bukan metadata saja")
+	}
+}

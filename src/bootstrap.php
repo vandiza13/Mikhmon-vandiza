@@ -787,6 +787,29 @@ function rate_limit_allow(array $limits): bool {
     }
 }
 /**
+ * Kembalikan satu catatan rate_limit_allow untuk tiap bucket.
+ * Dipakai login yang berhasil: gerbang burst tetap atomik saat
+ * percobaan masuk, tetapi keberhasilan tidak ikut menghabiskan
+ * jendela, jadi banyak operator sah di belakang NAT yang sama
+ * tidak saling mengunci. Percobaan gagal tetap tercatat penuh.
+ */
+function rate_limit_refund(array $limits): void {
+    if ($limits === []) return;
+    $db = central_db();
+    $db->exec('BEGIN IMMEDIATE');
+    try {
+        foreach ($limits as $limit) {
+            $db->prepare("DELETE FROM rate_limit_events WHERE id = (
+                SELECT id FROM rate_limit_events WHERE bucket_key=? ORDER BY at DESC, id DESC LIMIT 1)")
+                ->execute([(string)$limit[0]]);
+        }
+        $db->exec('COMMIT');
+    } catch (Throwable $ex) {
+        try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
+        throw $ex;
+    }
+}
+/**
  * Batas laju per akun dan per alamat IP klien sekaligus untuk satu
  * endpoint. Alamat IP di-hash pada kunci bucket.
  */
