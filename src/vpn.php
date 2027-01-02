@@ -909,9 +909,6 @@ set [find name="api"] port=$apiPort disabled=no
 set [find name="winbox"] disabled=no
 :do { :local svc [/ip service find name="api"]; :local addr [/ip service get \$svc address]; :if ([:len \$addr] > 0) do={ :foreach need in={"10.77.0.2";"10.77.0.3";"$ownerIp"} do={ :if ([:typeof [:find ("," . \$addr . ",") ("," . \$need . ",")]] = "nil") do={ :set addr (\$addr . "," . \$need) } }; /ip service set \$svc address=\$addr } } on-error={ :put "Vandiza Mikhmon: batasan address service api gagal digabung" }
 :do { :local svc [/ip service find name="winbox"]; :local addr [/ip service get \$svc address]; :if ([:len \$addr] > 0) do={ :foreach need in={"10.77.0.2";"$ownerIp"} do={ :if ([:typeof [:find ("," . \$addr . ",") ("," . \$need . ",")]] = "nil") do={ :set addr (\$addr . "," . \$need) } }; /ip service set \$svc address=\$addr } } on-error={ :put "Vandiza Mikhmon: batasan address service winbox gagal digabung" }
-/ip firewall filter
-:if ([:len [find comment="Vandiza Mikhmon Established"]] = 0) do={ :do { add chain=input action=accept connection-state=established,related in-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon Established" } on-error={ add chain=input action=accept connection-state=established,related in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Established" } }
-set [find comment="Vandiza Mikhmon Established"] chain=input action=accept connection-state=established,related in-interface="vandiza-mikhmon" disabled=no
 /ip firewall address-list
 :if ([:len [find list="vandiza-mikhmon-api" address="10.77.0.2"]] = 0) do={ add list="vandiza-mikhmon-api" address="10.77.0.2" comment="Vandiza Mikhmon" }
 set [find list="vandiza-mikhmon-api" address="10.77.0.2"] disabled=no
@@ -924,26 +921,26 @@ set [find list="vandiza-mikhmon-winbox" address="10.77.0.2"] disabled=no
 :if ([:len [find list="vandiza-mikhmon-winbox" address="$ownerIp"]] = 0) do={ add list="vandiza-mikhmon-winbox" address="$ownerIp" comment="Vandiza Mikhmon" }
 set [find list="vandiza-mikhmon-winbox" address="$ownerIp"] disabled=no
 /ip firewall filter
-:if ([:len [find comment="Vandiza Mikhmon API"]] = 0) do={ :do { add chain=input action=accept protocol=tcp dst-port=$apiPort src-address-list="vandiza-mikhmon-api" in-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon API" } on-error={ add chain=input action=accept protocol=tcp dst-port=$apiPort src-address-list="vandiza-mikhmon-api" in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon API" } }
-set [find comment="Vandiza Mikhmon API"] chain=input action=accept protocol=tcp dst-port=$apiPort src-address-list="vandiza-mikhmon-api" in-interface="vandiza-mikhmon" disabled=no
-:if ([:len [find comment="Vandiza Mikhmon Winbox"]] = 0) do={ :do { add chain=input action=accept protocol=tcp dst-port=[/ip service get [/ip service find name="winbox"] port] src-address-list="vandiza-mikhmon-winbox" in-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon Winbox" } on-error={ add chain=input action=accept protocol=tcp dst-port=[/ip service get [/ip service find name="winbox"] port] src-address-list="vandiza-mikhmon-winbox" in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Winbox" } }
-set [find comment="Vandiza Mikhmon Winbox"] chain=input action=accept protocol=tcp dst-port=[/ip service get [/ip service find name="winbox"] port] src-address-list="vandiza-mikhmon-winbox" in-interface="vandiza-mikhmon" disabled=no
-:if ([:len [find comment="Vandiza Mikhmon Drop"]] = 0) do={ :do { add chain=input action=drop in-interface="vandiza-mikhmon" place-before=3 comment="Vandiza Mikhmon Drop" } on-error={ add chain=input action=drop in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Drop" } }
-set [find comment="Vandiza Mikhmon Drop"] chain=input action=drop in-interface="vandiza-mikhmon" disabled=no
-:if ([:len [find comment="Vandiza Mikhmon Forward In"]] = 0) do={ :do { add chain=forward action=drop in-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon Forward In" } on-error={ add chain=forward action=drop in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Forward In" } }
-set [find comment="Vandiza Mikhmon Forward In"] chain=forward action=drop in-interface="vandiza-mikhmon" disabled=no
-:if ([:len [find comment="Vandiza Mikhmon Forward Out"]] = 0) do={ :do { add chain=forward action=drop out-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon Forward Out" } on-error={ add chain=forward action=drop out-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Forward Out" } }
-set [find comment="Vandiza Mikhmon Forward Out"] chain=forward action=drop out-interface="vandiza-mikhmon" disabled=no
-# Urutan dipaksa tiap script dijalankan ulang, dari aturan terbawah
-# ke teratas, supaya accept established, API, dan Winbox selalu di
-# atas drop input. Move dibungkus on-error supaya satu aturan yang
-# belum ada tidak menghentikan sisa tempelan terminal.
-:do { move [find comment="Vandiza Mikhmon Drop"] destination=0 } on-error={}
-:do { move [find comment="Vandiza Mikhmon Winbox"] destination=0 } on-error={}
-:do { move [find comment="Vandiza Mikhmon API"] destination=0 } on-error={}
-:do { move [find comment="Vandiza Mikhmon Established"] destination=0 } on-error={}
-:do { move [find comment="Vandiza Mikhmon Forward In"] destination=0 } on-error={}
-:do { move [find comment="Vandiza Mikhmon Forward Out"] destination=0 } on-error={}
+# Urutan aturan dipaksa dengan cara yang terbukti di router fisik:
+# aturan lama bercomment Vandiza Mikhmon dihapus dulu (hanya aturan
+# kita, firewall lain tidak disentuh, duplikat ikut bersih), lalu
+# ditambah ulang bertumpuk place-before=0 dari yang terbawah.
+# Cara move destination=0 terbukti tidak menghasilkan urutan itu
+# di RouterOS Bagus 2 Januari 2027: Drop berakhir di atas API dan
+# paket API dibuang sebelum accept. Hasil akhir tempelan ini:
+# Established, API, Winbox, Drop, lalu Forward Out dan Forward In.
+:do { remove [find comment="Vandiza Mikhmon Established"] } on-error={}
+:do { remove [find comment="Vandiza Mikhmon API"] } on-error={}
+:do { remove [find comment="Vandiza Mikhmon Winbox"] } on-error={}
+:do { remove [find comment="Vandiza Mikhmon Drop"] } on-error={}
+:do { remove [find comment="Vandiza Mikhmon Forward In"] } on-error={}
+:do { remove [find comment="Vandiza Mikhmon Forward Out"] } on-error={}
+:do { add chain=forward action=drop in-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon Forward In" } on-error={ add chain=forward action=drop in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Forward In" }
+:do { add chain=forward action=drop out-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon Forward Out" } on-error={ add chain=forward action=drop out-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Forward Out" }
+:do { add chain=input action=drop in-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon Drop" } on-error={ add chain=input action=drop in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Drop" }
+:do { add chain=input action=accept protocol=tcp dst-port=[/ip service get [/ip service find name="winbox"] port] src-address-list="vandiza-mikhmon-winbox" in-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon Winbox" } on-error={ add chain=input action=accept protocol=tcp dst-port=[/ip service get [/ip service find name="winbox"] port] src-address-list="vandiza-mikhmon-winbox" in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Winbox" }
+:do { add chain=input action=accept protocol=tcp dst-port=$apiPort src-address-list="vandiza-mikhmon-api" in-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon API" } on-error={ add chain=input action=accept protocol=tcp dst-port=$apiPort src-address-list="vandiza-mikhmon-api" in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon API" }
+:do { add chain=input action=accept connection-state=established,related in-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon Established" } on-error={ add chain=input action=accept connection-state=established,related in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Established" }
 # Hasil cek langsung sesudah tempel, untuk memastikan service,
 # route balik, handshake, dan counter firewall tanpa perintah lain.
 :put "Vandiza Mikhmon: script selesai, hasil cek di bawah ini"

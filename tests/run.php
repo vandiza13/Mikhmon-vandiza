@@ -469,12 +469,19 @@ check('script VPN menggabung batasan address service tanpa menghapus lama',
 check('script VPN memperbaiki route dan address yang sudah ada',
     str_contains($scriptA, 'set [find dst-address="10.77.0.0/16" comment="Vandiza Mikhmon"] gateway="vandiza-mikhmon" distance=1 disabled=no')
     && str_contains($scriptA, 'disabled=no comment="Vandiza Mikhmon"'));
-check('script VPN memaksa urutan firewall accept di atas drop',
-    strpos($scriptA, 'move [find comment="Vandiza Mikhmon Drop"] destination=0')
-        < strpos($scriptA, 'move [find comment="Vandiza Mikhmon API"] destination=0')
-    && strpos($scriptA, 'move [find comment="Vandiza Mikhmon API"] destination=0')
-        < strpos($scriptA, 'move [find comment="Vandiza Mikhmon Established"] destination=0')
-    && str_contains($scriptA, 'set [find comment="Vandiza Mikhmon Drop"] chain=input action=drop'));
+check('script VPN memaksa urutan firewall accept di atas drop tanpa move',
+    !str_contains($scriptA, 'move [find comment="Vandiza Mikhmon')
+    && strpos($scriptA, 'remove [find comment="Vandiza Mikhmon Drop"]')
+        < strpos($scriptA, 'add chain=input action=drop in-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon Drop"')
+    && strpos($scriptA, 'add chain=input action=drop in-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon Drop"')
+        < strpos($scriptA, 'comment="Vandiza Mikhmon Winbox" } on-error')
+    && strpos($scriptA, 'comment="Vandiza Mikhmon Winbox" } on-error')
+        < strpos($scriptA, 'add chain=input action=accept protocol=tcp dst-port=1011 src-address-list="vandiza-mikhmon-api" in-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon API"')
+    && strpos($scriptA, 'comment="Vandiza Mikhmon API" } on-error')
+        < strpos($scriptA, 'add chain=input action=accept connection-state=established,related in-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon Established"'));
+check('script VPN menghapus hanya aturan comment sendiri sebelum tambah ulang',
+    substr_count($scriptA, 'remove [find comment="Vandiza Mikhmon') === 6
+    && !str_contains($scriptA, 'remove [find chain='));
 $storedSecret = $db->query("SELECT secret_enc FROM vpn_peers WHERE account_id=$a AND kind='router'")->fetch()['secret_enc'];
 check('secret VPN tenant tersimpan terenkripsi', !str_contains($storedSecret, 'private-a'));
 $snapshot = vpn_desired_snapshot(99);

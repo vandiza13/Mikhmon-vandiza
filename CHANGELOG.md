@@ -2,6 +2,17 @@
 
 ## Belum rilis
 
+- Perbaikan urutan firewall script RouterOS VPN v0.14.6. Bukti router
+  fisik Bagus 2 Januari 2027: cara move destination=0 tidak
+  menghasilkan urutan yang dimaksud, aturan Drop berakhir di atas
+  API sehingga paket API dibuang sebelum accept dan uji koneksi
+  timeout walau handshake sehat. Script sekarang menghapus hanya
+  aturan bercomment Vandiza Mikhmon (duplikat lama ikut bersih,
+  firewall lain tidak disentuh) lalu menambah ulang bertumpuk
+  place-before=0 dari Forward, Drop, Winbox, API, Established.
+  Hasil akhir Established, API, Winbox, Drop. Aman ditempel ulang
+  tanpa membuat peer baru.
+
 - Perbaikan script RouterOS VPN v0.14.5. Script tempel terminal tidak
   lagi memakai :local lintas baris yang syntax error di RouterOS,
   port Winbox dibaca inline. Batasan address service api dan winbox
