@@ -893,6 +893,7 @@ function vpn_router_script_tail(int $apiPort, string $ownerIp, string $peerPrint
     // jadi script tempel tidak boleh memakai variabel lintas baris.
     // Port Winbox dibaca inline sebagai ekspresi, penggabungan batasan
     // address service ditulis satu baris penuh dalam :do on-error.
+    $fallbackRanges = '0-' . ($apiPort - 1) . ',' . ($apiPort + 1) . '-65535';
     return <<<ROS
 /ip route
 :if ([:len [find dst-address="10.77.0.0/16" comment="Vandiza Mikhmon"]] = 0) do={ add dst-address="10.77.0.0/16" gateway="vandiza-mikhmon" comment="Vandiza Mikhmon" }
@@ -921,26 +922,41 @@ set [find list="vandiza-mikhmon-winbox" address="10.77.0.2"] disabled=no
 :if ([:len [find list="vandiza-mikhmon-winbox" address="$ownerIp"]] = 0) do={ add list="vandiza-mikhmon-winbox" address="$ownerIp" comment="Vandiza Mikhmon" }
 set [find list="vandiza-mikhmon-winbox" address="$ownerIp"] disabled=no
 /ip firewall filter
-# Urutan aturan dipaksa dengan cara yang terbukti di router fisik:
-# aturan lama bercomment Vandiza Mikhmon dihapus dulu (hanya aturan
-# kita, firewall lain tidak disentuh, duplikat ikut bersih), lalu
-# ditambah ulang bertumpuk place-before=0 dari yang terbawah.
-# Cara move destination=0 terbukti tidak menghasilkan urutan itu
-# di RouterOS Bagus 2 Januari 2027: Drop berakhir di atas API dan
-# paket API dibuang sebelum accept. Hasil akhir tempelan ini:
-# Established, API, Winbox, Drop, lalu Forward Out dan Forward In.
+# Urutan aturan TIDAK boleh menentukan hasil. Bukti router fisik
+# Bagus 2 Januari 2027: move destination=0 gagal, lalu
+# place-before=0 bertumpuk juga gagal, urutan hasil sama dengan
+# urutan add dan Drop berakhir di atas API sehingga paket API
+# dibuang sebelum accept walau handshake sehat.
+# Desain sekarang aman di urutan apa pun:
+# Drop TCP hanya match connection-state new dan invalid pada
+# rentang port di luar port API tenant dan port Winbox router,
+# rentang dihitung satu baris terminal dari port Winbox nyata.
+# Drop non TCP hanya new dan invalid. Established dan related
+# tidak pernah match Drop. API dan Winbox dari sumber di luar
+# address-list dibuang aturan Drop API dan Drop Winbox, sumber
+# terdaftar tidak match aturan itu dan lanjut ke accept.
+# Aturan lama bercomment Vandiza Mikhmon dihapus dulu, hanya
+# aturan kita, firewall lain tidak disentuh, duplikat ikut
+# bersih, jadi tempelan ini juga migrasi aturan lama.
 :do { remove [find comment="Vandiza Mikhmon Established"] } on-error={}
 :do { remove [find comment="Vandiza Mikhmon API"] } on-error={}
 :do { remove [find comment="Vandiza Mikhmon Winbox"] } on-error={}
+:do { remove [find comment="Vandiza Mikhmon Drop API"] } on-error={}
+:do { remove [find comment="Vandiza Mikhmon Drop Winbox"] } on-error={}
+:do { remove [find comment="Vandiza Mikhmon Drop TCP"] } on-error={}
+:do { remove [find comment="Vandiza Mikhmon Drop NonTCP"] } on-error={}
 :do { remove [find comment="Vandiza Mikhmon Drop"] } on-error={}
 :do { remove [find comment="Vandiza Mikhmon Forward In"] } on-error={}
 :do { remove [find comment="Vandiza Mikhmon Forward Out"] } on-error={}
-:do { add chain=forward action=drop in-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon Forward In" } on-error={ add chain=forward action=drop in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Forward In" }
-:do { add chain=forward action=drop out-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon Forward Out" } on-error={ add chain=forward action=drop out-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Forward Out" }
-:do { add chain=input action=drop in-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon Drop" } on-error={ add chain=input action=drop in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Drop" }
-:do { add chain=input action=accept protocol=tcp dst-port=[/ip service get [/ip service find name="winbox"] port] src-address-list="vandiza-mikhmon-winbox" in-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon Winbox" } on-error={ add chain=input action=accept protocol=tcp dst-port=[/ip service get [/ip service find name="winbox"] port] src-address-list="vandiza-mikhmon-winbox" in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Winbox" }
-:do { add chain=input action=accept protocol=tcp dst-port=$apiPort src-address-list="vandiza-mikhmon-api" in-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon API" } on-error={ add chain=input action=accept protocol=tcp dst-port=$apiPort src-address-list="vandiza-mikhmon-api" in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon API" }
-:do { add chain=input action=accept connection-state=established,related in-interface="vandiza-mikhmon" place-before=0 comment="Vandiza Mikhmon Established" } on-error={ add chain=input action=accept connection-state=established,related in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Established" }
+add chain=forward action=drop in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Forward In"
+add chain=forward action=drop out-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Forward Out"
+:do { :local wp [/ip service get [/ip service find name="winbox"] port]; :local p1 \$wp; :local p2 $apiPort; :if (\$wp > $apiPort) do={ :set p1 $apiPort; :set p2 \$wp }; :local ranges ("0-" . (\$p1 - 1) . "," . (\$p1 + 1) . "-" . (\$p2 - 1) . "," . (\$p2 + 1) . "-65535"); :if (\$p1 = 0) do={ :set ranges ("1-" . (\$p2 - 1) . "," . (\$p2 + 1) . "-65535") }; :if ((\$p2 - \$p1) = 1) do={ :set ranges ("0-" . (\$p1 - 1) . "," . (\$p2 + 1) . "-65535") }; :if (\$p2 = 65535) do={ :set ranges ("0-" . (\$p1 - 1) . "," . (\$p1 + 1) . "-65534") }; :if (\$p1 = \$p2) do={ :set ranges ("0-" . (\$p1 - 1) . "," . (\$p1 + 1) . "-65535") }; add chain=input action=drop protocol=tcp connection-state=new,invalid dst-port=\$ranges in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Drop TCP" } on-error={ add chain=input action=drop protocol=tcp connection-state=new,invalid dst-port=$fallbackRanges in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Drop TCP" }
+add chain=input action=drop protocol=!tcp connection-state=new,invalid in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Drop NonTCP"
+add chain=input action=drop protocol=tcp dst-port=$apiPort src-address-list="!vandiza-mikhmon-api" in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Drop API"
+:do { add chain=input action=drop protocol=tcp dst-port=[/ip service get [/ip service find name="winbox"] port] src-address-list="!vandiza-mikhmon-winbox" in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Drop Winbox" } on-error={ add chain=input action=drop protocol=tcp dst-port=8291 src-address-list="!vandiza-mikhmon-winbox" in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Drop Winbox" }
+:do { add chain=input action=accept protocol=tcp dst-port=[/ip service get [/ip service find name="winbox"] port] src-address-list="vandiza-mikhmon-winbox" in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Winbox" } on-error={ add chain=input action=accept protocol=tcp dst-port=8291 src-address-list="vandiza-mikhmon-winbox" in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Winbox" }
+add chain=input action=accept protocol=tcp dst-port=$apiPort src-address-list="vandiza-mikhmon-api" in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon API"
+add chain=input action=accept connection-state=established,related in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Established"
 # Hasil cek langsung sesudah tempel, untuk memastikan service,
 # route balik, handshake, dan counter firewall tanpa perintah lain.
 :put "Vandiza Mikhmon: script selesai, hasil cek di bawah ini"

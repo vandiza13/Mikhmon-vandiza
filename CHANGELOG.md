@@ -2,6 +2,20 @@
 
 ## Belum rilis
 
+- Perbaikan firewall script RouterOS VPN v0.14.7, menggantikan
+  pendekatan urutan v0.14.6. Bukti router fisik Bagus 2 Januari
+  2027 pukul 15.17 WIB: place-before=0 bertumpuk juga tidak
+  bekerja, urutan hasil sama urutan add, Drop di atas API dengan
+  counter 28 dan API counter nol. Script sekarang tidak
+  bergantung urutan sama sekali. Drop TCP hanya match
+  connection-state new dan invalid pada rentang port di luar
+  port API tenant dan port Winbox router, Drop non TCP hanya
+  new dan invalid, established dan related tidak pernah match
+  Drop, API dan Winbox dari sumber di luar address-list dibuang
+  aturan tersendiri. Aturan lama bercomment Vandiza Mikhmon
+  dihapus dan dimigrasi otomatis saat script ditempel ulang,
+  tanpa membuat peer baru dan tanpa menyentuh firewall lain.
+
 - Perbaikan urutan firewall script RouterOS VPN v0.14.6. Bukti router
   fisik Bagus 2 Januari 2027: cara move destination=0 tidak
   menghasilkan urutan yang dimaksud, aturan Drop berakhir di atas
