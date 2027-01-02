@@ -2,6 +2,15 @@
 
 ## Belum rilis
 
+- Perbaikan script RouterOS VPN v0.14.5. Script tempel terminal tidak
+  lagi memakai :local lintas baris yang syntax error di RouterOS,
+  port Winbox dibaca inline. Batasan address service api dan winbox
+  digabung alamat VPN tanpa menghapus batasan lama. Route, address,
+  dan aturan firewall yang sudah ada diperbaiki disabled dan
+  gatewaynya, place-before punya fallback, move dibungkus on-error,
+  dan script mencetak hasil cek service route handshake counter di
+  akhir tempelan.
+
 - Perbaikan audit perjalanan operator v0.14.4. Freeze VPN admin tidak
   bisa dilewati tenant dengan rotasi, cabut router ikut mencabut
   owner, konfigurasi owner memeriksa paket Plus dan alokasi aktif di

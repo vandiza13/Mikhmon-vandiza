@@ -460,7 +460,15 @@ check('script VPN memastikan service api port tenant dan winbox tanpa menimpa po
     str_contains($scriptA, 'set [find name="api"] port=1011 disabled=no')
     && str_contains($scriptA, 'set [find name="winbox"] disabled=no')
     && !str_contains($scriptA, 'set [find name="winbox"] port=')
-    && str_contains($scriptA, 'dst-port=$winboxPort'));
+    && str_contains($scriptA, 'dst-port=[/ip service get [/ip service find name="winbox"] port]'));
+check('script VPN tidak memakai variabel local lintas baris terminal',
+    !str_contains($scriptA, ':local winboxPort') && !str_contains($scriptA, '$winboxPort'));
+check('script VPN menggabung batasan address service tanpa menghapus lama',
+    str_contains($scriptA, 'foreach need in={"10.77.0.2";"10.77.0.3";')
+    && str_contains($scriptA, 'address=$addr'));
+check('script VPN memperbaiki route dan address yang sudah ada',
+    str_contains($scriptA, 'set [find dst-address="10.77.0.0/16" comment="Vandiza Mikhmon"] gateway="vandiza-mikhmon" distance=1 disabled=no')
+    && str_contains($scriptA, 'disabled=no comment="Vandiza Mikhmon"'));
 check('script VPN memaksa urutan firewall accept di atas drop',
     strpos($scriptA, 'move [find comment="Vandiza Mikhmon Drop"] destination=0')
         < strpos($scriptA, 'move [find comment="Vandiza Mikhmon API"] destination=0')

@@ -1,6 +1,6 @@
 # Runbook Produksi Mikhmon
 
-Dokumen ini adalah deploy pack peluncuran Mikhmon v0.14.4. Host yang
+Dokumen ini adalah deploy pack peluncuran Mikhmon v0.14.5. Host yang
 disiapkan adalah Vandiza-server-02 yang sudah ada, dengan isolasi proyek,
 jaringan, volume, environment, port, dan batas sumber daya sendiri.
 Dokumen ini tidak mengizinkan deploy, pembelian host, atau perubahan
@@ -234,7 +234,7 @@ Ini gerbang preflight, bukan izin mengubah host atau belanja.
        cp .env.example .env
        chmod 600 .env
 
-6. Isi MIKHMON_IMAGE_TAG 0.14.4, alamat https://mikhmon.vandiza.com,
+6. Isi MIKHMON_IMAGE_TAG 0.14.5, alamat https://mikhmon.vandiza.com,
    endpoint vpn.mikhmon.vandiza.com, email admin yang dipantau, kata
    sandi admin unik minimal 14 karakter, MIKHMON_APP_KEY acak minimal
    32 karakter, dan token agent acak minimal 32 karakter. Contoh
