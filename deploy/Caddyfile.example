@@ -19,6 +19,18 @@ mikhmon.vandiza.com {
 	encode zstd gzip
 
 	# Bukti pembayaran dibatasi aplikasi dan PHP maksimal 5 MB.
+	request_body {
+		max_size 6MB
+	}
+
+	# Health dan readiness hanya untuk pemeriksaan internal loopback host.
+	@internal_probe path /healthz /readyz
+	respond @internal_probe 404
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+	}
 
 	# Alamat klien dan skema ditulis ulang dari koneksi TCP langsung,
 	# header forwarded kiriman klien tidak diteruskan. Aplikasi hanya

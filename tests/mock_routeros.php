@@ -107,7 +107,7 @@ function encode_word(string $word): string
     } elseif ($len < 0x200000) {
         $head = chr(($len >> 16) | 0xC0) . chr(($len >> 8) & 0xFF) . chr($len & 0xFF);
     } elseif ($len < 0x10000000) {
-        $head = chr(0xE0) . chr(($len >> 16) & 0xFF) . chr(($len >> 8) & 0xFF) . chr($len & 0xFF);
+        $head = chr(($len >> 24) | 0xE0) . chr(($len >> 16) & 0xFF) . chr(($len >> 8) & 0xFF) . chr($len & 0xFF);
     } else {
         $head = chr(0xF0) . chr(($len >> 24) & 0xFF) . chr(($len >> 16) & 0xFF)
             . chr(($len >> 8) & 0xFF) . chr($len & 0xFF);
@@ -146,7 +146,7 @@ function done_sentence(?string $ret = null): array
 
 function trap_sentence(string $message): array
 {
-    return [['!trap', '=message=' . $message]];
+    return [['!trap', '=message=' . $message], ['!done']];
 }
 
 function re_sentence(array $row): array

@@ -26,11 +26,14 @@
 mikhmon_env_value() {
   # Nilai sederhana KEY=value dari .env tanpa menjalankan isinya.
   if [ -f .env ]; then
-    grep -E "^$1=" .env | tail -n 1 | cut -d= -f2- || true
+    grep -E "^$1=" .env | tail -n 1 | cut -d= -f2- | tr -d '\r' || true
   fi
 }
 
 mikhmon_profile_value() {
+  case "$1" in
+    ''|*[!A-Za-z0-9_]*) return 1 ;;
+  esac
   # Environment proses menang atas .env agar operator bisa menimpa
   # sadar untuk satu perintah, nilai kosong berarti ambil dari .env.
   eval "printf %s \"\${$1:-}\""
@@ -61,6 +64,10 @@ mikhmon_resolve_compose() {
         return 1
       fi
       case "$MIKHMON_PRODUCTION_COMPOSE_OVERRIDE_RESOLVED" in
+        *[[:space:]*?\[]*)
+          mikhmon_compose_fail "MIKHMON_PRODUCTION_COMPOSE_OVERRIDE tidak boleh memuat spasi atau wildcard: $MIKHMON_PRODUCTION_COMPOSE_OVERRIDE_RESOLVED"
+          return 1
+          ;;
         docker-compose.yml|./docker-compose.yml|docker-compose.vpn.yml|./docker-compose.vpn.yml|docker-compose.production-vpn.yml|./docker-compose.production-vpn.yml)
           mikhmon_compose_fail "MIKHMON_PRODUCTION_COMPOSE_OVERRIDE tidak boleh berkas compose repo sendiri, wajib override production server yang terpisah."
           return 1
@@ -237,10 +244,14 @@ mikhmon_load_host_env() {
   _host_env_file="${MIKHMON_HOST_ENV_FILE:-/etc/mikhmon/monitor.env}"
   [ -f "$_host_env_file" ] || return 0
   while IFS= read -r _line || [ -n "$_line" ]; do
+    _line="${_line%$(printf '\r')}"
     case "$_line" in
       MIKHMON_BACKUP_*=*|MIKHMON_ALERT_*=*|MIKHMON_MONITOR_*=*)
         _key="${_line%%=*}"
         _val="${_line#*=}"
+        case "$_key" in
+          ''|*[!A-Za-z0-9_]*) continue ;;
+        esac
         eval "_cur=\"\${$_key:-}\""
         if [ -z "$_cur" ]; then
           export "$_key=$_val"

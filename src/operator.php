@@ -380,7 +380,7 @@ function op_page_active(array $acc, PDO $db): void {
             e($row['address'] ?? '-'), e($row['mac-address'] ?? '-'), e($row['server'] ?? '-'),
             e(op_duration($row['uptime'] ?? '-')), e(op_bytes($row['bytes-in'] ?? 0)),
             e(op_bytes($row['bytes-out'] ?? 0)), e(op_duration($row['session-time-left'] ?? '-')),
-            '<form method="post" onsubmit="return confirm(\'Putus user aktif ini?\')">' . csrf_field()
+            '<form method="post" data-confirm="Putus user aktif ini?">' . csrf_field()
                 . '<input type="hidden" name="id" value="' . e($row['.id'] ?? '') . '">'
                 . '<input type="hidden" name="username" value="' . e($row['user'] ?? '') . '">'
                 . '<button class="btn danger small">Disconnect</button></form>',
@@ -671,7 +671,7 @@ function op_page_profiles(array $acc, PDO $db): void {
             e($p['lock_server'] ?: 'Semua server'),
             op_badge($p['sync_status'] ?? 'pending', ($p['sync_status'] ?? '') === 'synced' ? 'good' : 'warn'),
             '<a class="btn ghost small" href="#edit-profil-' . (int)$p['id'] . '">Edit</a> '
-                . '<form method="post" style="display:inline" onsubmit="return confirm(\'Hapus profil ini?\')">' . csrf_field()
+                . '<form method="post" style="display:inline" data-confirm="Hapus profil ini?">' . csrf_field()
                 . '<input type="hidden" name="id" value="' . (int)$p['id'] . '">'
                 . '<button class="btn ghost small" name="action" value="hapus">Hapus</button></form>'];
         $editForms .= '<section class="card" id="edit-profil-' . (int)$p['id'] . '"><h2>Edit profil '
@@ -689,7 +689,7 @@ function op_page_profiles(array $acc, PDO $db): void {
 function op_sync_user(PDO $db, array $user, bool $edit = false, string $oldUsername = ''): array {
     $router = op_router($db);
     if (!$router) return ['ok' => false, 'message' => 'Belum ada router, user menunggu sinkronisasi.'];
-    $password = str_starts_with((string)$user['password'], 'gcm:')
+    $password = is_encrypted_secret((string)$user['password'])
         ? decrypt_secret((string)$user['password']) : (string)$user['password'];
     $extra = ['server' => $user['server'] ?? 'all', 'disabled' => !empty($user['disabled']) ? 'yes' : 'no'];
     if (!empty($user['limit_bytes'])) $extra['limit-bytes-total'] = (string)(int)$user['limit_bytes'];
@@ -765,10 +765,19 @@ function op_page_users(array $acc, PDO $db): void {
         $action = (string)($_POST['action'] ?? 'tambah');
         if (in_array($action, ['hapus','disable','enable'], true)) {
             $ids = array_values(array_unique(array_filter(array_map('intval', (array)($_POST['ids'] ?? [$_POST['id'] ?? 0])))));
+            if (count($ids) > 200) {
+                flash('Maksimal 200 user dalam satu aksi massal.', 'err');
+                redirect('/app/user');
+            }
+            if (!expensive_rate_allow('user-massal-router', (int)$acc['id'], 500, 3600, 1500, 3600, max(1, count($ids)))) {
+                flash('Aksi user massal sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
+                redirect('/app/user');
+            }
             $changed = 0; $failed = 0;
             foreach ($ids as $id) {
                 $st = $db->prepare("SELECT * FROM hotspot_users WHERE id=?"); $st->execute([$id]);
                 $user = $st->fetch();
+                $st->closeCursor();
                 if (!$user) continue;
                 if ($action === 'hapus') {
                     $router = op_router($db);
@@ -779,9 +788,9 @@ function op_page_users(array $acc, PDO $db): void {
                     $db->prepare("DELETE FROM hotspot_users WHERE id=?")->execute([$id]);
                 } else {
                     $user['disabled'] = $action === 'disable' ? 1 : 0;
-                    $db->prepare("UPDATE hotspot_users SET disabled=? WHERE id=?")->execute([$user['disabled'], $id]);
                     $sync = op_sync_user($db, $user, true);
                     if (!$sync['ok'] && op_router($db)) { $failed++; continue; }
+                    $db->prepare("UPDATE hotspot_users SET disabled=? WHERE id=?")->execute([$user['disabled'], $id]);
                 }
                 $changed++;
             }
@@ -886,7 +895,7 @@ function op_page_users(array $acc, PDO $db): void {
         . '<form id="bulk-user" method="post" class="row">' . csrf_field()
         . '<button class="btn ghost small" name="action" value="disable">Nonaktifkan terpilih</button>'
         . '<button class="btn ghost small" name="action" value="enable">Aktifkan terpilih</button>'
-        . '<button class="btn danger small" name="action" value="hapus" onclick="return confirm(\'Hapus user terpilih?\')">Hapus terpilih</button></form>'
+        . '<button class="btn danger small" name="action" value="hapus" data-confirm="Hapus user terpilih?">Hapus terpilih</button></form>'
         . op_table(['Pilih','Username','Profil','Server','Batch / catatan','Status','Sync','Aksi'], $rows,
             'Belum ada user yang cocok.')
         . op_pagination('/app/user', ['q' => $q, 'profile' => $profileFilter, 'batch' => $batchFilter, 'status' => $statusFilter], $page, $pages)
@@ -987,34 +996,42 @@ function op_page_voucher(array $acc, PDO $db): void {
             flash('Nama server hotspot tidak valid.', 'err'); redirect('/app/voucher');
         }
         $quota = subscription_active($acc) && account_has_paid((int)$acc['id']) ? 50000 : 1000;
-        $existingCount = (int)$db->query("SELECT COUNT(*) c FROM vouchers")->fetch()['c'];
-        if ($existingCount + $qty > $quota) {
-            flash('Kuota voucher akun ini ' . number_format($quota, 0, ',', '.') . '.', 'err');
-            redirect('/app/voucher');
-        }
-        $batch = $comment !== '' ? preg_replace('/[^A-Za-z0-9_.\- ]/', '', $comment) : date('YmdHis');
-        $batch = trim((string)$batch) ?: date('YmdHis');
-        $st = $db->prepare("SELECT COUNT(*) c FROM vouchers WHERE batch=?"); $st->execute([$batch]);
-        if ((int)$st->fetch()['c'] > 0) $batch .= '-' . substr(bin2hex(random_bytes(3)), 0, 6);
-        $existing = [];
-        foreach ($db->query("SELECT username FROM vouchers UNION SELECT username FROM hotspot_users")->fetchAll() as $row) {
-            $existing[strtolower($row['username'])] = true;
-        }
-        $items = [];
-        $guard = 0;
-        while (count($items) < $qty && $guard++ < $qty * 100 + 1000) {
-            $username = $prefix . op_generate_code($length, $charset);
-            if (isset($existing[strtolower($username)])) continue;
-            $password = $mode === 'sama' ? $username : op_generate_code($length, $charset);
-            $existing[strtolower($username)] = true;
-            $items[] = [$username, $password];
-        }
-        if (count($items) < $qty) { flash('Kode unik tidak cukup. Naikkan panjang kode.', 'err'); redirect('/app/voucher'); }
+        $batchBase = $comment !== '' ? preg_replace('/[^A-Za-z0-9_.\- ]/', '', $comment) : date('YmdHis');
+        $batch = trim((string)$batchBase) ?: date('YmdHis');
         $selling = (int)($profile['selling_price'] ?: $profile['price']);
         if (trim((string)($profile['lock_server'] ?? '')) !== '') $server = trim((string)$profile['lock_server']);
         $validityMinutes = (int)($profile['quota_minutes'] ?: $profile['validity_minutes'] ?: 1440);
-        $db->beginTransaction();
+        $jobId = 0;
+        $db->exec('BEGIN IMMEDIATE');
         try {
+            $existingCount = (int)$db->query("SELECT COUNT(*) c FROM vouchers")->fetch()['c'];
+            if ($existingCount + $qty > $quota) {
+                $db->exec('ROLLBACK');
+                flash('Kuota voucher akun ini ' . number_format($quota, 0, ',', '.') . '.', 'err');
+                redirect('/app/voucher');
+            }
+            $stBatch = $db->prepare("SELECT COUNT(*) c FROM vouchers WHERE batch=?");
+            $stBatch->execute([$batch]);
+            if ((int)$stBatch->fetch()['c'] > 0) $batch .= '-' . substr(bin2hex(random_bytes(3)), 0, 6);
+            $stBatch->closeCursor();
+            $existing = [];
+            foreach ($db->query("SELECT username FROM vouchers UNION SELECT username FROM hotspot_users")->fetchAll() as $row) {
+                $existing[strtolower($row['username'])] = true;
+            }
+            $items = [];
+            $guard = 0;
+            while (count($items) < $qty && $guard++ < $qty * 100 + 1000) {
+                $username = $prefix . op_generate_code($length, $charset);
+                if (isset($existing[strtolower($username)])) continue;
+                $password = $mode === 'sama' ? $username : op_generate_code($length, $charset);
+                $existing[strtolower($username)] = true;
+                $items[] = [$username, $password];
+            }
+            if (count($items) < $qty) {
+                $db->exec('ROLLBACK');
+                flash('Kode unik tidak cukup. Naikkan panjang kode.', 'err');
+                redirect('/app/voucher');
+            }
             $ins = $db->prepare("INSERT INTO vouchers(code,username,password,profile,price,selling_price,validity,batch,
                 comment,server,created_at,validity_minutes,limit_bytes,sync_status)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')");
@@ -1023,16 +1040,16 @@ function op_page_voucher(array $acc, PDO $db): void {
                     (int)$profile['price'], $selling, $profile['validity'], $batch,
                     $comment !== '' ? $comment : 'voucher ' . $batch, $server, date('c'), $validityMinutes, (int)($profile['quota_bytes'] ?? 0)]);
             }
-            enqueue_sync_job($db, 'voucher_batch', ['batch' => $batch]);
-            $db->commit();
+            $jobId = enqueue_sync_job($db, 'voucher_batch', ['batch' => $batch]);
+            $db->exec('COMMIT');
         } catch (Throwable $ex) {
-            if ($db->inTransaction()) $db->rollBack();
+            try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
             throw $ex;
         }
         $sync = sync_voucher_batch($db, $batch);
-        if (!empty($sync['ok'])) {
-            $db->prepare("UPDATE sync_jobs SET status='done', finished_at=?, updated_at=? WHERE kind='voucher_batch' AND payload LIKE ?")
-                ->execute([date('c'), date('c'), '%"' . $batch . '"%']);
+        if (!empty($sync['ok']) && $jobId > 0) {
+            $db->prepare("UPDATE sync_jobs SET status='done', finished_at=?, updated_at=? WHERE id=?")
+                ->execute([date('c'), date('c'), $jobId]);
         }
         op_activity($db, 'voucher_generate', $qty . ' voucher batch ' . $batch);
         audit((int)$acc['id'], 'voucher_buat', "$qty voucher batch $batch");
@@ -1102,7 +1119,7 @@ function op_page_voucher(array $acc, PDO $db): void {
         . '<button class="btn small" name="action" value="terjual">Tandai terjual</button>'
         . '<button class="btn ghost small" name="action" value="disable">Nonaktifkan</button>'
         . '<button class="btn ghost small" name="action" value="enable">Aktifkan</button>'
-        . '<button class="btn danger small" name="action" value="hapus" onclick="return confirm(\'Hapus voucher terpilih?\')">Hapus</button></form>'
+        . '<button class="btn danger small" name="action" value="hapus" data-confirm="Hapus voucher terpilih?">Hapus</button></form>'
         . op_table(['Pilih','Username','Profil','Server','Batch','Harga jual','Status','Sync','Aksi'], $rows,
             'Belum ada voucher yang cocok.')
         . op_pagination('/app/voucher', ['q' => $q, 'profile' => $profileFilter, 'batch' => $batchFilter, 'status' => $statusFilter], $page, $pages)
@@ -1123,23 +1140,42 @@ function op_page_batches(array $acc, PDO $db): void {
                 flash('Sinkronisasi voucher sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
                 redirect('/app/batch');
             }
-            enqueue_sync_job($db, 'voucher_batch', ['batch' => $batch]);
+            $jobId = enqueue_sync_job($db, 'voucher_batch', ['batch' => $batch]);
             $sync = sync_voucher_batch($db, $batch);
+            if (!empty($sync['ok'])) {
+                $db->prepare("UPDATE sync_jobs SET status='done', finished_at=?, updated_at=? WHERE id=?")
+                    ->execute([date('c'), date('c'), $jobId]);
+            }
             flash($sync['message'], !empty($sync['ok']) ? 'ok' : 'err');
         } elseif ($action === 'hapus') {
-            // Hapus batch menyentuh router satu per satu untuk tiap voucher.
+            // Hapus batch memakai satu koneksi RouterOS persisten, bukan satu koneksi per voucher.
             if (!expensive_rate_allow('hapus-batch', (int)$acc['id'], 5, 3600, 15, 3600)) {
                 flash('Hapus batch sedang dibatasi. Tunggu sebentar lalu coba lagi.', 'err');
                 redirect('/app/batch');
             }
             $st = $db->prepare("SELECT id, username FROM vouchers WHERE batch=?"); $st->execute([$batch]);
+            $vouchers = $st->fetchAll();
             $router = op_router($db); $failed = 0;
-            foreach ($st->fetchAll() as $v) {
-                if ($router && ($router['mode'] ?? 'simulasi') !== 'simulasi') {
-                    $r = router_action($router, 'remove_user', ['username' => $v['username']]);
-                    if (!$r['ok']) { $failed++; continue; }
+            if ($router && ($router['mode'] ?? 'simulasi') !== 'simulasi') {
+                $client = router_client($router);
+                $conn = $client->connect();
+                if (!$conn['ok']) {
+                    $failed = count($vouchers);
+                } else {
+                    try {
+                        foreach ($vouchers as $v) {
+                            $r = $client->removeHotspotUser((string)$v['username']);
+                            if (!$r['ok']) { $failed++; continue; }
+                            $db->prepare("DELETE FROM vouchers WHERE id=?")->execute([(int)$v['id']]);
+                        }
+                    } catch (Throwable $ex) {
+                        $failed++;
+                    } finally {
+                        $client->close();
+                    }
                 }
-                $db->prepare("DELETE FROM vouchers WHERE id=?")->execute([(int)$v['id']]);
+            } else {
+                $db->prepare("DELETE FROM vouchers WHERE batch=?")->execute([$batch]);
             }
             flash($failed ? 'Batch ' . $batch . ' belum tuntas, ' . $failed . ' voucher gagal di router dan dipertahankan.'
                 : 'Batch ' . $batch . ' dihapus.', $failed ? 'err' : 'ok');
@@ -1167,7 +1203,7 @@ function op_page_batches(array $acc, PDO $db): void {
             . '<form method="post">' . csrf_field() . '<input type="hidden" name="batch" value="' . e($b['batch']) . '">'
             . '<button class="btn ghost small" name="action" value="terjual">Terjual</button> '
             . '<button class="btn ghost small" name="action" value="sync_retry">Sinkron ulang</button> '
-            . '<button class="btn danger small" name="action" value="hapus" onclick="return confirm(\'Hapus batch ini?\')">Hapus</button>'
+            . '<button class="btn danger small" name="action" value="hapus" data-confirm="Hapus batch ini?">Hapus</button>'
             . '</form></div>'];
     }
     $body = '<h1>Batch Voucher</h1><p class="muted">Cetak ulang per batch, mode QR, thermal, tandai terjual, dan sync ulang.</p>'
@@ -1189,12 +1225,18 @@ function op_template_settings(PDO $db, array $acc): array {
     ];
 }
 function op_qr_html(string $payload, int $size = 150): string {
-    if (function_exists('qr_svg')) return qr_svg($payload, $size);
+    if (function_exists('qr_svg')) {
+        try {
+            return qr_svg($payload, $size);
+        } catch (Throwable $ex) {
+            return '<div class="qr-fallback" style="width:' . $size . 'px;height:' . $size . 'px">QR</div>';
+        }
+    }
     return '<div class="qr-fallback" style="width:' . $size . 'px;height:' . $size . 'px">QR</div>';
 }
 function op_render_print_voucher(array $v, array $brand, array $template, string $mode, string $dnsName): string {
     $username = (string)$v['username'];
-    $password = str_starts_with((string)$v['password'], 'gcm:')
+    $password = is_encrypted_secret((string)$v['password'])
         ? decrypt_secret((string)$v['password']) : (string)$v['password'];
     $loginUrl = 'http://' . $dnsName . '/login?username=' . rawurlencode($username)
         . '&password=' . rawurlencode($password);
@@ -1247,13 +1289,25 @@ function op_page_print(array $acc, PDO $db): void {
     }
     $batch = (string)($_GET['batch'] ?? '');
     $mode = in_array($_GET['mode'] ?? '', ['default','qr','small','thermal'], true) ? $_GET['mode'] : 'default';
-    $st = $db->prepare("SELECT * FROM vouchers WHERE batch=? ORDER BY id"); $st->execute([$batch]);
-    $vouchers = $st->fetchAll();
-    if (!$vouchers) {
+    $perPage = 200;
+    $page = max(1, (int)($_GET['page'] ?? 1));
+    $stCount = $db->prepare("SELECT COUNT(*) c FROM vouchers WHERE batch=?");
+    $stCount->execute([$batch]);
+    $total = (int)$stCount->fetch()['c'];
+    $stCount->closeCursor();
+    if ($total === 0) {
         http_response_code(404);
         layout('Tidak ditemukan', '<section class="card"><h1>Batch tidak ditemukan</h1></section>', $acc, '/app/batch');
         return;
     }
+    $pages = max(1, (int)ceil($total / $perPage));
+    $page = min($page, $pages);
+    $st = $db->prepare("SELECT * FROM vouchers WHERE batch=? ORDER BY id LIMIT ? OFFSET ?");
+    $st->bindValue(1, $batch);
+    $st->bindValue(2, $perPage, PDO::PARAM_INT);
+    $st->bindValue(3, ($page - 1) * $perPage, PDO::PARAM_INT);
+    $st->execute();
+    $vouchers = $st->fetchAll();
     $GLOBALS['op_db'] = $db;
     $brand = brand_for($acc, $db);
     $template = op_template_settings($db, $acc);
@@ -1262,15 +1316,19 @@ function op_page_print(array $acc, PDO $db): void {
     $cards = '';
     foreach ($vouchers as $v) $cards .= op_render_print_voucher($v, $brand, $template, $mode, $dnsName);
     $batchUrl = urlencode($batch);
+    $pageInfo = $pages > 1 ? ' (halaman ' . $page . ' dari ' . $pages . ', tampil ' . count($vouchers) . ' dari ' . $total . ')' : '';
+    $pager = $pages > 1 ? '<div class="no-print">' . op_pagination('/app/voucher/cetak', ['batch' => $batch, 'mode' => $mode], $page, $pages) . '</div>' : '';
     $body = '<div class="no-print page-head"><div><h1>Cetak voucher</h1><p class="muted">'
-        . count($vouchers) . ' voucher, mode ' . e($mode) . '. QR membuka login hotspot dengan username dan password.</p></div>'
+        . $total . ' voucher' . $pageInfo . ', mode ' . e($mode) . '. QR membuka login hotspot dengan username dan password.</p></div>'
         . '<div class="row"><a class="btn ghost" href="/app/voucher/cetak?batch=' . e($batchUrl) . '&mode=default">Default</a>'
         . '<a class="btn ghost" href="/app/voucher/cetak?batch=' . e($batchUrl) . '&mode=qr">QR</a>'
         . '<a class="btn ghost" href="/app/voucher/cetak?batch=' . e($batchUrl) . '&mode=small">Small</a>'
         . '<a class="btn ghost" href="/app/voucher/cetak?batch=' . e($batchUrl) . '&mode=thermal">Thermal 58mm</a>'
         . '<a class="btn ghost" href="/app/tema-voucher">Editor template</a>'
         . '<button class="btn" id="print-vouchers" type="button">Cetak sekarang</button></div></div>'
-        . '<div class="print-grid mode-' . e($mode) . '">' . $cards . '</div>';
+        . $pager
+        . '<div class="print-grid mode-' . e($mode) . '">' . $cards . '</div>'
+        . $pager;
     layout('Cetak Voucher', $body, $acc, '/app/batch');
 }
 function op_page_template(array $acc, PDO $db): void {
@@ -1669,9 +1727,9 @@ function op_page_router(array $acc, PDO $db): void {
             redirect('/verifikasi-email');
         }
         if ($name === '' || $host === '' || $username === ''
-            || !preg_match('/^[A-Za-z0-9_.\-]+$/', $hotspotName)
-            || !preg_match('/^[A-Za-z0-9.\-]+$/', $dnsName)) {
-            flash('Periksa isian router, hotspot name, dan DNS name.', 'err'); redirect('/app/router');
+            || !preg_match('/^[A-Za-z0-9_.\-]{1,64}$/', $hotspotName)
+            || !preg_match('/^[A-Za-z0-9.\-]{1,100}$/', $dnsName)) {
+            flash('Periksa isian router, hotspot name, dan DNS name (maksimal 100 karakter).', 'err'); redirect('/app/router');
         }
         if (!in_array($mode, ['simulasi','vpn'], true)
             && (!preg_match('/^[A-Za-z0-9.\-]+$/', $host) || !host_is_public($host))) {

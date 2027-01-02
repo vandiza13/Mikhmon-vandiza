@@ -29,7 +29,7 @@ function sync_voucher_batch(PDO $db, string $batch): array {
     $users = [];
     foreach ($vouchers as $v) {
         $users[] = [
-            'username' => $v['username'], 'password' => str_starts_with((string)$v['password'], 'gcm:') ? decrypt_secret((string)$v['password']) : $v['password'], 'profile' => $v['profile'],
+            'username' => $v['username'], 'password' => is_encrypted_secret((string)$v['password']) ? decrypt_secret((string)$v['password']) : $v['password'], 'profile' => $v['profile'],
             'comment' => trim((string)($v['comment'] ?? '')) !== '' ? (string)$v['comment'] : 'voucher ' . $batch,
             'validity_minutes' => (int)($v['validity_minutes'] ?? 1440),
             'extra' => array_filter(['server' => (string)($v['server'] ?? 'all'), 'disabled' => !empty($v['disabled']) ? 'yes' : 'no', 'limit-bytes-total' => !empty($v['limit_bytes']) ? (string)(int)$v['limit_bytes'] : '']),
@@ -70,12 +70,37 @@ function process_sync_jobs_for_tenant(int $tenantId, int $limit = 10): array {
         return ['done' => 0, 'failed' => 0, 'blocked' => 1];
     }
     $db = tenant_db($tenantId);
-    $st = $db->prepare("SELECT * FROM sync_jobs WHERE status IN ('pending','failed') AND available_at<=? ORDER BY id LIMIT ?");
+    // Pulihkan job running yang macet > 5 menit.
+    $db->prepare("UPDATE sync_jobs SET status='failed', available_at=?, updated_at=?
+        WHERE status='running' AND available_at<=?")
+        ->execute([time(), date('c'), time() - 300]);
+    $st = $db->prepare("SELECT id FROM sync_jobs WHERE status IN ('pending','failed') AND available_at<=? ORDER BY id LIMIT ?");
     $st->bindValue(1, time(), PDO::PARAM_INT);
     $st->bindValue(2, $limit, PDO::PARAM_INT);
     $st->execute();
+    $jobIds = array_map(static fn(array $r): int => (int)$r['id'], $st->fetchAll());
+    $st->closeCursor();
     $done = 0; $failed = 0;
-    foreach ($st->fetchAll() as $job) {
+    foreach ($jobIds as $jobId) {
+        $db->exec('BEGIN IMMEDIATE');
+        try {
+            $claim = $db->prepare("UPDATE sync_jobs SET status='running', available_at=?, updated_at=?
+                WHERE id=? AND status IN ('pending','failed') AND available_at<=?");
+            $claim->execute([time(), date('c'), $jobId, time()]);
+            if ($claim->rowCount() !== 1) {
+                $db->exec('ROLLBACK');
+                continue;
+            }
+            $stJob = $db->prepare("SELECT * FROM sync_jobs WHERE id=?");
+            $stJob->execute([$jobId]);
+            $job = $stJob->fetch();
+            $stJob->closeCursor();
+            $db->exec('COMMIT');
+        } catch (Throwable $ex) {
+            try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
+            throw $ex;
+        }
+        if (!$job) continue;
         $payload = json_decode((string)$job['payload'], true) ?: [];
         try {
             $result = match ((string)$job['kind']) {
@@ -87,27 +112,42 @@ function process_sync_jobs_for_tenant(int $tenantId, int $limit = 10): array {
         }
         $attempts = (int)$job['attempts'] + 1;
         if (!empty($result['ok'])) {
-            $db->prepare("UPDATE sync_jobs SET status='done', attempts=?, last_error=NULL, updated_at=?, finished_at=? WHERE id=?")
-                ->execute([$attempts, date('c'), date('c'), (int)$job['id']]);
+            $db->prepare("UPDATE sync_jobs SET status='done', attempts=?, last_error=NULL, updated_at=?, finished_at=? WHERE id=? AND status='running'")
+                ->execute([$attempts, date('c'), date('c'), $jobId]);
             $done++;
+        } elseif (!empty($result['created']) && (int)$result['created'] > 0) {
+            // Batch besar membuat kemajuan nyata sebelum batas waktu koneksi 30 detik;
+            // reset percobaan agar dilanjutkan segera tanpa mati sebagai dead.
+            $db->prepare("UPDATE sync_jobs SET status='pending', attempts=0, last_error=?, available_at=?, updated_at=? WHERE id=? AND status='running'")
+                ->execute([(string)($result['message'] ?? 'Melanjutkan sinkronisasi batch.'), time() + 10, date('c'), $jobId]);
         } else {
             $delay = min(3600, 60 * (2 ** min(6, $attempts)));
-            $db->prepare("UPDATE sync_jobs SET status=?, attempts=?, last_error=?, available_at=?, updated_at=? WHERE id=?")
-                ->execute([$attempts >= 12 ? 'dead' : 'failed', $attempts, (string)($result['message'] ?? 'Sinkronisasi gagal.'), time() + $delay, date('c'), (int)$job['id']]);
+            $db->prepare("UPDATE sync_jobs SET status=?, attempts=?, last_error=?, available_at=?, updated_at=? WHERE id=? AND status='running'")
+                ->execute([$attempts >= 12 ? 'dead' : 'failed', $attempts, (string)($result['message'] ?? 'Sinkronisasi gagal.'), time() + $delay, date('c'), $jobId]);
             $failed++;
         }
     }
     return ['done' => $done, 'failed' => $failed];
 }
-function process_all_sync_jobs(): array {
+function process_all_sync_jobs(int $maxSeconds = 90): array {
     $stAccounts = central_db()->prepare("SELECT id FROM accounts WHERE role='tenant' AND status='active'
         AND email_verified_at IS NOT NULL AND sub_until >= ?");
     $stAccounts->execute([date('Y-m-d')]);
     $accounts = $stAccounts->fetchAll();
+    $stAccounts->closeCursor();
     $done = 0; $failed = 0;
+    $deadline = microtime(true) + $maxSeconds;
+    // Round-robin 1 job per tenant per putaran dengan batas waktu agar
+    // tenant ber-router lambat tidak menunda email atau heartbeat worker.
     foreach ($accounts as $a) {
-        $r = process_sync_jobs_for_tenant((int)$a['id']);
-        $done += $r['done']; $failed += $r['failed'];
+        if (microtime(true) >= $deadline) break;
+        try {
+            $r = process_sync_jobs_for_tenant((int)$a['id'], 2);
+            $done += $r['done']; $failed += $r['failed'];
+        } catch (Throwable $ex) {
+            error_log('sync tenant ' . (int)$a['id'] . ' gagal: ' . $ex->getMessage());
+            $failed++;
+        }
     }
     return ['done' => $done, 'failed' => $failed];
 }

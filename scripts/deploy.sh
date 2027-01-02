@@ -15,8 +15,17 @@ STATE_DIR="deploy-state"
 
 env_value() {
   # Ambil nilai sederhana KEY=value dari .env tanpa menjalankan isinya.
-  grep -E "^$1=" .env | tail -n 1 | cut -d= -f2- || true
+  grep -E "^$1=" .env | tail -n 1 | cut -d= -f2- | tr -d '\r' || true
 }
+
+# Normalisasi MIKHMON_ENV konsisten dengan app_env(): kosong, kapital, atau
+# tidak dikenal diperlakukan sebagai production (fail-closed).
+RAW_ENV="${MIKHMON_ENV:-$(env_value MIKHMON_ENV)}"
+MIKHMON_ENV_NORMALIZED="$(printf '%s' "$RAW_ENV" | tr '[:upper:]' '[:lower:]' | tr -d ' \t\r')"
+IS_PRODUCTION=1
+case "$MIKHMON_ENV_NORMALIZED" in
+  staging|testing) IS_PRODUCTION=0 ;;
+esac
 
 if [ -z "${MIKHMON_VPN_ENABLED:-}" ]; then
   MIKHMON_VPN_ENABLED="$(env_value MIKHMON_VPN_ENABLED)"
@@ -31,29 +40,22 @@ if grep -Eq '^(MIKHMON_ADMIN_PASSWORD|MIKHMON_APP_KEY|MIKHMON_VPN_AGENT_TOKEN)=g
   echo "Deploy ditolak: secret contoh di .env belum diganti." >&2
   exit 1
 fi
-if [ "$(env_value MIKHMON_ENV)" = "production" ] && [ "$(env_value MIKHMON_BASE_URL)" != "https://mikhmon.vandiza.com" ]; then
+if [ "$IS_PRODUCTION" = "1" ] && [ "$(env_value MIKHMON_BASE_URL)" != "https://mikhmon.vandiza.com" ]; then
   echo "Deploy ditolak: MIKHMON_BASE_URL production wajib persis https://mikhmon.vandiza.com agar tautan verifikasi dan reset tidak bisa diarahkan ke domain lain." >&2
   exit 1
 fi
-if [ "$(env_value MIKHMON_ENV)" = "production" ] && [ -z "$(env_value MIKHMON_TRUSTED_PROXIES)" ]; then
+if [ "$IS_PRODUCTION" = "1" ] && [ -z "$(env_value MIKHMON_TRUSTED_PROXIES)" ]; then
   echo "Deploy ditolak: MIKHMON_TRUSTED_PROXIES production wajib diisi eksplisit, contoh 172.30.77.1/32,127.0.0.1/32,::1/128. Konfigurasi lama MIKHMON_TRUST_PROXY tidak lagi dipercaya." >&2
   exit 1
 fi
 # MIKHMON_OWN_IPS wajib pada production agar alamat host sendiri
-# ditolak sebagai tujuan router. Lingkungan dinormalisasi seperti
-# aplikasi, kosong atau tidak dikenal diperlakukan production, hanya
-# staging dan testing eksplisit yang dikecualikan.
-MIKHMON_ENV_NORMALIZED="$(printf '%s' "$(env_value MIKHMON_ENV)" | tr '[:upper:]' '[:lower:]' | tr -d ' \t\r')"
-case "$MIKHMON_ENV_NORMALIZED" in
-  staging|testing) ;;
-  *)
-    if [ -z "$(printf '%s' "$(env_value MIKHMON_OWN_IPS)" | tr -d ' \t\r,')" ]; then
-      echo "Deploy ditolak: MIKHMON_OWN_IPS production wajib diisi IP publik dan internal host sendiri, pisah koma tanpa CIDR, agar alamat host sendiri ditolak sebagai tujuan router." >&2
-      exit 1
-    fi
-    ;;
-esac
-unset MIKHMON_ENV_NORMALIZED
+# ditolak sebagai tujuan router.
+if [ "$IS_PRODUCTION" = "1" ]; then
+  if [ -z "$(printf '%s' "$(env_value MIKHMON_OWN_IPS)" | tr -d ' \t\r,')" ]; then
+    echo "Deploy ditolak: MIKHMON_OWN_IPS production wajib diisi IP publik dan internal host sendiri, pisah koma tanpa CIDR, agar alamat host sendiri ditolak sebagai tujuan router." >&2
+    exit 1
+  fi
+fi
 case "$(env_value MIKHMON_TRUSTED_PROXIES)" in
   *0.0.0.0/0*|*::/0*)
     echo "Deploy ditolak: MIKHMON_TRUSTED_PROXIES tidak boleh mempercayai semua alamat." >&2
@@ -63,11 +65,16 @@ esac
 if [ -z "${MIKHMON_ADMIN_ACCESS_MODE:-}" ]; then
   MIKHMON_ADMIN_ACCESS_MODE="$(env_value MIKHMON_ADMIN_ACCESS_MODE)"
 fi
-ADMIN_ACCESS_MODE="$(printf '%s' "$MIKHMON_ADMIN_ACCESS_MODE" | tr '[:upper:]' '[:lower:]')"
+ADMIN_ACCESS_MODE="$(printf '%s' "$MIKHMON_ADMIN_ACCESS_MODE" | tr '[:upper:]' '[:lower:]' | tr -d ' \t\r')"
+ADMIN_EMERGENCY_OFF="${MIKHMON_ADMIN_ACCESS_EMERGENCY_OFF:-$(env_value MIKHMON_ADMIN_ACCESS_EMERGENCY_OFF)}"
 case "$ADMIN_ACCESS_MODE" in
   ""|totp)
     ;;
   off)
+    if [ "$IS_PRODUCTION" = "1" ] && [ "$ADMIN_EMERGENCY_OFF" != "1" ]; then
+      echo "Deploy ditolak: MIKHMON_ADMIN_ACCESS_MODE=off pada production mewajibkan MIKHMON_ADMIN_ACCESS_EMERGENCY_OFF=1." >&2
+      exit 1
+    fi
     echo "Peringatan: MIKHMON_ADMIN_ACCESS_MODE=off adalah mode darurat tanpa TOTP admin. Kembalikan ke totp sesudah masalah selesai." >&2
     ;;
   *)
@@ -103,7 +110,7 @@ else
 fi
 unset GOOGLE_CLIENT_SECRET
 
-if [ "$(env_value MIKHMON_ENV)" = "production" ] && [ -z "$(env_value MIKHMON_SMTP_HOST)" ]; then
+if [ "$IS_PRODUCTION" = "1" ] && [ -z "$(env_value MIKHMON_SMTP_HOST)" ]; then
   echo "Peringatan: SMTP masih kosong. Email verifikasi, reset, dan notifikasi belum bisa terkirim, akun baru tidak bisa mengaktifkan trial." >&2
 fi
 
@@ -115,10 +122,6 @@ fi
 # Tanpa bukti itu deploy gagal tertutup sebelum container disentuh,
 # supaya image yang berjalan selalu bisa ditelusur ke commitnya.
 VERSION="$(cat VERSION)"
-IS_PRODUCTION=0
-if [ "${MIKHMON_ENV:-$(env_value MIKHMON_ENV)}" = "production" ]; then
-  IS_PRODUCTION=1
-fi
 GIT_COMMIT=""
 if [ -n "${MIKHMON_GIT_COMMIT:-}" ]; then
   GIT_COMMIT="$MIKHMON_GIT_COMMIT"
@@ -351,6 +354,7 @@ if [ "${MIKHMON_DEPLOY_AUTO_ROLLBACK:-1}" = "1" ] && [ -n "$PREV_TAG" ] \
         || docker image inspect "mikhmon-vpn-agent:$PREV_TAG" >/dev/null 2>&1; }; then
   echo "Rollback otomatis ke mikhmon-vandiza:$PREV_TAG" >&2
   export MIKHMON_IMAGE_TAG="$PREV_TAG"
+  export MIKHMON_GIT_COMMIT="${PREV_GIT_COMMIT:-tidak-tercatat}"
   unset MIKHMON_EXPECTED_VERSION
   if [ "${MIKHMON_VPN_ENABLED:-0}" = "1" ]; then
     $COMPOSE up -d vpn-agent mikhmon worker

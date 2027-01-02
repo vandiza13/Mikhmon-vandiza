@@ -6,7 +6,8 @@ services:
     environment:
       VPN_AGENT_TOKEN: lab-token-mikhmon-vpn-0123456789abcdef
       VPN_AGENT_LISTEN: 0.0.0.0:8797
-      VPN_AGENT_ALLOW_CIDR: 172.16.0.0/12
+      VPN_AGENT_ALLOW_CIDR: 127.0.0.1/32
+      VPN_AGENT_ALLOW_GOD_PROVISION: "1"
       VPN_AGENT_STATE: /var/lib/mikhmon-vpn
     cap_add: [NET_ADMIN]
     devices: ["/dev/net/tun:/dev/net/tun"]

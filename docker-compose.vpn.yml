@@ -2,7 +2,7 @@ services:
   vpn-agent:
     build:
       context: ./agent
-    image: mikhmon-vpn-agent:${MIKHMON_IMAGE_TAG:-0.14.5}
+    image: mikhmon-vpn-agent:${MIKHMON_IMAGE_TAG:-0.14.8}
     restart: unless-stopped
     logging:
       driver: json-file
@@ -11,10 +11,11 @@ services:
         max-file: "3"
     environment:
       VPN_AGENT_TOKEN: ${MIKHMON_VPN_AGENT_TOKEN:?isi token agent VPN minimal 32 karakter}
+      VPN_ENDPOINT: ${MIKHMON_VPN_ENDPOINT:-vpn.mikhmon.vandiza.com}
       VPN_AGENT_LISTEN: 127.0.0.1:8797
       VPN_AGENT_ALLOW_CIDR: 127.0.0.1/32
       VPN_APP_PORT: "8080"
-      VPN_APP_ALLOW_CIDR: ${MIKHMON_APP_ALLOW_CIDR:-127.0.0.1/32}
+      VPN_APP_ALLOW_CIDR: ${MIKHMON_APP_ALLOW_CIDR:-172.30.77.1/32}
       VPN_AGENT_STATE: /var/lib/mikhmon-vpn
     ports:
       - "127.0.0.1:${MIKHMON_PORT:-8323}:8080"
@@ -24,6 +25,12 @@ services:
       - mikhmon_vpn_state:/var/lib/mikhmon-vpn
     networks:
       - mikhmon_net
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /run
+    cap_drop:
+      - ALL
     cap_add:
       - NET_ADMIN
     devices:
@@ -35,6 +42,7 @@ services:
       - no-new-privileges:true
     mem_limit: 256m
     cpus: 0.5
+    pids_limit: 128
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8797/healthz >/dev/null"]
       interval: 30s

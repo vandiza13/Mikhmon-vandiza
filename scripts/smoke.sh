@@ -14,9 +14,10 @@ else
 fi
 
 ok=0
+HEALTHZ_JSON=""
 i=1
 while [ "$i" -le 30 ]; do
-  if curl -fsS "$BASE/healthz" >/tmp/mikhmon-healthz.json 2>/dev/null \
+  if HEALTHZ_JSON="$(curl -fsS "$BASE/healthz" 2>/dev/null)" \
      && curl -fsS "$BASE/readyz" >/dev/null 2>/dev/null; then
     ok=1
     break
@@ -28,10 +29,10 @@ if [ "$ok" != "1" ]; then
   echo "Smoke gagal: healthz atau readyz tidak sehat di $BASE" >&2
   exit 1
 fi
-echo "Smoke healthz dan readyz lulus: $(cat /tmp/mikhmon-healthz.json)"
+echo "Smoke healthz dan readyz lulus: $HEALTHZ_JSON"
 
 if [ -n "${MIKHMON_EXPECTED_VERSION:-}" ]; then
-  if ! grep -q "\"version\":\"${MIKHMON_EXPECTED_VERSION}\"" /tmp/mikhmon-healthz.json; then
+  if ! printf '%s' "$HEALTHZ_JSON" | grep -q "\"version\":\"${MIKHMON_EXPECTED_VERSION}\""; then
     echo "Smoke gagal: versi berjalan bukan ${MIKHMON_EXPECTED_VERSION}" >&2
     exit 1
   fi

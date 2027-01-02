@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -76,9 +77,11 @@ type Material struct {
 
 type Agent struct {
 	mu        sync.Mutex
+	nonceMu   sync.Mutex
 	stateDir  string
 	token     string
 	allowCIDR string
+	allowNet  *net.IPNet
 	nonces    map[string]time.Time
 	// ovpnMu terpisah dari mu supaya healthcheck tidak ikut menunggu
 	// apply yang bisa berjalan puluhan detik. mu tetap menyerialkan
@@ -124,10 +127,16 @@ func main() {
 	if len(token) < 32 {
 		log.Fatal("VPN_AGENT_TOKEN minimal 32 karakter")
 	}
+	allowCIDR := env("VPN_AGENT_ALLOW_CIDR", "127.0.0.1/32")
+	_, allowNet, err := net.ParseCIDR(allowCIDR)
+	if err != nil {
+		log.Fatalf("VPN_AGENT_ALLOW_CIDR tidak valid: %v", err)
+	}
 	agent := &Agent{
 		stateDir:  env("VPN_AGENT_STATE", "/var/lib/mikhmon-vpn"),
 		token:     token,
-		allowCIDR: env("VPN_AGENT_ALLOW_CIDR", "127.0.0.1/32"),
+		allowCIDR: allowCIDR,
+		allowNet:  allowNet,
 		nonces:    map[string]time.Time{},
 	}
 	if err := os.MkdirAll(agent.stateDir, 0700); err != nil {
@@ -140,6 +149,12 @@ func main() {
 		if err := agent.applySnapshot(snapshot, false); err != nil {
 			log.Printf("apply state awal gagal: %v", err)
 		}
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if fwErr := agent.applyBaselineFirewall(ctx); fwErr != nil {
+			log.Printf("apply firewall dasar awal gagal: %v", fwErr)
+		}
+		cancel()
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", agent.health)
@@ -148,11 +163,17 @@ func main() {
 	mux.HandleFunc("/v1/status", agent.authenticated(agent.handleStatus))
 	mux.HandleFunc("/v1/rollback", agent.authenticated(agent.handleRollback))
 	listen := env("VPN_AGENT_LISTEN", "127.0.0.1:8797")
-	server := &http.Server{Addr: listen, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	server := &http.Server{
+		Addr:              listen,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      40 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 	certFile := os.Getenv("VPN_AGENT_TLS_CERT")
 	keyFile := os.Getenv("VPN_AGENT_TLS_KEY")
 	log.Printf("agent VPN mendengar %s", listen)
-	var err error
 	if certFile != "" && keyFile != "" {
 		err = server.ListenAndServeTLS(certFile, keyFile)
 	} else {
@@ -163,7 +184,34 @@ func main() {
 	}
 }
 
+func (a *Agent) remoteAllowed(r *http.Request) bool {
+	if a.allowNet == nil && a.allowCIDR == "" {
+		return true
+	}
+	allowNet := a.allowNet
+	if allowNet == nil {
+		var err error
+		_, allowNet, err = net.ParseCIDR(a.allowCIDR)
+		if err != nil {
+			return false
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	if ip == nil {
+		return false
+	}
+	return allowNet.Contains(ip)
+}
+
 func (a *Agent) health(w http.ResponseWriter, r *http.Request) {
+	if !a.remoteAllowed(r) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
 	// Agent yang proses OpenVPN-nya mati tidak sehat, walau HTTP masih
 	// menjawab. Sebelum snapshot pertama diterapkan OpenVPN memang
 	// belum diinginkan, jadi health tetap ok agar app dan worker bisa
@@ -193,55 +241,70 @@ func (a *Agent) health(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(body)
 }
 
-type handler func(http.ResponseWriter, *http.Request, []byte)
+type handler func(http.ResponseWriter, *http.Request, []byte, string)
 
 func (a *Agent) authenticated(next handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !a.remoteAllowed(r) {
+			a.respond(w, http.StatusForbidden, map[string]any{"ok": false, "error": "sumber tidak diizinkan"}, "")
+			return
+		}
 		if r.Method != http.MethodPost {
-			a.respond(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method tidak diizinkan"})
+			a.respond(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method tidak diizinkan"}, "")
 			return
 		}
 		body, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
 		if err != nil {
-			a.respond(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "body tidak valid"})
+			a.respond(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "body tidak valid"}, "")
 			return
 		}
 		timestamp := r.Header.Get("X-Mikhmon-Timestamp")
 		nonce := r.Header.Get("X-Mikhmon-Nonce")
 		signature := r.Header.Get("X-Mikhmon-Signature")
 		ts, err := strconv.ParseInt(timestamp, 10, 64)
-		if err != nil || time.Since(time.Unix(ts, 0)) > 2*time.Minute || time.Until(time.Unix(ts, 0)) > 2*time.Minute || len(nonce) < 16 {
-			a.respond(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "tanda tangan kedaluwarsa"})
+		if err != nil || time.Since(time.Unix(ts, 0)) > 2*time.Minute || time.Until(time.Unix(ts, 0)) > 2*time.Minute || len(nonce) < 16 || len(nonce) > 128 {
+			a.respond(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "tanda tangan kedaluwarsa"}, "")
 			return
 		}
 		mac := hmac.New(sha256.New, []byte(a.token))
-		mac.Write([]byte(timestamp + "\n" + nonce + "\n"))
+		mac.Write([]byte(r.Method + "\n" + r.URL.Path + "\n" + timestamp + "\n" + nonce + "\n"))
 		mac.Write(body)
 		expected := hex.EncodeToString(mac.Sum(nil))
 		if subtle.ConstantTimeCompare([]byte(expected), []byte(strings.ToLower(signature))) != 1 {
-			a.respond(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "tanda tangan tidak valid"})
+			a.respond(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "tanda tangan tidak valid"}, "")
 			return
 		}
-		a.mu.Lock()
+		a.nonceMu.Lock()
+		if a.nonces == nil {
+			a.nonces = map[string]time.Time{}
+		}
 		for key, seen := range a.nonces {
 			if time.Since(seen) > 5*time.Minute {
 				delete(a.nonces, key)
 			}
 		}
 		if _, exists := a.nonces[nonce]; exists {
-			a.mu.Unlock()
-			a.respond(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "nonce sudah dipakai"})
+			a.nonceMu.Unlock()
+			a.respond(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "nonce sudah dipakai"}, "")
+			return
+		}
+		if len(a.nonces) >= 10000 {
+			a.nonceMu.Unlock()
+			a.respond(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": "kapasitas nonce penuh"}, "")
 			return
 		}
 		a.nonces[nonce] = time.Now()
-		a.mu.Unlock()
-		next(w, r, body)
+		a.nonceMu.Unlock()
+		next(w, r, body, nonce)
 	}
 }
 
-func (a *Agent) respond(w http.ResponseWriter, status int, payload map[string]any) {
+func (a *Agent) respond(w http.ResponseWriter, status int, payload map[string]any, nonce string) {
 	body, _ := json.Marshal(payload)
 	mac := hmac.New(sha256.New, []byte(a.token))
+	if nonce != "" {
+		mac.Write([]byte(nonce + "\n" + strconv.Itoa(status) + "\n"))
+	}
 	mac.Write(body)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Mikhmon-Signature", hex.EncodeToString(mac.Sum(nil)))
@@ -259,37 +322,69 @@ func (a *Agent) baseResponse(snapshot Snapshot) map[string]any {
 	}
 }
 
-func (a *Agent) handleApply(w http.ResponseWriter, r *http.Request, body []byte) {
+func (a *Agent) handleApply(w http.ResponseWriter, r *http.Request, body []byte, nonce string) {
 	var req struct {
 		Snapshot Snapshot `json:"snapshot"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
-		a.respond(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "snapshot tidak valid"})
+		a.respond(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "snapshot tidak valid"}, nonce)
 		return
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if err := a.applySnapshot(req.Snapshot, true); err != nil {
-		a.respond(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		a.respond(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()}, nonce)
 		return
 	}
-	a.respond(w, http.StatusOK, a.baseResponse(req.Snapshot))
+	a.respond(w, http.StatusOK, a.baseResponse(req.Snapshot), nonce)
 }
 
-func (a *Agent) handleProvision(w http.ResponseWriter, r *http.Request, body []byte) {
+func validateProvisionPeer(peer Peer, snapshot Snapshot) error {
+	if !validIP(peer.Address) || peer.Generation < 1 {
+		return fmt.Errorf("peer provision tidak valid")
+	}
+	if peer.Protocol != "wireguard" && peer.Protocol != "openvpn" {
+		return fmt.Errorf("protokol peer provision tidak dikenal")
+	}
+	if peer.Kind == "god" {
+		if os.Getenv("VPN_AGENT_ALLOW_GOD_PROVISION") != "1" {
+			return fmt.Errorf("provision kunci privat god di agent tidak diizinkan")
+		}
+		if peer.AccountID != 0 || peer.Address != snapshot.GodIP || peer.Protocol != "wireguard" {
+			return fmt.Errorf("peer god provision tidak valid")
+		}
+		return nil
+	}
+	if peer.Kind != "router" && peer.Kind != "owner" {
+		return fmt.Errorf("jenis peer provision tidak dikenal")
+	}
+	if peer.AccountID <= 0 {
+		return fmt.Errorf("account_id peer provision tidak valid")
+	}
+	if peer.Kind == "owner" && peer.Protocol != "wireguard" {
+		return fmt.Errorf("peer owner wajib WireGuard")
+	}
+	return nil
+}
+
+func (a *Agent) handleProvision(w http.ResponseWriter, r *http.Request, body []byte, nonce string) {
 	var req struct {
 		Snapshot Snapshot `json:"snapshot"`
 		Peer     Peer     `json:"peer"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
-		a.respond(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "permintaan provision tidak valid"})
+		a.respond(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "permintaan provision tidak valid"}, nonce)
+		return
+	}
+	if err := validateProvisionPeer(req.Peer, req.Snapshot); err != nil {
+		a.respond(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nonce)
 		return
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	material, err := a.loadOrCreateMaterial(req.Peer)
 	if err != nil {
-		a.respond(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		a.respond(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()}, nonce)
 		return
 	}
 	peer := req.Peer
@@ -314,16 +409,16 @@ func (a *Agent) handleProvision(w http.ResponseWriter, r *http.Request, body []b
 		}
 	}
 	if err := a.applySnapshot(snapshot, true); err != nil {
-		a.respond(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		a.respond(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()}, nonce)
 		return
 	}
 	response := a.baseResponse(snapshot)
 	response["material"] = material
 	response["peer"] = peer
-	a.respond(w, http.StatusOK, response)
+	a.respond(w, http.StatusOK, response, nonce)
 }
 
-func (a *Agent) handleStatus(w http.ResponseWriter, r *http.Request, body []byte) {
+func (a *Agent) handleStatus(w http.ResponseWriter, r *http.Request, body []byte, nonce string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	snapshot, err := a.loadSnapshot("desired.json")
@@ -334,26 +429,30 @@ func (a *Agent) handleStatus(w http.ResponseWriter, r *http.Request, body []byte
 	response["peers"] = a.peerStatuses(snapshot)
 	response["openvpn"] = a.openVPNStatus()
 	response["wireguard"] = a.wireGuardStatus()
-	a.respond(w, http.StatusOK, response)
+	a.respond(w, http.StatusOK, response, nonce)
 }
 
-func (a *Agent) handleRollback(w http.ResponseWriter, r *http.Request, body []byte) {
+func (a *Agent) handleRollback(w http.ResponseWriter, r *http.Request, body []byte, nonce string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	previous, err := a.loadSnapshot("previous.json")
 	if err != nil {
-		a.respond(w, http.StatusConflict, map[string]any{"ok": false, "error": "tidak ada snapshot rollback"})
+		a.respond(w, http.StatusConflict, map[string]any{"ok": false, "error": "tidak ada snapshot rollback"}, nonce)
 		return
 	}
-	current, _ := a.loadSnapshot("desired.json")
+	current, currentErr := a.loadSnapshot("desired.json")
 	if err := a.applySnapshot(previous, false); err != nil {
-		a.respond(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		a.respond(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()}, nonce)
 		return
 	}
 	_ = a.saveSnapshot("desired.json", previous)
-	_ = a.saveSnapshot("previous.json", current)
-	a.respond(w, http.StatusOK, a.baseResponse(previous))
+	if currentErr == nil {
+		_ = a.saveSnapshot("previous.json", current)
+	}
+	a.respond(w, http.StatusOK, a.baseResponse(previous), nonce)
 }
+
+var safeUsernamePattern = regexp.MustCompile(`^mikhmon-[0-9]+-(router|owner)-[0-9]+$`)
 
 func (a *Agent) loadSnapshot(name string) (Snapshot, error) {
 	var snapshot Snapshot

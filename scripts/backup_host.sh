@@ -63,7 +63,23 @@ if [ "$MIKHMON_DEPLOY_PROFILE_RESOLVED" = "production-vpn" ] \
   fi
   docker exec "$AGENT_ID" tar -cf - -C /var/lib/mikhmon-vpn \
     --exclude='./openvpn-management.sock' . > "$WORK/vpn-state.tar"
-  tar -xf "$WORK/vpn-state.tar" -C "$BUNDLE/vpn-state"
+  # Inspeksi arsip dari container sebelum diekstrak oleh host root:
+  # tolak symlink, hardlink, device node, jalur absolut, atau traversal "..".
+  if tar -tvf "$WORK/vpn-state.tar" | awk '
+    substr($1,1,1) !~ /^[-d]$/ { exit 1 }
+    {
+      name = $NF
+      if (name ~ /^\// || name ~ /(^|\/)\.\.(\/|$)/) exit 1
+    }
+  '; then
+    tar --no-same-owner --no-same-permissions --no-overwrite-dir \
+      -xf "$WORK/vpn-state.tar" -C "$BUNDLE/vpn-state"
+    chmod -R u=rwX,go= "$BUNDLE/vpn-state"
+  else
+    rm -f "$WORK/vpn-state.tar"
+    echo "Backup ditolak: arsip vpn-state memuat entri tidak aman (symlink/device/traversal)." >&2
+    exit 1
+  fi
   rm -f "$WORK/vpn-state.tar"
   # State VPN wajib lengkap untuk pemulihan hub yang sama: kunci hub,
   # CA dan kunci server OpenVPN, desired state, dan material tenant.

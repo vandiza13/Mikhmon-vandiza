@@ -157,29 +157,71 @@ if ($bundleDir !== '') {
             && array_diff(scandir($hostTarget) ?: [], ['.', '..']) !== [])) {
             bk_fail('Tujuan host restore wajib folder baru atau kosong.', 2);
         }
-        if (!is_dir($hostTarget) && !mkdir($hostTarget, 0700, true)) {
-            bk_fail('Folder tujuan host tidak bisa dibuat.', 2);
-        }
-        foreach (['host', 'vpn-state'] as $part) {
-            $srcDir = $bundleDir . '/' . $part;
-            if (!is_dir($srcDir)) continue;
-            $it = new RecursiveIteratorIterator(
-                new RecursiveDirectoryIterator($srcDir, FilesystemIterator::SKIP_DOTS),
-                RecursiveIteratorIterator::SELF_FIRST
-            );
-            foreach ($it as $file) {
-                $rel = $part . '/' . substr($file->getPathname(), strlen($srcDir) + 1);
-                $dest = $hostTarget . '/' . $rel;
-                if ($file->isDir()) {
-                    if (!is_dir($dest)) mkdir($dest, 0700, true);
-                    continue;
+        $prevUmask = umask(0077);
+        $hostParent = dirname($hostTarget);
+        $hostStaging = $hostParent . '/.restore-host-partial-' . basename($hostTarget) . '-'
+            . getmypid() . '-' . bin2hex(random_bytes(3));
+        $bundleSums = [];
+        $bundleSumFile = $bundleDir . '/SHA256SUMS';
+        if (is_file($bundleSumFile)) {
+            foreach (file($bundleSumFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [] as $line) {
+                if (preg_match('/^([a-f0-9]{64})\s+\.?\/?(.+)$/', trim($line), $m)) {
+                    $bundleSums[$m[2]] = $m[1];
                 }
-                if ($file->isLink()) bk_fail("Symlink di bundle ditolak: $rel");
-                if (!is_dir(dirname($dest))) mkdir(dirname($dest), 0700, true);
-                if (!copy($file->getPathname(), $dest)) bk_fail("Gagal menyalin $rel");
-                @chmod($dest, 0600);
             }
         }
+        try {
+            if (!mkdir($hostStaging, 0700, true)) {
+                throw new RuntimeException('Folder staging tujuan host tidak bisa dibuat.');
+            }
+            @chmod($hostStaging, 0700);
+            foreach (['host', 'vpn-state'] as $part) {
+                $srcDir = $bundleDir . '/' . $part;
+                if (is_link($srcDir)) throw new RuntimeException("Symlink di bundle ditolak: $part");
+                if (!is_dir($srcDir)) continue;
+                $it = new RecursiveIteratorIterator(
+                    new RecursiveDirectoryIterator($srcDir, FilesystemIterator::SKIP_DOTS),
+                    RecursiveIteratorIterator::SELF_FIRST
+                );
+                foreach ($it as $file) {
+                    $rel = $part . '/' . str_replace('\\', '/', substr($file->getPathname(), strlen($srcDir) + 1));
+                    if (!bk_rel_path_ok($rel)) throw new RuntimeException("Jalur tidak aman di bundle: $rel");
+                    // Periksa isLink() SEBELUM isDir() karena SplFileInfo::isDir()
+                    // bernilai true untuk symlink menuju direktori.
+                    if ($file->isLink()) throw new RuntimeException("Symlink di bundle ditolak: $rel");
+                    $dest = $hostStaging . '/' . $rel;
+                    if ($file->isDir()) {
+                        if (!is_dir($dest)) mkdir($dest, 0700, true);
+                        @chmod($dest, 0700);
+                        continue;
+                    }
+                    if (!is_dir(dirname($dest))) mkdir(dirname($dest), 0700, true);
+                    if (!copy($file->getPathname(), $dest)) throw new RuntimeException("Gagal menyalin $rel");
+                    @chmod($dest, 0600);
+                    bk_fsync($dest);
+                    if (isset($bundleSums[$rel])
+                        && !hash_equals($bundleSums[$rel], (string)hash_file('sha256', $dest))) {
+                        throw new RuntimeException("Checksum hasil salinan host/VPN tidak cocok: $rel");
+                    }
+                }
+            }
+            if (is_dir($hostTarget)) {
+                $isiHostNow = array_diff(scandir($hostTarget) ?: [], ['.', '..']);
+                if ($isiHostNow !== []) throw new RuntimeException('Folder tujuan host terisi di tengah restore.');
+                rmdir($hostTarget);
+            }
+            if (!rename($hostStaging, $hostTarget)) {
+                throw new RuntimeException('Rename hasil restore host gagal.');
+            }
+            @chmod($hostTarget, 0700);
+        } catch (Throwable $ex) {
+            umask($prevUmask);
+            if (is_dir($hostStaging)) {
+                try { bk_delete_tree($hostStaging, $hostParent); } catch (Throwable) { }
+            }
+            bk_fail('Restore host/VPN gagal, tujuan tidak diubah: ' . $ex->getMessage());
+        }
+        umask($prevUmask);
         echo "Restore host dan state VPN selesai ke $hostTarget mode 600.\n";
         echo "Pasang .env dan state agent hanya di host pemulihan terisolasi, jangan nyalakan hub ganda.\n";
     }

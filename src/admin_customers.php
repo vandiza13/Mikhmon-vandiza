@@ -141,49 +141,84 @@ function customer_record_event(int $accountId, string $kind, ?int $days, ?string
 }
 
 function admin_extend_customer(int $id, int $days, string $note, int $actorId): array {
-    $target = customer_by_id($id);
-    if (!$target) return ['ok' => false, 'message' => 'Pelanggan tidak ditemukan.'];
     $days = max(1, min(730, $days));
     $note = trim($note);
     if ($note === '') return ['ok' => false, 'message' => 'Catatan perpanjangan wajib diisi.'];
-    $base = max(strtotime((string)$target['sub_until']), strtotime(date('Y-m-d')));
-    $until = date('Y-m-d', strtotime("+$days days", $base));
-    central_db()->prepare("UPDATE accounts SET sub_until = ? WHERE id = ?")->execute([$until, $id]);
-    customer_record_event($id, 'perpanjang', $days, $until, $note, $actorId);
+    $db = central_db();
+    $db->exec('BEGIN IMMEDIATE');
+    try {
+        $target = customer_by_id($id);
+        if (!$target) {
+            $db->exec('ROLLBACK');
+            return ['ok' => false, 'message' => 'Pelanggan tidak ditemukan.'];
+        }
+        $base = max(strtotime((string)$target['sub_until']), strtotime(date('Y-m-d')));
+        $until = date('Y-m-d', strtotime("+$days days", $base));
+        $db->prepare("UPDATE accounts SET sub_until = ? WHERE id = ?")->execute([$until, $id]);
+        customer_record_event($id, 'perpanjang', $days, $until, $note, $actorId);
+        $db->exec('COMMIT');
+    } catch (Throwable $ex) {
+        try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
+        throw $ex;
+    }
     audit($id, 'admin_perpanjang', "admin $actorId tambah $days hari sampai $until, catatan: " . mb_substr($note, 0, 200));
     return ['ok' => true, 'message' => 'Langganan ' . $target['business'] . ' diperpanjang ' . $days . ' hari sampai ' . $until . '.', 'until' => $until];
 }
 
 function admin_expire_customer(int $id, int $actorId): array {
-    $target = customer_by_id($id);
-    if (!$target) return ['ok' => false, 'message' => 'Pelanggan tidak ditemukan.'];
     $until = date('Y-m-d', strtotime('-1 day'));
-    central_db()->prepare("UPDATE accounts SET sub_until = ? WHERE id = ?")->execute([$until, $id]);
-    customer_record_event($id, 'kedaluwarsa', null, $until, 'Ditandai kedaluwarsa oleh admin.', $actorId);
+    $db = central_db();
+    $db->exec('BEGIN IMMEDIATE');
+    try {
+        $target = customer_by_id($id);
+        if (!$target) {
+            $db->exec('ROLLBACK');
+            return ['ok' => false, 'message' => 'Pelanggan tidak ditemukan.'];
+        }
+        $db->prepare("UPDATE accounts SET sub_until = ?, pending_plan = NULL, pending_plan_at = NULL WHERE id = ?")
+            ->execute([$until, $id]);
+        $db->prepare("DELETE FROM subscription_segments WHERE account_id = ?")->execute([$id]);
+        customer_record_event($id, 'kedaluwarsa', null, $until, 'Ditandai kedaluwarsa oleh admin.', $actorId);
+        $db->exec('COMMIT');
+    } catch (Throwable $ex) {
+        try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
+        throw $ex;
+    }
     audit($id, 'admin_kedaluwarsa', "admin $actorId menandai kedaluwarsa");
     return ['ok' => true, 'message' => 'Langganan ' . $target['business'] . ' ditandai kedaluwarsa.'];
 }
 
 function admin_set_customer_suspend(int $id, bool $suspend, int $actorId): array {
-    $target = customer_by_id($id);
-    if (!$target) return ['ok' => false, 'message' => 'Pelanggan tidak ditemukan.'];
     $status = $suspend ? 'suspended' : 'active';
-    if ($suspend) {
-        // Suspend mencabut sesi yang sedang berjalan dengan menaikkan
-        // versi sesi, dan menggugurkan token reset serta verifikasi
-        // yang belum dipakai. Mengaktifkan kembali tidak menghidupkan
-        // sesi lama, pelanggan masuk lagi dengan kata sandinya.
-        central_db()->prepare("UPDATE accounts SET status = ?, session_version = session_version + 1 WHERE id = ?")
-            ->execute([$status, $id]);
-        central_db()->prepare("UPDATE password_resets SET used_at = ? WHERE account_id = ? AND used_at IS NULL")
-            ->execute([time(), $id]);
-        central_db()->prepare("UPDATE email_verifications SET used_at = ? WHERE account_id = ? AND used_at IS NULL")
-            ->execute([time(), $id]);
-    } else {
-        central_db()->prepare("UPDATE accounts SET status = ? WHERE id = ?")->execute([$status, $id]);
+    $db = central_db();
+    $db->exec('BEGIN IMMEDIATE');
+    try {
+        $target = customer_by_id($id);
+        if (!$target) {
+            $db->exec('ROLLBACK');
+            return ['ok' => false, 'message' => 'Pelanggan tidak ditemukan.'];
+        }
+        if ($suspend) {
+            // Suspend mencabut sesi yang sedang berjalan dengan menaikkan
+            // versi sesi, dan menggugurkan token reset serta verifikasi
+            // yang belum dipakai. Mengaktifkan kembali tidak menghidupkan
+            // sesi lama, pelanggan masuk lagi dengan kata sandinya.
+            $db->prepare("UPDATE accounts SET status = ?, session_version = session_version + 1 WHERE id = ?")
+                ->execute([$status, $id]);
+            $db->prepare("UPDATE password_resets SET used_at = ? WHERE account_id = ? AND used_at IS NULL")
+                ->execute([time(), $id]);
+            $db->prepare("UPDATE email_verifications SET used_at = ? WHERE account_id = ? AND used_at IS NULL")
+                ->execute([time(), $id]);
+        } else {
+            $db->prepare("UPDATE accounts SET status = ? WHERE id = ?")->execute([$status, $id]);
+        }
+        customer_record_event($id, $suspend ? 'suspend' : 'aktifkan', null, (string)$target['sub_until'],
+            $suspend ? 'Akun disuspend admin, sesi dicabut, login ditolak, dan VPN dibekukan.' : 'Akun diaktifkan kembali oleh admin.', $actorId);
+        $db->exec('COMMIT');
+    } catch (Throwable $ex) {
+        try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
+        throw $ex;
     }
-    customer_record_event($id, $suspend ? 'suspend' : 'aktifkan', null, (string)$target['sub_until'],
-        $suspend ? 'Akun disuspend admin, sesi dicabut, login ditolak, dan VPN dibekukan.' : 'Akun diaktifkan kembali oleh admin.', $actorId);
     audit($id, $suspend ? 'admin_suspend' : 'admin_aktifkan', "admin $actorId");
     return ['ok' => true, 'message' => $suspend
         ? 'Akun ' . $target['business'] . ' disuspend. Sesi dicabut, login ditolak, VPN dibekukan.'
@@ -191,12 +226,25 @@ function admin_set_customer_suspend(int $id, bool $suspend, int $actorId): array
 }
 
 function admin_change_customer_plan(int $id, string $plan, int $actorId): array {
-    $target = customer_by_id($id);
-    if (!$target) return ['ok' => false, 'message' => 'Pelanggan tidak ditemukan.'];
     $plan = $plan === 'plus' ? 'plus' : 'standar';
-    central_db()->prepare("UPDATE accounts SET plan = ? WHERE id = ?")->execute([$plan, $id]);
-    customer_record_event($id, 'ganti_paket', null, (string)$target['sub_until'],
-        'Paket ' . plan_label((string)$target['plan']) . ' menjadi ' . plan_label($plan) . '.', $actorId);
+    $db = central_db();
+    $db->exec('BEGIN IMMEDIATE');
+    try {
+        $target = customer_by_id($id);
+        if (!$target) {
+            $db->exec('ROLLBACK');
+            return ['ok' => false, 'message' => 'Pelanggan tidak ditemukan.'];
+        }
+        $db->prepare("UPDATE accounts SET plan = ?, pending_plan = NULL, pending_plan_at = NULL WHERE id = ?")
+            ->execute([$plan, $id]);
+        $db->prepare("DELETE FROM subscription_segments WHERE account_id = ?")->execute([$id]);
+        customer_record_event($id, 'ganti_paket', null, (string)$target['sub_until'],
+            'Paket ' . plan_label((string)$target['plan']) . ' menjadi ' . plan_label($plan) . '.', $actorId);
+        $db->exec('COMMIT');
+    } catch (Throwable $ex) {
+        try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
+        throw $ex;
+    }
     audit($id, 'admin_ganti_paket', "admin $actorId paket {$target['plan']} menjadi $plan");
     return ['ok' => true, 'message' => 'Paket ' . $target['business'] . ' diubah menjadi ' . plan_label($plan) . '.'];
 }
@@ -207,7 +255,6 @@ function admin_send_customer_reset(int $id, int $actorId): array {
     if (!issue_password_reset($target, true)) {
         return ['ok' => false, 'message' => 'Tautan reset belum bisa dikirim untuk akun ini.'];
     }
-    audit($id, 'admin_kirim_reset', "admin $actorId mengirim tautan reset");
     return ['ok' => true, 'message' => 'Tautan reset kata sandi dikirim ke ' . $target['email'] . ', berlaku 30 menit.'];
 }
 

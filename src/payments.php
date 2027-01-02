@@ -388,9 +388,21 @@ function mark_payment_paid(string $reference, string $provider, string $provider
             return ['ok' => false,
                 'message' => 'Email pelanggan belum terverifikasi. Minta pelanggan memverifikasi email dulu, lalu setujui lagi.'];
         }
-        $base = max(strtotime((string)$account['sub_until']), strtotime(date('Y-m-d')));
-        $until = date('Y-m-d', strtotime('+' . (30 * (int)$order['months']) . ' days', $base));
+        sync_account_plan_projection($db, (int)$account['id'], date('Y-m-d'));
+        $account = payment_account_by_id((int)$order['account_id']);
+        $today = date('Y-m-d');
+        $days = 30 * (int)$order['months'];
+        $stillActive = strtotime((string)$account['sub_until']) >= strtotime($today);
         $now = date('c');
+        // Hitung tanggal akhir berdasarkan ujung segmen terakhir (atau sub_until)
+        // agar perubahan paket berlapis tidak saling menimpa.
+        $stTail = $db->prepare("SELECT MAX(ends_at) max_end FROM subscription_segments WHERE account_id=?");
+        $stTail->execute([(int)$account['id']]);
+        $maxSegEnd = (string)($stTail->fetch()['max_end'] ?? '');
+        $stTail->closeCursor();
+        $tailDate = $stillActive ? max((string)$account['sub_until'], $maxSegEnd) : $today;
+        $base = strtotime($tailDate);
+        $until = date('Y-m-d', strtotime('+' . $days . ' days', $base));
         // Transisi order lebih dulu dan bersyarat status terbuka.
         // Masa aktif hanya bertambah bila transisi ini yang menang,
         // jadi pelunasan bersamaan tidak menambah masa aktif dua kali.
@@ -414,15 +426,19 @@ function mark_payment_paid(string $reference, string $provider, string $provider
                 'message' => 'Status order berubah sesudah diperiksa. Muat ulang order ini.',
                 'order' => payment_order_by_reference($reference)];
         }
-        // Ganti paket di tengah masa aktif berlaku sesudah masa paket
-        // lama habis, bukan langsung. Downgrade tidak memotong sisa
-        // Plus yang sudah dibayar, upgrade tidak memberi sisa masa
-        // lama gratis. Perpanjangan paket sama tetap langsung.
-        $stillActive = strtotime((string)$account['sub_until']) >= strtotime(date('Y-m-d'));
-        if ($stillActive && (string)$order['plan'] !== (string)$account['plan']) {
-            $db->prepare("UPDATE accounts SET sub_until=?, pending_plan=?, pending_plan_at=? WHERE id=?")
-                ->execute([$until, $order['plan'], $account['sub_until'], (int)$account['id']]);
+        if ($stillActive) {
+            if ($maxSegEnd === '' || $maxSegEnd < $today) {
+                $db->prepare("INSERT INTO subscription_segments(account_id,plan,starts_at,ends_at,order_id,created_at) VALUES(?,?,?,?,NULL,?)")
+                    ->execute([(int)$account['id'], (string)$account['plan'], $today, (string)$account['sub_until'], $now]);
+            }
+            $segStart = date('Y-m-d', strtotime('+1 day', strtotime($tailDate)));
+            $db->prepare("INSERT INTO subscription_segments(account_id,plan,starts_at,ends_at,order_id,created_at) VALUES(?,?,?,?,?,?)")
+                ->execute([(int)$account['id'], (string)$order['plan'], $segStart, $until, (int)$order['id'], $now]);
+            sync_account_plan_projection($db, (int)$account['id'], $today);
         } else {
+            $db->prepare("DELETE FROM subscription_segments WHERE account_id=?")->execute([(int)$account['id']]);
+            $db->prepare("INSERT INTO subscription_segments(account_id,plan,starts_at,ends_at,order_id,created_at) VALUES(?,?,?,?,?,?)")
+                ->execute([(int)$account['id'], (string)$order['plan'], $today, $until, (int)$order['id'], $now]);
             $db->prepare("UPDATE accounts SET plan=?, sub_until=?, pending_plan=NULL, pending_plan_at=NULL WHERE id=?")
                 ->execute([$order['plan'], $until, (int)$account['id']]);
         }
@@ -442,6 +458,101 @@ function mark_payment_paid(string $reference, string $provider, string $provider
         'order' => payment_order_by_reference($reference)];
 }
 
+function sync_account_plan_projection(PDO $db, int $accountId, ?string $today = null): bool {
+    $today ??= date('Y-m-d');
+    $st = $db->prepare("SELECT id, plan, sub_until, pending_plan, pending_plan_at FROM accounts WHERE id=? AND role='tenant'");
+    $st->execute([$accountId]);
+    $acc = $st->fetch();
+    $st->closeCursor();
+    if (!$acc) return false;
+    $stSeg = $db->prepare("SELECT * FROM subscription_segments WHERE account_id=? ORDER BY starts_at ASC, id ASC");
+    $stSeg->execute([$accountId]);
+    $segments = $stSeg->fetchAll();
+    $stSeg->closeCursor();
+    $currentPlan = (string)$acc['plan'];
+    $newPlan = $currentPlan;
+    $subUntil = (string)$acc['sub_until'];
+    $pendingPlan = $acc['pending_plan'] ? (string)$acc['pending_plan'] : null;
+    $pendingAt = $acc['pending_plan_at'] ? (string)$acc['pending_plan_at'] : null;
+    if ($segments) {
+        foreach ($segments as $seg) {
+            if ((string)$seg['ends_at'] > $subUntil) {
+                $subUntil = (string)$seg['ends_at'];
+            }
+            if ((string)$seg['starts_at'] <= $today && (string)$seg['ends_at'] >= $today) {
+                $newPlan = (string)$seg['plan'];
+            }
+        }
+        $pendingPlan = null;
+        $pendingAt = null;
+        foreach ($segments as $seg) {
+            if ((string)$seg['starts_at'] > $today && (string)$seg['plan'] !== $newPlan) {
+                $pendingPlan = (string)$seg['plan'];
+                $pendingAt = date('Y-m-d', strtotime('-1 day', strtotime((string)$seg['starts_at'])));
+                break;
+            }
+        }
+    } elseif ($pendingPlan !== null && $pendingAt !== null && $pendingAt < $today) {
+        $newPlan = $pendingPlan;
+        $pendingPlan = null;
+        $pendingAt = null;
+    }
+    if ($newPlan !== $currentPlan || $subUntil !== (string)$acc['sub_until']
+        || $pendingPlan !== ($acc['pending_plan'] ? (string)$acc['pending_plan'] : null)
+        || $pendingAt !== ($acc['pending_plan_at'] ? (string)$acc['pending_plan_at'] : null)) {
+        $db->prepare("UPDATE accounts SET plan=?, sub_until=?, pending_plan=?, pending_plan_at=? WHERE id=?")
+            ->execute([$newPlan, $subUntil, $pendingPlan, $pendingAt, $accountId]);
+    }
+    return $newPlan !== $currentPlan;
+}
+
+function promote_due_subscription_segments(?string $today = null): int {
+    $today ??= date('Y-m-d');
+    $db = central_db();
+    $st = $db->prepare("SELECT DISTINCT id FROM accounts WHERE role='tenant' AND (
+        (pending_plan IS NOT NULL AND pending_plan_at IS NOT NULL AND pending_plan_at < ?)
+        OR id IN (SELECT account_id FROM subscription_segments WHERE starts_at <= ? AND ends_at >= ?)
+    )");
+    $st->execute([$today, $today, $today]);
+    $ids = array_map(static fn(array $r): int => (int)$r['id'], $st->fetchAll());
+    $st->closeCursor();
+    $changed = 0;
+    foreach ($ids as $id) {
+        $db->exec('BEGIN IMMEDIATE');
+        try {
+            if (sync_account_plan_projection($db, $id, $today)) {
+                $changed++;
+            }
+            $db->exec('COMMIT');
+        } catch (Throwable $ex) {
+            try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
+            throw $ex;
+        }
+    }
+    return $changed;
+}
+
+function valid_gateway_checkout_url(string $url, string $provider = ''): bool {
+    $parts = parse_url($url);
+    if (!is_array($parts) || strtolower((string)($parts['scheme'] ?? '')) !== 'https') {
+        return false;
+    }
+    $host = strtolower((string)($parts['host'] ?? ''));
+    if ($host === '' || isset($parts['user']) || isset($parts['pass'])) {
+        return false;
+    }
+    $allowedSuffixes = match ($provider) {
+        'tripay' => ['tripay.co.id'],
+        'duitku' => ['duitku.com'],
+        default => ['tripay.co.id', 'duitku.com'],
+    };
+    foreach ($allowedSuffixes as $suffix) {
+        if ($host === $suffix || str_ends_with($host, '.' . $suffix)) {
+            return true;
+        }
+    }
+    return false;
+}
 function http_json_post(string $url, array $payload, array $headers = []): array {
     $ch = curl_init($url);
     curl_setopt_array($ch, [
@@ -490,7 +601,11 @@ function create_gateway_checkout(array $order, array $account): array {
         ], ['Authorization: Bearer ' . $apiKey]);
         $data = $r['data']['data'] ?? null;
         if (!$r['ok'] || !is_array($data)) return ['ok' => false, 'message' => 'Tripay menolak membuat transaksi.'];
-        return ['ok' => true, 'checkout_url' => $data['checkout_url'] ?? null,
+        $checkoutUrl = isset($data['checkout_url']) ? (string)$data['checkout_url'] : '';
+        if ($checkoutUrl !== '' && !valid_gateway_checkout_url($checkoutUrl, 'tripay')) {
+            return ['ok' => false, 'message' => 'URL pembayaran Tripay tidak valid.'];
+        }
+        return ['ok' => true, 'checkout_url' => $checkoutUrl !== '' ? $checkoutUrl : null,
             'provider_reference' => $data['reference'] ?? null];
     }
     if ($provider === 'duitku') {
@@ -518,10 +633,11 @@ function create_gateway_checkout(array $order, array $account): array {
             'expiryPeriod' => 1440,
         ]);
         $data = $r['data'] ?? null;
-        if (!$r['ok'] || !is_array($data) || empty($data['paymentUrl'])) {
+        if (!$r['ok'] || !is_array($data) || empty($data['paymentUrl'])
+            || !valid_gateway_checkout_url((string)$data['paymentUrl'], 'duitku')) {
             return ['ok' => false, 'message' => 'Duitku menolak membuat transaksi.'];
         }
-        return ['ok' => true, 'checkout_url' => $data['paymentUrl'],
+        return ['ok' => true, 'checkout_url' => (string)$data['paymentUrl'],
             'provider_reference' => $data['reference'] ?? null];
     }
     return ['ok' => false, 'message' => 'Provider pembayaran tidak dikenal.'];
@@ -603,7 +719,9 @@ function payment_file_dir(string $kind): string {
     return $dir;
 }
 function store_payment_upload(array $file): array {
-    if (($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK || empty($file['tmp_name']) || !is_uploaded_file($file['tmp_name'])) {
+    if (!is_int($file['error'] ?? null) || ($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK
+        || !is_string($file['tmp_name'] ?? null) || $file['tmp_name'] === ''
+        || !is_uploaded_file($file['tmp_name'])) {
         return ['ok' => false, 'message' => 'Berkas tidak terbaca.'];
     }
     $size = (int)($file['size'] ?? 0);
@@ -672,20 +790,23 @@ function upload_payment_proof(string $reference, int $accountId, array $file, st
     $stored = store_payment_upload($file);
     if (!$stored['ok']) return $stored;
     $db = central_db();
-    $oldFile = (string)($order['proof_file'] ?? '');
+    $oldFile = '';
     $db->exec('BEGIN IMMEDIATE');
     try {
         $st = $db->prepare("SELECT * FROM payment_orders WHERE id=?");
         $st->execute([(int)$order['id']]);
         $fresh = $st->fetch();
+        $st->closeCursor();
         if (!$fresh || !in_array($fresh['status'], payment_open_statuses(), true)) {
             $db->exec('ROLLBACK');
             @unlink(payment_file_dir('proof') . '/' . $stored['file']);
             return ['ok' => false, 'message' => 'Order tidak bisa menerima bukti.'];
         }
+        $oldFile = (string)($fresh['proof_file'] ?? '');
         $st = $db->prepare("SELECT order_id FROM payment_proof_hashes WHERE proof_hash=?");
         $st->execute([$stored['hash']]);
         $registered = $st->fetch();
+        $st->closeCursor();
         if ($registered && (int)$registered['order_id'] !== (int)$order['id']) {
             $db->exec('ROLLBACK');
             @unlink(payment_file_dir('proof') . '/' . $stored['file']);
@@ -693,24 +814,28 @@ function upload_payment_proof(string $reference, int $accountId, array $file, st
             return ['ok' => false,
                 'message' => 'Bukti ini sudah pernah dipakai untuk order lain. Unggah bukti pembayaran order ini.'];
         }
+        $oldExistsOnDisk = $oldFile !== '' && is_file(payment_file_dir('proof') . '/' . basename($oldFile));
         $sameProof = $registered && (int)$registered['order_id'] === (int)$order['id']
-            && $oldFile !== '' && ($fresh['proof_hash'] ?? '') === $stored['hash'];
+            && $oldExistsOnDisk && ($fresh['proof_hash'] ?? '') === $stored['hash'];
         if (!$registered) {
             $db->prepare("INSERT INTO payment_proof_hashes(proof_hash,order_id,account_id,created_at) VALUES(?,?,?,?)")
                 ->execute([$stored['hash'], (int)$order['id'], $accountId, date('c')]);
         }
         $now = date('c');
+        // Order yang sudah ditandai manual_review tetap berstatus manual_review
+        // agar catatan pemeriksaan admin tidak tertutup re-upload pelanggan.
+        $nextStatus = ($fresh['status'] === 'manual_review') ? 'manual_review' : 'awaiting_verification';
         if ($sameProof) {
             @unlink(payment_file_dir('proof') . '/' . $stored['file']);
-            $st = $db->prepare("UPDATE payment_orders SET payer_name=?, status='awaiting_verification', updated_at=?
+            $st = $db->prepare("UPDATE payment_orders SET payer_name=?, status=?, updated_at=?
                 WHERE id=? AND status IN ('pending','awaiting_verification','manual_review')");
-            $st->execute([$payerName, $now, (int)$order['id']]);
+            $st->execute([$payerName, $nextStatus, $now, (int)$order['id']]);
         } else {
             $st = $db->prepare("UPDATE payment_orders SET payer_name=?, proof_file=?, proof_mime=?, proof_hash=?,
-                    proof_uploaded_at=?, status='awaiting_verification', updated_at=?
+                    proof_uploaded_at=?, status=?, updated_at=?
                 WHERE id=? AND status IN ('pending','awaiting_verification','manual_review')");
             $st->execute([$payerName, $stored['file'], $stored['mime'], $stored['hash'],
-                $now, $now, (int)$order['id']]);
+                $now, $nextStatus, $now, (int)$order['id']]);
         }
         if ($st->rowCount() !== 1) {
             $db->exec('ROLLBACK');
@@ -934,9 +1059,15 @@ function approve_manual_qris(string $reference, int $adminId, array $match = [])
         . rupiah($matchedAmount) . ', nama pembayar cocok, waktu '
         . date('d M Y H:i', $matchedPaidAt) . ' WIB.'
         . ($note !== '' ? ' Catatan admin: ' . $note : '');
+    $expectedProofHash = array_key_exists('expected_proof_hash', $match)
+        ? (string)$match['expected_proof_hash']
+        : (string)($order['proof_hash'] ?? '');
+    $expectedPayerName = array_key_exists('expected_payer_name', $match)
+        ? (string)$match['expected_payer_name']
+        : (string)($order['payer_name'] ?? '');
     $result = mark_payment_paid($reference, 'manual_qris_shopeepay', 'merchant:' . $merchantTxnId, [
-        'expected_proof_hash' => (string)($order['proof_hash'] ?? ''),
-        'expected_payer_name' => (string)($order['payer_name'] ?? ''),
+        'expected_proof_hash' => $expectedProofHash,
+        'expected_payer_name' => $expectedPayerName,
         'merchant_txn_id' => $merchantTxnId,
         'matched_amount' => $matchedAmount,
         'matched_payer_name' => $matchedPayer,

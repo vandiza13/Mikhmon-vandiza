@@ -363,10 +363,17 @@ function vpn_activate_reserved_peer(array $reserved, array $material, int $versi
                 (int)$current['id'],
             ]);
         $db->prepare("UPDATE vpn_allocations
-            SET status='active', frozen_reason=NULL, desired_version=?, applied_version=?,
+            SET api_port=?, protocol=?, status='active', frozen_reason=NULL, desired_version=?, applied_version=?,
                 last_error=NULL, updated_at=?
             WHERE account_id=?")
-            ->execute([$version, $version, date('c'), (int)$current['account_id']]);
+            ->execute([
+                (int)($reserved['target_api_port'] ?? 8728),
+                (string)($reserved['target_protocol'] ?? $current['protocol']),
+                $version,
+                $version,
+                date('c'),
+                (int)$current['account_id'],
+            ]);
         $db->exec('COMMIT');
     } catch (Throwable $ex) {
         try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
@@ -382,13 +389,13 @@ function vpn_allocate(array $account, int $apiPort, string $protocol): array {
         static fn(): array => vpn_allocate_locked($account, $apiPort, $protocol));
 }
 
-function vpn_allocate_locked(array $account, int $apiPort, string $protocol): array {
+function vpn_allocate_locked(array $account, int $apiPort, string $protocol, bool $commitChanges = true): array {
     $db = vpn_schema();
     $apiPort = max(1, min(65535, $apiPort));
     $protocol = $protocol === 'openvpn' ? 'openvpn' : 'wireguard';
     $existing = vpn_allocation((int)$account['id']);
     if ($existing) {
-        if ((int)$existing['api_port'] !== $apiPort || $existing['protocol'] !== $protocol) {
+        if ($commitChanges && ((int)$existing['api_port'] !== $apiPort || $existing['protocol'] !== $protocol)) {
             $db->prepare('UPDATE vpn_allocations SET api_port=?, protocol=?, updated_at=? WHERE account_id=?')
                 ->execute([$apiPort, $protocol, date('c'), (int)$account['id']]);
             $existing = vpn_allocation((int)$account['id']);
@@ -487,21 +494,28 @@ function vpn_agent_request(string $path, array $payload): array {
     if ($cfg['agent_url'] === '' || strlen($cfg['agent_token']) < 32) {
         throw new RuntimeException('Agent VPN belum dikonfigurasi.');
     }
+    if (!preg_match('#^https?://#i', $cfg['agent_url'])) {
+        throw new RuntimeException('Skema URL agent VPN tidak valid.');
+    }
     $body = json_encode($payload, JSON_UNESCAPED_SLASHES);
     if ($body === false) throw new RuntimeException('Payload agent VPN tidak valid.');
     $timestamp = (string)time();
     $nonce = bin2hex(random_bytes(16));
-    $signature = hash_hmac('sha256', $timestamp . "\n" . $nonce . "\n" . $body, $cfg['agent_token']);
+    $signature = hash_hmac('sha256', "POST\n" . $path . "\n" . $timestamp . "\n" . $nonce . "\n" . $body, $cfg['agent_token']);
     $ch = curl_init($cfg['agent_url'] . $path);
     $options = [
         CURLOPT_POST => true,
         CURLOPT_POSTFIELDS => $body,
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_HEADER => true,
-        CURLOPT_CONNECTTIMEOUT => 3,
-        CURLOPT_TIMEOUT => 20,
+        CURLOPT_CONNECTTIMEOUT => 5,
+        CURLOPT_TIMEOUT => 45,
+        CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
+        CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
+        CURLOPT_FOLLOWLOCATION => false,
         CURLOPT_HTTPHEADER => [
             'Content-Type: application/json',
+            'Expect:',
             'X-Mikhmon-Timestamp: ' . $timestamp,
             'X-Mikhmon-Nonce: ' . $nonce,
             'X-Mikhmon-Signature: ' . $signature,
@@ -523,7 +537,7 @@ function vpn_agent_request(string $path, array $payload): array {
     if (!preg_match('/^X-Mikhmon-Signature:\s*([a-f0-9]{64})\s*$/mi', $headers, $m)) {
         throw new RuntimeException('Respons agent VPN tidak bertanda tangan.');
     }
-    $expected = hash_hmac('sha256', $responseBody, $cfg['agent_token']);
+    $expected = hash_hmac('sha256', $nonce . "\n" . $status . "\n" . $responseBody, $cfg['agent_token']);
     if (!hash_equals($expected, strtolower($m[1]))) {
         throw new RuntimeException('Tanda tangan respons agent VPN tidak valid.');
     }
@@ -543,13 +557,39 @@ function vpn_record_agent_success(array $response): void {
             (string)($response['ca_fingerprint'] ?? ''), date('c')]);
 }
 
+function vpn_enqueue_reconcile_job(string $action, int $accountId, string $error = ''): void {
+    $db = vpn_schema();
+    $st = $db->prepare("SELECT id FROM vpn_jobs WHERE status='pending' AND account_id=? AND action=? ORDER BY id DESC LIMIT 1");
+    $st->execute([$accountId, $action]);
+    $existing = $st->fetch();
+    $st->closeCursor();
+    $now = date('c');
+    if ($existing) {
+        $db->prepare("UPDATE vpn_jobs SET attempts=attempts+1, last_error=?, available_at=?, updated_at=? WHERE id=?")
+            ->execute([mb_substr($error, 0, 500), time() + 30, $now, (int)$existing['id']]);
+        return;
+    }
+    $db->prepare("INSERT INTO vpn_jobs(account_id,action,status,attempts,last_error,available_at,created_at,updated_at) VALUES(?,?,'pending',1,?,?,?,?)")
+        ->execute([$accountId, $action, mb_substr($error, 0, 500), time() + 30, $now, $now]);
+}
+
 function vpn_apply_snapshot(string $action = 'apply', int $accountId = 0): array {
     $db = vpn_schema();
     $version = vpn_next_desired_version();
     $snapshot = vpn_desired_snapshot($version);
-    $db->prepare("INSERT INTO vpn_jobs(account_id,action,status,attempts,available_at,created_at,updated_at) VALUES(?,?,'running',1,?,?,?)")
-        ->execute([$accountId, $action, time(), date('c'), date('c')]);
-    $jobId = (int)$db->lastInsertId();
+    $st = $db->prepare("SELECT id FROM vpn_jobs WHERE status='pending' AND account_id=? AND action=? ORDER BY id DESC LIMIT 1");
+    $st->execute([$accountId, $action]);
+    $reuse = $st->fetch();
+    $st->closeCursor();
+    if ($reuse) {
+        $jobId = (int)$reuse['id'];
+        $db->prepare("UPDATE vpn_jobs SET status='running', attempts=attempts+1, available_at=?, updated_at=? WHERE id=?")
+            ->execute([time(), date('c'), $jobId]);
+    } else {
+        $db->prepare("INSERT INTO vpn_jobs(account_id,action,status,attempts,available_at,created_at,updated_at) VALUES(?,?,'running',1,?,?,?)")
+            ->execute([$accountId, $action, time(), date('c'), date('c')]);
+        $jobId = (int)$db->lastInsertId();
+    }
     try {
         $response = vpn_agent_request('/v1/apply', ['snapshot' => $snapshot]);
         if ((int)($response['applied_version'] ?? -1) !== $version) {
@@ -605,7 +645,14 @@ function vpn_provision_locked(array $account, string $kind, string $protocol, in
     if ($kind === 'owner' && $protocol !== 'wireguard') {
         throw new RuntimeException('Peer owner memakai WireGuard.');
     }
-    $allocation = vpn_allocate($account, $apiPort, $kind === 'router' ? $protocol : (string)(vpn_allocation((int)$account['id'])['protocol'] ?? $protocol));
+    $targetApiPort = max(1, min(65535, $apiPort));
+    $targetAllocProtocol = $kind === 'router'
+        ? $protocol
+        : (string)(vpn_allocation((int)$account['id'])['protocol'] ?? $protocol);
+    // Jangan menimpa api_port / protocol alokasi lama sebelum agent mengonfirmasi.
+    $allocation = vpn_allocate_locked($account, $targetApiPort, $targetAllocProtocol, false);
+    $effectiveApiPort = $kind === 'router' ? $targetApiPort : (int)$allocation['api_port'];
+    $effectiveAllocProtocol = $kind === 'router' ? $targetAllocProtocol : (string)$allocation['protocol'];
     $old = vpn_peer((int)$account['id'], $kind);
     $previousLatest = vpn_latest_peer((int)$account['id'], $kind);
     $address = $kind === 'router' ? $allocation['router_ip'] : $allocation['owner_ip'];
@@ -614,8 +661,11 @@ function vpn_provision_locked(array $account, string $kind, string $protocol, in
     // tetap dihitung, jadi membuat ulang sesudah dicabut tidak pernah
     // memilih generation lama yang menabrak UNIQUE.
     $reserved = vpn_reserve_peer((int)$account['id'], $kind, $protocol, $address);
+    $reserved['target_api_port'] = $effectiveApiPort;
+    $reserved['target_protocol'] = $effectiveAllocProtocol;
     $generation = (int)$reserved['generation'];
 
+    $dispatchedToAgent = false;
     try {
         // Snapshot kandidat dikirim ke agent. Agent membuat material,
         // memasang peer dan firewall, lalu mengembalikan material
@@ -624,9 +674,13 @@ function vpn_provision_locked(array $account, string $kind, string $protocol, in
         $version = vpn_next_desired_version();
         $snapshot = vpn_desired_snapshot($version);
         foreach ($snapshot['allocations'] as &$item) {
-            if ($item['account_id'] === (int)$account['id']) $item['active'] = true;
+            if ($item['account_id'] === (int)$account['id']) {
+                $item['active'] = true;
+                $item['api_port'] = $effectiveApiPort;
+            }
         }
         unset($item);
+        $dispatchedToAgent = true;
         $response = vpn_agent_request('/v1/provision', [
             'snapshot' => $snapshot,
             'peer' => [
@@ -647,9 +701,15 @@ function vpn_provision_locked(array $account, string $kind, string $protocol, in
         // revoked. Percobaan berikutnya naik ke generation sesudahnya,
         // bukan memakai ulang nomor yang mungkin sudah dilihat agent.
         vpn_fail_reserved_peer((int)$reserved['id']);
+        if ($dispatchedToAgent) {
+            // Jika timeout terjadi sesudah agent sempat menerapkan kandidat,
+            // antrekan rekonsiliasi agar agent kembali sinkron ke state DB.
+            vpn_enqueue_reconcile_job('provision_recover', (int)$account['id'], $ex->getMessage());
+        }
         throw $ex;
     }
     vpn_record_agent_success($response);
+    $allocation = vpn_allocation((int)$account['id']) ?? $allocation;
     if ($kind === 'router') vpn_attach_router($account, $allocation);
     $auditAction = $old ? 'vpn_rotate'
         : (($previousLatest && $previousLatest['status'] === 'revoked')
@@ -718,16 +778,24 @@ function vpn_set_allocation_status(array $account, string $status, string $reaso
 
 function vpn_set_allocation_status_locked(array $account, string $status, string $reason): void {
     if (!in_array($status, ['active', 'frozen'], true)) throw new InvalidArgumentException('Status VPN tidak valid.');
+    $allocation = vpn_allocation((int)$account['id']);
+    if (!$allocation) return;
     if ($status === 'active') {
         $stAccount = central_db()->prepare("SELECT * FROM accounts WHERE id=?");
         $stAccount->execute([(int)($account['id'] ?? 0)]);
         $fresh = $stAccount->fetch();
+        $stAccount->closeCursor();
         if (!$fresh || !account_email_verified($fresh)) {
             throw new RuntimeException('Email pelanggan belum terverifikasi, VPN tidak bisa diaktifkan.');
         }
+        if (($fresh['status'] ?? 'active') !== 'active' || !vpn_subscription_active($fresh)) {
+            throw new RuntimeException('Akun sedang nonaktif atau langganan kedaluwarsa, VPN tidak bisa dibuka.');
+        }
+        if (in_array((string)($allocation['status'] ?? ''), ['revoked', 'pending'], true)
+            || !vpn_peer((int)$account['id'], 'router')) {
+            throw new RuntimeException('VPN yang sudah dicabut atau belum memiliki peer router tidak bisa dibuka dari beku.');
+        }
     }
-    $allocation = vpn_allocation((int)$account['id']);
-    if (!$allocation) return;
     $db = vpn_schema();
     $db->prepare('UPDATE vpn_allocations SET status=?, frozen_reason=?, updated_at=? WHERE account_id=?')
         ->execute([$status, $status === 'frozen' ? $reason : null, date('c'), (int)$account['id']]);
@@ -766,8 +834,10 @@ function vpn_set_god_public_key(string $publicKey, int $actorId = 0): array {
 
 function vpn_set_god_public_key_locked(string $publicKey, int $actorId = 0): array {
     $publicKey = trim($publicKey);
-    $raw = base64_decode($publicKey, true);
-    if ($raw === false || strlen($raw) !== 32) throw new InvalidArgumentException('Kunci publik WireGuard god tidak valid.');
+    $raw = preg_match('/^[A-Za-z0-9+\/]{43}=$/', $publicKey) ? base64_decode($publicKey, true) : false;
+    if ($raw === false || strlen($raw) !== 32 || $raw === str_repeat("\0", 32) || base64_encode($raw) !== $publicKey) {
+        throw new InvalidArgumentException('Kunci publik WireGuard god tidak valid.');
+    }
     $newFingerprint = vpn_public_key_fingerprint($publicKey);
     $db = vpn_schema();
     $old = vpn_peer(0, 'god');
@@ -817,9 +887,14 @@ function vpn_reconcile_all(): array {
 }
 
 function vpn_reconcile_all_locked(): array {
-    central_db()->exec("UPDATE accounts SET plan=pending_plan, pending_plan=NULL, pending_plan_at=NULL
-        WHERE pending_plan IS NOT NULL AND pending_plan_at IS NOT NULL
-          AND pending_plan_at < date('now','localtime')");
+    if (function_exists('promote_due_subscription_segments')) {
+        promote_due_subscription_segments();
+    } else {
+        $today = date('Y-m-d');
+        central_db()->prepare("UPDATE accounts SET plan=pending_plan, pending_plan=NULL, pending_plan_at=NULL
+            WHERE pending_plan IS NOT NULL AND pending_plan_at IS NOT NULL
+              AND pending_plan_at < ?")->execute([$today]);
+    }
     $db = vpn_schema();
     $changed = 0;
     $rows = $db->query("SELECT a.*, acc.plan, acc.sub_until, acc.status account_status, acc.role, acc.email_verified_at
@@ -831,7 +906,7 @@ function vpn_reconcile_all_locked(): array {
             && ($r['frozen_reason'] ?? '') !== 'admin'
             && vpn_peer((int)$r['account_id'], 'router') !== null;
         $target = $shouldActive ? 'active' : 'frozen';
-        if ($r['status'] !== 'revoked' && $r['status'] !== $target) {
+        if (!in_array((string)$r['status'], ['revoked', 'pending'], true) && $r['status'] !== $target) {
             if (!(($r['frozen_reason'] ?? '') === 'admin' && $target === 'active')) {
                 $db->prepare('UPDATE vpn_allocations SET status=?, frozen_reason=?, updated_at=? WHERE account_id=?')
                     ->execute([$target, $target === 'frozen' ? 'langganan' : null, date('c'), (int)$r['account_id']]);
@@ -854,9 +929,14 @@ function vpn_reconcile_all_locked(): array {
     $pendingSt = $db->prepare("SELECT COUNT(*) c FROM vpn_jobs WHERE status='pending' AND available_at<=?");
     $pendingSt->execute([time()]);
     $pending = (int)$pendingSt->fetch()['c'];
-    if ($changed > 0 || $pending > 0) {
+    $pendingSt->closeCursor();
+    $agentState = $db->query('SELECT desired_version, applied_version, status FROM vpn_agent_state WHERE id=1')->fetch();
+    $drifted = $agentState && ((int)$agentState['desired_version'] !== (int)$agentState['applied_version']
+        || ($agentState['status'] ?? '') !== 'ok');
+    if ($changed > 0 || $pending > 0 || $drifted) {
         vpn_apply_snapshot('reconcile', 0);
-        $db->exec("UPDATE vpn_jobs SET status='done', finished_at='" . date('c') . "', updated_at='" . date('c') . "' WHERE status='pending'");
+        $db->prepare("UPDATE vpn_jobs SET status='done', finished_at=?, updated_at=? WHERE status='pending'")
+            ->execute([date('c'), date('c')]);
     }
     $status = vpn_pull_status();
     return ['changed' => $changed, 'pending' => $pending, 'status' => $status];
@@ -887,19 +967,34 @@ function vpn_material(array $peer): array {
     return is_array($decoded) ? $decoded : [];
 }
 
-function vpn_router_script_tail(int $apiPort, string $ownerIp, string $peerPrint): string {
+function vpn_fallback_port_ranges(int $apiPort, int $winboxPort = 8291): string {
+    $p1 = min($apiPort, $winboxPort);
+    $p2 = max($apiPort, $winboxPort);
+    $parts = [];
+    if ($p1 > 0) $parts[] = '0-' . ($p1 - 1);
+    if ($p2 - $p1 > 1) $parts[] = ($p1 + 1) . '-' . ($p2 - 1);
+    if ($p2 < 65535) $parts[] = ($p2 + 1) . '-65535';
+    return implode(',', $parts);
+}
+
+function vpn_script_safe_value(string $value, string $pattern): bool {
+    return preg_match($pattern, $value) === 1;
+}
+
+function vpn_router_script_tail(int $apiPort, string $ownerIp, string $peerPrint, bool $isRos7 = true): string {
     // Ekor bersama script RouterOS 7 WireGuard dan RouterOS 6 OpenVPN.
     // Aturan terminal RouterOS: :local hanya hidup satu baris terminal,
     // jadi script tempel tidak boleh memakai variabel lintas baris.
     // Port Winbox dibaca inline sebagai ekspresi, penggabungan batasan
     // address service ditulis satu baris penuh dalam :do on-error.
-    $fallbackRanges = '0-' . ($apiPort - 1) . ',' . ($apiPort + 1) . '-65535';
+    $fallbackRanges = vpn_fallback_port_ranges($apiPort, 8291);
+    $blackholeAttr = $isRos7 ? 'blackhole=yes' : 'type=blackhole';
     return <<<ROS
 /ip route
 :if ([:len [find dst-address="10.77.0.0/16" comment="Vandiza Mikhmon"]] = 0) do={ add dst-address="10.77.0.0/16" gateway="vandiza-mikhmon" comment="Vandiza Mikhmon" }
 set [find dst-address="10.77.0.0/16" comment="Vandiza Mikhmon"] gateway="vandiza-mikhmon" distance=1 disabled=no
-:if ([:len [find dst-address="10.77.0.0/16" comment="Vandiza Mikhmon Blackhole"]] = 0) do={ add dst-address="10.77.0.0/16" type=blackhole distance=2 comment="Vandiza Mikhmon Blackhole" }
-set [find dst-address="10.77.0.0/16" comment="Vandiza Mikhmon Blackhole"] type=blackhole distance=2 disabled=no
+:if ([:len [find dst-address="10.77.0.0/16" comment="Vandiza Mikhmon Blackhole"]] = 0) do={ add dst-address="10.77.0.0/16" $blackholeAttr distance=2 comment="Vandiza Mikhmon Blackhole" }
+set [find dst-address="10.77.0.0/16" comment="Vandiza Mikhmon Blackhole"] $blackholeAttr distance=2 disabled=no
 # Service api dipastikan hidup pada port tenant yang terdaftar.
 # Winbox hanya diaktifkan, port kustom tenant tidak diubah. Bila
 # service pernah dibatasi address manual, alamat VPN digabung ke
@@ -908,8 +1003,8 @@ set [find dst-address="10.77.0.0/16" comment="Vandiza Mikhmon Blackhole"] type=b
 /ip service
 set [find name="api"] port=$apiPort disabled=no
 set [find name="winbox"] disabled=no
-:do { :local svc [/ip service find name="api"]; :local addr [/ip service get \$svc address]; :if ([:len \$addr] > 0) do={ :foreach need in={"10.77.0.2";"10.77.0.3";"$ownerIp"} do={ :if ([:typeof [:find ("," . \$addr . ",") ("," . \$need . ",")]] = "nil") do={ :set addr (\$addr . "," . \$need) } }; /ip service set \$svc address=\$addr } } on-error={ :put "Vandiza Mikhmon: batasan address service api gagal digabung" }
-:do { :local svc [/ip service find name="winbox"]; :local addr [/ip service get \$svc address]; :if ([:len \$addr] > 0) do={ :foreach need in={"10.77.0.2";"$ownerIp"} do={ :if ([:typeof [:find ("," . \$addr . ",") ("," . \$need . ",")]] = "nil") do={ :set addr (\$addr . "," . \$need) } }; /ip service set \$svc address=\$addr } } on-error={ :put "Vandiza Mikhmon: batasan address service winbox gagal digabung" }
+:do { :local svc [/ip service find name="api"]; :local addr [/ip service get \$svc address]; :if ([:len \$addr] > 0) do={ :foreach need in={"10.77.0.2";"10.77.0.3";"$ownerIp"} do={ :if ([:typeof [:find \$addr (\$need . "/32")]] = "nil" && [:typeof [:find \$addr \$need]] = "nil") do={ :set addr (\$addr , \$need) } }; /ip service set \$svc address=\$addr } } on-error={ :put "Vandiza Mikhmon: batasan address service api gagal digabung" }
+:do { :local svc [/ip service find name="winbox"]; :local addr [/ip service get \$svc address]; :if ([:len \$addr] > 0) do={ :foreach need in={"10.77.0.2";"$ownerIp"} do={ :if ([:typeof [:find \$addr (\$need . "/32")]] = "nil" && [:typeof [:find \$addr \$need]] = "nil") do={ :set addr (\$addr , \$need) } }; /ip service set \$svc address=\$addr } } on-error={ :put "Vandiza Mikhmon: batasan address service winbox gagal digabung" }
 /ip firewall address-list
 :if ([:len [find list="vandiza-mikhmon-api" address="10.77.0.2"]] = 0) do={ add list="vandiza-mikhmon-api" address="10.77.0.2" comment="Vandiza Mikhmon" }
 set [find list="vandiza-mikhmon-api" address="10.77.0.2"] disabled=no
@@ -922,21 +1017,11 @@ set [find list="vandiza-mikhmon-winbox" address="10.77.0.2"] disabled=no
 :if ([:len [find list="vandiza-mikhmon-winbox" address="$ownerIp"]] = 0) do={ add list="vandiza-mikhmon-winbox" address="$ownerIp" comment="Vandiza Mikhmon" }
 set [find list="vandiza-mikhmon-winbox" address="$ownerIp"] disabled=no
 /ip firewall filter
-# Urutan aturan TIDAK boleh menentukan hasil. Bukti router fisik
-# Bagus 2 Januari 2027: dua cara memaksa urutan gagal, hasil
-# urutan sama dengan urutan add, Drop di atas API, paket API
-# dibuang sebelum accept walau handshake sehat.
-# Desain sekarang aman di urutan apa pun:
-# Drop TCP hanya match connection-state new dan invalid pada
-# rentang port di luar port API tenant dan port Winbox router,
-# rentang dihitung satu baris terminal dari port Winbox nyata.
-# Drop non TCP hanya new dan invalid. Established dan related
-# tidak pernah match Drop. API dan Winbox dari sumber di luar
-# address-list dibuang aturan Drop API dan Drop Winbox, sumber
-# terdaftar tidak match aturan itu dan lanjut ke accept.
-# Aturan lama bercomment Vandiza Mikhmon dihapus dulu, hanya
-# aturan kita, firewall lain tidak disentuh, duplikat ikut
-# bersih, jadi tempelan ini juga migrasi aturan lama.
+# Desain aman di urutan apa pun: Drop TCP hanya match connection-state
+# new,invalid pada rentang port di luar port API tenant dan port Winbox
+# router. Bila router memiliki aturan bawaan defconf drop-not-LAN, aturan
+# accept ditempatkan sebelum internal ID defconf tersebut agar tidak
+# terbayangi drop bawaan MikroTik.
 :do { remove [find comment="Vandiza Mikhmon Established"] } on-error={}
 :do { remove [find comment="Vandiza Mikhmon API"] } on-error={}
 :do { remove [find comment="Vandiza Mikhmon Winbox"] } on-error={}
@@ -949,13 +1034,13 @@ set [find list="vandiza-mikhmon-winbox" address="$ownerIp"] disabled=no
 :do { remove [find comment="Vandiza Mikhmon Forward Out"] } on-error={}
 add chain=forward action=drop in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Forward In"
 add chain=forward action=drop out-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Forward Out"
-:do { :local wp [/ip service get [/ip service find name="winbox"] port]; :local p1 \$wp; :local p2 $apiPort; :if (\$wp > $apiPort) do={ :set p1 $apiPort; :set p2 \$wp }; :local ranges ("0-" . (\$p1 - 1) . "," . (\$p1 + 1) . "-" . (\$p2 - 1) . "," . (\$p2 + 1) . "-65535"); :if (\$p1 = 0) do={ :set ranges ("1-" . (\$p2 - 1) . "," . (\$p2 + 1) . "-65535") }; :if ((\$p2 - \$p1) = 1) do={ :set ranges ("0-" . (\$p1 - 1) . "," . (\$p2 + 1) . "-65535") }; :if (\$p2 = 65535) do={ :set ranges ("0-" . (\$p1 - 1) . "," . (\$p1 + 1) . "-65534") }; :if (\$p1 = \$p2) do={ :set ranges ("0-" . (\$p1 - 1) . "," . (\$p1 + 1) . "-65535") }; add chain=input action=drop protocol=tcp connection-state=new,invalid dst-port=\$ranges in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Drop TCP" } on-error={ add chain=input action=drop protocol=tcp connection-state=new,invalid dst-port=$fallbackRanges in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Drop TCP" }
+:do { :local wp [/ip service get [/ip service find name="winbox"] port]; :local p1 \$wp; :local p2 $apiPort; :if (\$wp > $apiPort) do={ :set p1 $apiPort; :set p2 \$wp }; :local ranges ""; :if (\$p1 > 0) do={ :set ranges ("0-" . (\$p1 - 1)) }; :if ((\$p2 - \$p1) > 1) do={ :if ([:len \$ranges] > 0) do={ :set ranges (\$ranges . ",") }; :set ranges (\$ranges . (\$p1 + 1) . "-" . (\$p2 - 1)) }; :if (\$p2 < 65535) do={ :if ([:len \$ranges] > 0) do={ :set ranges (\$ranges . ",") }; :set ranges (\$ranges . (\$p2 + 1) . "-65535") }; :if ([:len \$ranges] > 0) do={ add chain=input action=drop protocol=tcp connection-state=new,invalid dst-port=\$ranges in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Drop TCP" } } on-error={ add chain=input action=drop protocol=tcp connection-state=new,invalid dst-port=$fallbackRanges in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Drop TCP" }
 add chain=input action=drop protocol=!tcp connection-state=new,invalid in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Drop NonTCP"
 add chain=input action=drop protocol=tcp dst-port=$apiPort src-address-list="!vandiza-mikhmon-api" in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Drop API"
 :do { add chain=input action=drop protocol=tcp dst-port=[/ip service get [/ip service find name="winbox"] port] src-address-list="!vandiza-mikhmon-winbox" in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Drop Winbox" } on-error={ add chain=input action=drop protocol=tcp dst-port=8291 src-address-list="!vandiza-mikhmon-winbox" in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Drop Winbox" }
-:do { add chain=input action=accept protocol=tcp dst-port=[/ip service get [/ip service find name="winbox"] port] src-address-list="vandiza-mikhmon-winbox" in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Winbox" } on-error={ add chain=input action=accept protocol=tcp dst-port=8291 src-address-list="vandiza-mikhmon-winbox" in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Winbox" }
-add chain=input action=accept protocol=tcp dst-port=$apiPort src-address-list="vandiza-mikhmon-api" in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon API"
-add chain=input action=accept connection-state=established,related in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Established"
+:do { :local def [/ip firewall filter find chain=input action=drop comment~"defconf: drop all not coming from LAN"]; :if ([:len \$def] > 0) do={ add chain=input action=accept protocol=tcp dst-port=[/ip service get [/ip service find name="winbox"] port] src-address-list="vandiza-mikhmon-winbox" in-interface="vandiza-mikhmon" place-before=(\$def->0) comment="Vandiza Mikhmon Winbox" } else={ add chain=input action=accept protocol=tcp dst-port=[/ip service get [/ip service find name="winbox"] port] src-address-list="vandiza-mikhmon-winbox" in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Winbox" } } on-error={ add chain=input action=accept protocol=tcp dst-port=8291 src-address-list="vandiza-mikhmon-winbox" in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Winbox" }
+:do { :local def [/ip firewall filter find chain=input action=drop comment~"defconf: drop all not coming from LAN"]; :if ([:len \$def] > 0) do={ add chain=input action=accept protocol=tcp dst-port=$apiPort src-address-list="vandiza-mikhmon-api" in-interface="vandiza-mikhmon" place-before=(\$def->0) comment="Vandiza Mikhmon API" } else={ add chain=input action=accept protocol=tcp dst-port=$apiPort src-address-list="vandiza-mikhmon-api" in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon API" } } on-error={ add chain=input action=accept protocol=tcp dst-port=$apiPort src-address-list="vandiza-mikhmon-api" in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon API" }
+:do { :local def [/ip firewall filter find chain=input action=drop comment~"defconf: drop all not coming from LAN"]; :if ([:len \$def] > 0) do={ add chain=input action=accept connection-state=established,related in-interface="vandiza-mikhmon" place-before=(\$def->0) comment="Vandiza Mikhmon Established" } else={ add chain=input action=accept connection-state=established,related in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Established" } } on-error={ add chain=input action=accept connection-state=established,related in-interface="vandiza-mikhmon" comment="Vandiza Mikhmon Established" }
 # Hasil cek langsung sesudah tempel, untuk memastikan service,
 # route balik, handshake, dan counter firewall tanpa perintah lain.
 :put "Vandiza Mikhmon: script selesai, hasil cek di bawah ini"
@@ -978,12 +1063,20 @@ function vpn_router_script(array $account): string {
         || !$peer || $peer['status'] !== 'active') return '';
     $material = vpn_material($peer);
     $cfg = vpn_config();
+    $endpoint = (string)$cfg['endpoint'];
+    if (!vpn_script_safe_value($endpoint, '/^[A-Za-z0-9.\-]{1,253}$/')) return '';
     $apiPort = (int)$allocation['api_port'];
-    $ownerIp = $allocation['owner_ip'];
+    $ownerIp = (string)$allocation['owner_ip'];
+    $routerIp = (string)$allocation['router_ip'];
+    if (!filter_var($ownerIp, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)
+        || !filter_var($routerIp, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) return '';
     if ($peer['protocol'] === 'wireguard') {
         $private = (string)($material['private_key'] ?? '');
         $preshared = (string)($material['preshared_key'] ?? '');
         $hubPublic = (string)($material['hub_public_key'] ?? '');
+        foreach ([$private, $preshared, $hubPublic] as $k) {
+            if ($k === '' || preg_match('/[\r\n"\\\\$\[\]]/', $k)) return '';
+        }
         $head = <<<ROS
 # Vandiza Mikhmon VPN RouterOS 7
 # Jalankan di Terminal Winbox. Aman dijalankan ulang.
@@ -991,18 +1084,20 @@ function vpn_router_script(array $account): string {
 :if ([:len [find name="vandiza-mikhmon"]] = 0) do={ add name="vandiza-mikhmon" private-key="$private" comment="Vandiza Mikhmon" }
 set [find name="vandiza-mikhmon"] private-key="$private" disabled=no comment="Vandiza Mikhmon"
 /ip address
-:if ([:len [find interface="vandiza-mikhmon" address="{$allocation['router_ip']}/32"]] = 0) do={ add address="{$allocation['router_ip']}/32" interface="vandiza-mikhmon" comment="Vandiza Mikhmon" }
-set [find interface="vandiza-mikhmon" address="{$allocation['router_ip']}/32"] disabled=no comment="Vandiza Mikhmon"
+:if ([:len [find interface="vandiza-mikhmon" address="{$routerIp}/32"]] = 0) do={ add address="{$routerIp}/32" interface="vandiza-mikhmon" comment="Vandiza Mikhmon" }
+set [find interface="vandiza-mikhmon" address="{$routerIp}/32"] disabled=no comment="Vandiza Mikhmon"
 /interface wireguard peers
-:if ([:len [find interface="vandiza-mikhmon" comment="Vandiza Mikhmon Hub"]] = 0) do={ add interface="vandiza-mikhmon" public-key="$hubPublic" preshared-key="$preshared" endpoint-address="{$cfg['endpoint']}" endpoint-port={$cfg['wireguard_port']} allowed-address="10.77.0.1/32,10.77.0.2/32,10.77.0.3/32,$ownerIp/32" persistent-keepalive=25s comment="Vandiza Mikhmon Hub" }
-set [find interface="vandiza-mikhmon" comment="Vandiza Mikhmon Hub"] public-key="$hubPublic" preshared-key="$preshared" endpoint-address="{$cfg['endpoint']}" endpoint-port={$cfg['wireguard_port']} allowed-address="10.77.0.1/32,10.77.0.2/32,10.77.0.3/32,$ownerIp/32" persistent-keepalive=25s disabled=no
+:if ([:len [find interface="vandiza-mikhmon" comment="Vandiza Mikhmon Hub"]] = 0) do={ add interface="vandiza-mikhmon" public-key="$hubPublic" preshared-key="$preshared" endpoint-address="{$endpoint}" endpoint-port={$cfg['wireguard_port']} allowed-address="10.77.0.1/32,10.77.0.2/32,10.77.0.3/32,$ownerIp/32" persistent-keepalive=25s comment="Vandiza Mikhmon Hub" }
+set [find interface="vandiza-mikhmon" comment="Vandiza Mikhmon Hub"] public-key="$hubPublic" preshared-key="$preshared" endpoint-address="{$endpoint}" endpoint-port={$cfg['wireguard_port']} allowed-address="10.77.0.1/32,10.77.0.2/32,10.77.0.3/32,$ownerIp/32" persistent-keepalive=25s disabled=no
 ROS;
         return $head . "\n" . vpn_router_script_tail($apiPort, $ownerIp,
-            '/interface wireguard peers print detail where interface="vandiza-mikhmon"');
+            '/interface wireguard peers print detail where interface="vandiza-mikhmon"', true);
     }
 
     $username = (string)($material['username'] ?? '');
     $password = (string)($material['password'] ?? '');
+    if (!vpn_script_safe_value($username, '/^[A-Za-z0-9._\-]{1,80}$/')
+        || !vpn_script_safe_value($password, '/^[A-Za-z0-9._\-]{8,128}$/')) return '';
     $caName = 'vandiza-mikhmon-ca-' . (int)$account['id'] . '-' . (int)$peer['generation'];
     $certName = 'vandiza-mikhmon-client-' . (int)$account['id'] . '-' . (int)$peer['generation'];
     $caPem = trim((string)($material['ca_pem'] ?? ''));
@@ -1018,11 +1113,11 @@ $certPem
 # Berkas kunci: $certName.key
 $keyPem
 /interface ovpn-client
-:if ([:len [find name="vandiza-mikhmon"]] = 0) do={ add name="vandiza-mikhmon" connect-to="{$cfg['endpoint']}" port={$cfg['openvpn_port']} mode=ip protocol=tcp user="$username" password="$password" certificate="$certName" auth=sha1 cipher=aes256 add-default-route=no comment="Vandiza Mikhmon" }
-set [find name="vandiza-mikhmon"] connect-to="{$cfg['endpoint']}" port={$cfg['openvpn_port']} mode=ip protocol=tcp user="$username" password="$password" certificate="$certName" auth=sha1 cipher=aes256 add-default-route=no disabled=no
+:if ([:len [find name="vandiza-mikhmon"]] = 0) do={ add name="vandiza-mikhmon" connect-to="{$endpoint}" port={$cfg['openvpn_port']} mode=ip protocol=tcp user="$username" password="$password" certificate="$certName" verify-server-certificate=yes auth=sha1 cipher=aes256 add-default-route=no comment="Vandiza Mikhmon" }
+set [find name="vandiza-mikhmon"] connect-to="{$endpoint}" port={$cfg['openvpn_port']} mode=ip protocol=tcp user="$username" password="$password" certificate="$certName" verify-server-certificate=yes auth=sha1 cipher=aes256 add-default-route=no disabled=no
 ROS;
     return $head . "\n" . vpn_router_script_tail($apiPort, $ownerIp,
-        '/interface ovpn-client print detail where name="vandiza-mikhmon"');
+        '/interface ovpn-client print detail where name="vandiza-mikhmon"', false);
 }
 
 function vpn_owner_config(array $account): string {
@@ -1038,14 +1133,21 @@ function vpn_owner_config(array $account): string {
         || !vpn_peer((int)$account['id'], 'router')) return '';
     $material = vpn_material($peer);
     $cfg = vpn_config();
+    $endpoint = (string)$cfg['endpoint'];
+    $private = (string)($material['private_key'] ?? '');
+    $hubPublic = (string)($material['hub_public_key'] ?? '');
+    $preshared = (string)($material['preshared_key'] ?? '');
+    if (!vpn_script_safe_value($endpoint, '/^[A-Za-z0-9.\-]{1,253}$/')) return '';
+    foreach ([$private, $hubPublic, $preshared] as $k) {
+        if ($k === '' || preg_match('/[\r\n]/', $k)) return '';
+    }
     return "[Interface]\n"
-        . 'PrivateKey = ' . ($material['private_key'] ?? '') . "\n"
-        . 'Address = ' . $allocation['owner_ip'] . "/32\n"
-        . "DNS = 10.77.0.1\n\n"
+        . 'PrivateKey = ' . $private . "\n"
+        . 'Address = ' . $allocation['owner_ip'] . "/32\n\n"
         . "[Peer]\n"
-        . 'PublicKey = ' . ($material['hub_public_key'] ?? '') . "\n"
-        . 'PresharedKey = ' . ($material['preshared_key'] ?? '') . "\n"
-        . 'Endpoint = ' . $cfg['endpoint'] . ':' . $cfg['wireguard_port'] . "\n"
+        . 'PublicKey = ' . $hubPublic . "\n"
+        . 'PresharedKey = ' . $preshared . "\n"
+        . 'Endpoint = ' . $endpoint . ':' . $cfg['wireguard_port'] . "\n"
         . 'AllowedIPs = ' . $allocation['router_ip'] . "/32\n"
         . "PersistentKeepalive = 25\n";
 }

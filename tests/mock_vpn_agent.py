@@ -30,11 +30,11 @@ class Handler(BaseHTTPRequestHandler):
         signature = self.headers.get('X-Mikhmon-Signature', '')
         expected = hmac.new(
             TOKEN.encode(),
-            (timestamp + '\n' + nonce + '\n').encode() + body,
+            ('POST\n' + self.path + '\n' + timestamp + '\n' + nonce + '\n').encode() + body,
             hashlib.sha256).hexdigest()
         if not TOKEN or not hmac.compare_digest(expected, signature):
             payload = {'ok': False, 'error': 'tanda tangan tidak valid'}
-            return self.reply(payload, 403)
+            return self.reply(payload, 403, nonce)
         data = json.loads(body or b'{}')
         snapshot = data.get('snapshot') or {}
         version = int(snapshot.get('version') or data.get('snapshot_version') or 0)
@@ -65,11 +65,12 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == '/v1/god-rotate':
             payload['god_fingerprint'] = 'mock-god-fingerprint'
             payload['applied_version'] = version
-        self.reply(payload, 200)
+        self.reply(payload, 200, nonce)
 
-    def reply(self, payload, status):
+    def reply(self, payload, status, nonce=''):
         body = json.dumps(payload).encode()
-        signature = hmac.new(TOKEN.encode(), body, hashlib.sha256).hexdigest()
+        mac_input = (nonce + '\n' + str(status) + '\n').encode() + body if nonce else body
+        signature = hmac.new(TOKEN.encode(), mac_input, hashlib.sha256).hexdigest()
         self.send_response(status)
         self.send_header('Content-Type', 'application/json')
         self.send_header('X-Mikhmon-Signature', signature)

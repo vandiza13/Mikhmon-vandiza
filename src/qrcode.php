@@ -213,19 +213,23 @@ function qr_internal_gf_kali(int $a, int $b): int
  */
 function qr_internal_reed_solomon(array $data, int $degree): array
 {
-    [$exp] = qr_internal_galois();
-
-    // Polinom pembangkit, koefisien pangkat tertinggi lebih dulu.
-    $generator = [1];
-    for ($i = 0; $i < $degree; $i++) {
-        $root = $exp[$i];
-        $next = array_fill(0, count($generator) + 1, 0);
-        foreach ($generator as $j => $coef) {
-            $next[$j] ^= $coef;
-            $next[$j + 1] ^= qr_internal_gf_kali($coef, $root);
+    static $genCache = [];
+    if (!isset($genCache[$degree])) {
+        [$exp] = qr_internal_galois();
+        // Polinom pembangkit, koefisien pangkat tertinggi lebih dulu.
+        $generator = [1];
+        for ($i = 0; $i < $degree; $i++) {
+            $root = $exp[$i];
+            $next = array_fill(0, count($generator) + 1, 0);
+            foreach ($generator as $j => $coef) {
+                $next[$j] ^= $coef;
+                $next[$j + 1] ^= qr_internal_gf_kali($coef, $root);
+            }
+            $generator = $next;
         }
-        $generator = $next;
+        $genCache[$degree] = $generator;
     }
+    $generator = $genCache[$degree];
 
     $remainder = array_fill(0, $degree, 0);
     foreach ($data as $byte) {
@@ -280,6 +284,10 @@ function qr_internal_matriks(array $codewords, int $version): array
  */
 function qr_internal_pola_fungsi(int $version): array
 {
+    static $cache = [];
+    if (isset($cache[$version])) {
+        return $cache[$version];
+    }
     $size = 17 + 4 * $version;
     $modules = array_fill(0, $size, array_fill(0, $size, false));
     $isFunction = array_fill(0, $size, array_fill(0, $size, false));
@@ -354,7 +362,8 @@ function qr_internal_pola_fungsi(int $version): array
         }
     }
 
-    return [$modules, $isFunction];
+    $cache[$version] = [$modules, $isFunction];
+    return $cache[$version];
 }
 
 /** Taruh bit data zigzag dari kanan bawah, lewati kolom pewaktu. */

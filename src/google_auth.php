@@ -71,12 +71,15 @@ function google_authorization_url(string $state, string $nonce, string $codeVeri
         'code_challenge' => $challenge,
         'code_challenge_method' => 'S256',
         'access_type' => 'online',
-        // Reauth untuk buat sandi dan reveal secret wajib autentikasi
-        // Google baru, bukan SSO lama. max_age=0 meminta auth_time
-        // segar dan callback memeriksa auth_time itu lagi.
-        'prompt' => $reauth ? 'login' : 'select_account',
+        // Endpoint OAuth2 Google hanya menerima select_account/consent/none
+        // (bukan prompt=login). Reauth meminta select_account + max_age=0 +
+        // claims auth_time, lalu callback memeriksa kesegaran auth_time.
+        'prompt' => 'select_account',
     ];
-    if ($reauth) $params['max_age'] = '0';
+    if ($reauth) {
+        $params['max_age'] = '0';
+        $params['claims'] = json_encode(['id_token' => ['auth_time' => ['essential' => true]]], JSON_UNESCAPED_SLASHES);
+    }
     if ($loginHint !== '') $params['login_hint'] = $loginHint;
     return 'https://accounts.google.com/o/oauth2/v2/auth?' . http_build_query(
         $params, '', '&', PHP_QUERY_RFC3986);
@@ -236,12 +239,17 @@ function google_jwks_valid(array $jwks): bool {
         || count($jwks['keys']) < 1 || count($jwks['keys']) > 20) {
         return false;
     }
+    $validRsa = 0;
     foreach ($jwks['keys'] as $key) {
-        if (!is_array($key) || empty($key['kid']) || empty($key['n']) || empty($key['e'])) {
+        if (!is_array($key) || empty($key['kid']) || empty($key['kty'])) {
             return false;
         }
+        if ($key['kty'] === 'RSA') {
+            if (empty($key['n']) || empty($key['e'])) return false;
+            $validRsa++;
+        }
     }
-    return true;
+    return $validRsa > 0;
 }
 /**
  * Ambil JWKS Google dengan cache sesuai Cache-Control, dibatasi paling
@@ -439,6 +447,14 @@ function google_verify_id_token(string $idToken, string $expectedNonce,
         && !preg_match('/^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/', $hostedDomain)) {
         return null;
     }
+    $authTime = null;
+    if (array_key_exists('auth_time', $claims)) {
+        $rawAuthTime = $claims['auth_time'];
+        if (!is_int($rawAuthTime) || $rawAuthTime <= 0 || $rawAuthTime > $now + 300) {
+            return null;
+        }
+        $authTime = $rawAuthTime;
+    }
     return [
         'sub' => $subject,
         'email' => $email,
@@ -447,6 +463,7 @@ function google_verify_id_token(string $idToken, string $expectedNonce,
         'hd' => $hostedDomain,
         'iat' => $iat,
         'exp' => $exp,
+        'auth_time' => $authTime,
     ];
 }
 
@@ -700,6 +717,16 @@ function google_resolve_identity(array $claims, ?array $linkIntent, string $ip):
             if (($existing['status'] ?? 'active') !== 'active') {
                 $db->exec('ROLLBACK');
                 return $fail('Akun Mikhmon ini sedang tidak aktif. Hubungi bantuan Vandiza pada pukul 08.00 sampai 21.00 WIB.');
+            }
+            if (($existing['role'] ?? '') === 'admin') {
+                // Admin tidak pernah ditautkan otomatis lewat login Google:
+                // rotasi kata sandi/email/reset TOTP mencabut tautan Google
+                // lama dan mewajibkan login kata sandi + TOTP lalu menautkan
+                // ulang secara eksplisit dari Panel Admin.
+                $audit((int)$existing['id'], 'google_taut_ditolak',
+                    'admin_wajib_taut_dari_panel ip ' . $ip);
+                $db->exec('COMMIT');
+                return $fail('Akun admin tidak ditautkan otomatis. Masuk dengan email, kata sandi admin, dan TOTP lalu tautkan Google dari Panel Admin.');
             }
             $st = $db->prepare(
                 "SELECT id FROM oauth_identities WHERE provider='google' AND account_id=?");

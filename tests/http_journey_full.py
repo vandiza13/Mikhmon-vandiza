@@ -86,7 +86,19 @@ def outbox_token(email, kind):
     row = conn.execute('SELECT body FROM email_outbox WHERE recipient=? AND kind=? ORDER BY id DESC LIMIT 1',
                        (email, kind)).fetchone()
     conn.close()
-    match = re.search(r'#token=([a-f0-9]{64})', row[0] if row else '')
+    body = row[0] if row else ''
+    if body.startswith(('gcm2:', 'gcm:')):
+        import subprocess
+        env = dict(os.environ)
+        env.setdefault('MIKHMON_STORAGE', os.path.dirname(os.path.abspath(CENTRAL)))
+        root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        proc = subprocess.run(
+            ['php', '-r', 'require $argv[1] . "/src/bootstrap.php"; echo email_outbox_decrypt_body($argv[2], $argv[3]);',
+             root_dir, body, kind],
+            capture_output=True, text=True, env=env)
+        if proc.returncode == 0:
+            body = proc.stdout
+    match = re.search(r'#token=([a-f0-9]{64})', body)
     return match.group(1) if match else ''
 
 def register(email, plan, business):

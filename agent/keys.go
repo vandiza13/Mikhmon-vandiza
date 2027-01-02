@@ -132,7 +132,7 @@ func (a *Agent) createCAAndServer() error {
 		NotAfter:     now.AddDate(2, 0, 0),
 		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     []string{"mikhmon-vpn-hub", env("VPN_ENDPOINT", "vpn.mikhmon.invalid")},
+		DNSNames:     []string{"mikhmon-vpn-hub", env("VPN_ENDPOINT", "vpn.mikhmon.vandiza.com")},
 		IPAddresses:  []net.IP{net.ParseIP("10.77.0.1")},
 	}
 	serverDER, err := x509.CreateCertificate(rand.Reader, serverTemplate, caCert, &serverKey.PublicKey, caKey)
@@ -196,7 +196,18 @@ func materialPath(peer Peer) string {
 }
 
 func (a *Agent) loadOrCreateMaterial(peer Peer) (Material, error) {
-	path := a.path(materialPath(peer))
+	if peer.Kind != "router" && peer.Kind != "owner" && peer.Kind != "god" {
+		return Material{}, fmt.Errorf("jenis peer tidak dikenal")
+	}
+	if peer.Generation < 1 || (peer.Kind != "god" && peer.AccountID <= 0) {
+		return Material{}, fmt.Errorf("identitas peer tidak valid")
+	}
+	relPath := materialPath(peer)
+	path := a.path(relPath)
+	materialsDir := filepath.Clean(a.path("materials"))
+	if filepath.Dir(filepath.Clean(path)) != materialsDir {
+		return Material{}, fmt.Errorf("jalur material tidak valid")
+	}
 	if data, err := os.ReadFile(path); err == nil {
 		var material Material
 		if err := json.Unmarshal(data, &material); err == nil {
@@ -215,7 +226,18 @@ func (a *Agent) loadOrCreateMaterial(peer Peer) (Material, error) {
 	if err != nil {
 		return material, err
 	}
-	data, err := json.Marshal(material)
+	// Hanya metadata yang dibutuhkan hub (PSK, public key, username, serial,
+	// sidik sertifikat) yang disimpan di disk agent. Private key dan password
+	// klien dikembalikan sekali ke aplikasi lalu tidak disimpan di disk agent.
+	stored := Material{
+		PresharedKey:    material.PresharedKey,
+		PublicKey:       material.PublicKey,
+		HubPublicKey:    material.HubPublicKey,
+		Username:        material.Username,
+		CertFingerprint: material.CertFingerprint,
+		Serial:          material.Serial,
+	}
+	data, err := json.Marshal(stored)
 	if err != nil {
 		return material, err
 	}
@@ -327,12 +349,39 @@ func (a *Agent) saveAuth(username, password string) error {
 	return writeAtomic(a.path("auth.json"), data, 0600)
 }
 
+func (a *Agent) pruneRevokedAuth(snapshot Snapshot) {
+	active := map[string]bool{}
+	for _, peer := range snapshot.Peers {
+		if peer.Protocol == "openvpn" && peer.Username != "" {
+			active[peer.Username] = true
+		}
+	}
+	records := a.loadAuth()
+	changed := false
+	for username := range records {
+		if !active[username] {
+			delete(records, username)
+			changed = true
+		}
+	}
+	if !changed {
+		return
+	}
+	if data, err := json.Marshal(records); err == nil {
+		_ = writeAtomic(a.path("auth.json"), data, 0600)
+	}
+}
+
 func verifyAuth() error {
 	stateDir := env("VPN_AGENT_STATE", "/var/lib/mikhmon-vpn")
 	username := os.Getenv("username")
 	password := os.Getenv("password")
+	commonName := os.Getenv("common_name")
 	if username == "" || password == "" {
 		return fmt.Errorf("kredensial kosong")
+	}
+	if commonName != "" && commonName != username {
+		return fmt.Errorf("common_name sertifikat tidak cocok dengan username")
 	}
 	agent := &Agent{stateDir: stateDir}
 	record, ok := agent.loadAuth()[username]

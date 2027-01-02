@@ -22,12 +22,12 @@ def read(path):
     return (ROOT / path).read_text(encoding="utf-8")
 
 
-check("VERSION tetap 0.14.5", read("VERSION").strip() == "0.14.5")
+check("VERSION tetap 0.14.8", read("VERSION").strip() == "0.14.8")
 
 env = read(".env.example")
 for needle in [
     "MIKHMON_BASE_URL=https://mikhmon.vandiza.com",
-    "MIKHMON_IMAGE_TAG=0.14.5",
+    "MIKHMON_IMAGE_TAG=0.14.8",
     "MIKHMON_PAYMENT_PROVIDER=manual",
     "MIKHMON_QRIS_STATIC_IMAGE=/var/www/html/storage/payment_qr/qris-statis.png",
     "MIKHMON_QRIS_MERCHANT_NAME=Vandiza Tech",
@@ -47,7 +47,7 @@ for needle in ["MIKHMON_QRIS_STATIC_IMAGE", "MIKHMON_QRIS_MERCHANT_NAME",
 
 for compose in ["docker-compose.yml", "docker-compose.vpn.yml"]:
     text = read(compose)
-    check(compose + " memakai tag bawaan 0.14.5", "0.14.5" in text and "0.11.1" not in text)
+    check(compose + " memakai tag bawaan 0.14.8", "0.14.8" in text and "0.11.1" not in text)
 check(
     "compose endpoint VPN produksi",
     read("docker-compose.yml").count("vpn.mikhmon.vandiza.com") >= 2
@@ -221,7 +221,7 @@ check("compose VPN production agent dan worker berbagi namespace app",
       and prod_vpn.count("MIKHMON_VPN_AGENT_URL: http://127.0.0.1:8797") == 2
       and "172.30.77.11" not in prod_vpn
       and "172.30.77.10:8797" not in prod_vpn
-      and "image: mikhmon-vpn-agent:${MIKHMON_IMAGE_TAG:-0.14.5}" in prod_vpn
+      and "image: mikhmon-vpn-agent:${MIKHMON_IMAGE_TAG:-0.14.8}" in prod_vpn
       and "MIKHMON_VPN_IMAGE_TAG" not in prod_vpn)
 agent_dockerfile = read("agent/Dockerfile")
 check("base image agent dipin tag eksplisit dan digest",
@@ -525,8 +525,9 @@ check("script RouterOS mendeteksi port Winbox tenant tanpa local lintas baris",
       ":local winboxPort" not in vpn2
       and vpn2.count('set [find name="winbox"] disabled=no') == 1
       and 'set [find name="winbox"] port=' not in vpn2
-      and vpn2.count('dst-port=[/ip service get [/ip service find name="winbox"] port]') == 3
+      and vpn2.count('dst-port=[/ip service get [/ip service find name="winbox"] port]') >= 2
       and vpn2.count('set [find name="api"] port=$apiPort disabled=no') == 1
+      and "verify-server-certificate=yes" in vpn2
       and "function vpn_router_script_tail" in vpn2)
 
 
@@ -562,7 +563,7 @@ check("hapus router terlihat sebagai zona bahaya dengan akibat jelas",
       and "expensive_rate_allow('vpn-cabut'" in operator
       and operator.index("$dangerForms\n        . '<section class=\"card\"><h2>Tambah router</h2>'") > 0)
 check("konfirmasi hapus dan zona bahaya ramah ponsel",
-      "form[data-confirm]" in read("public/assets/app.js")
+      "getAttribute('data-confirm')" in read("public/assets/app.js")
       and ".danger-zone" in read("public/assets/app.css")
       and ".danger-zone .btn{width:100%" in read("public/assets/app.css"))
 

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -23,6 +24,31 @@ const (
 	wgInterface   = "wg-mikhmon"
 	ovpnInterface = "tun-mikhmon"
 )
+
+func validWireGuardPublicKey(key string) bool {
+	if len(key) != 44 {
+		return false
+	}
+	raw, err := base64.StdEncoding.DecodeString(key)
+	if err != nil || len(raw) != 32 {
+		return false
+	}
+	if base64.StdEncoding.EncodeToString(raw) != key {
+		return false
+	}
+	allZero := true
+	for _, b := range raw {
+		if b != 0 {
+			allZero = false
+			break
+		}
+	}
+	return !allZero
+}
+
+func validOpenVPNUsername(username string) bool {
+	return safeUsernamePattern.MatchString(username) && filepath.Base(username) == username
+}
 
 func validateSnapshot(snapshot Snapshot) error {
 	if snapshot.Network != "10.77.0.0/16" || snapshot.HubIP != "10.77.0.1" || snapshot.GodIP != "10.77.0.2" || snapshot.AppIP != "10.77.0.3" {
@@ -70,11 +96,11 @@ func validateSnapshot(snapshot Snapshot) error {
 				return fmt.Errorf("jenis peer tidak dikenal")
 			}
 		}
-		if peer.Enabled && peer.Protocol == "wireguard" && len(peer.PublicKey) != 44 {
+		if peer.Protocol == "wireguard" && !validWireGuardPublicKey(peer.PublicKey) {
 			return fmt.Errorf("kunci publik WireGuard tidak valid")
 		}
-		if peer.Enabled && peer.Protocol == "openvpn" && peer.Username == "" {
-			return fmt.Errorf("username OpenVPN kosong")
+		if peer.Protocol == "openvpn" && !validOpenVPNUsername(peer.Username) {
+			return fmt.Errorf("username OpenVPN tidak valid")
 		}
 		if peer.Protocol != "wireguard" && peer.Protocol != "openvpn" {
 			return fmt.Errorf("protokol peer tidak dikenal")
@@ -89,9 +115,13 @@ func (a *Agent) applySnapshot(snapshot Snapshot, recordPrevious bool) error {
 		return err
 	}
 	previous, previousErr := a.loadSnapshot("desired.json")
-	if err := a.applySnapshotInternal(snapshot); err != nil {
+	var prevPtr *Snapshot
+	if previousErr == nil {
+		prevPtr = &previous
+	}
+	if err := a.applySnapshotInternal(snapshot, prevPtr); err != nil {
 		if previousErr == nil {
-			_ = a.applySnapshotInternal(previous)
+			_ = a.applySnapshotInternal(previous, &snapshot)
 		}
 		return err
 	}
@@ -101,8 +131,8 @@ func (a *Agent) applySnapshot(snapshot Snapshot, recordPrevious bool) error {
 	return a.saveSnapshot("desired.json", snapshot)
 }
 
-func (a *Agent) applySnapshotInternal(snapshot Snapshot) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+func (a *Agent) applySnapshotInternal(snapshot Snapshot, previous *Snapshot) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	// Catat keinginan sejak awal. Bila langkah sebelum OpenVPN gagal,
 	// healthcheck tetap melaporkan tidak sehat sampai OpenVPN benar
@@ -123,7 +153,7 @@ func (a *Agent) applySnapshotInternal(snapshot Snapshot) error {
 	// hanya mendapat izin ke alamatnya sendiri sebelum peer-nya ada.
 	// Bila langkah sesudahnya gagal, applySnapshot mengembalikan
 	// snapshot sebelumnya termasuk firewall-nya.
-	if err := a.applyFirewall(ctx, snapshot); err != nil {
+	if err := a.applyFirewall(ctx, snapshot, previous); err != nil {
 		return err
 	}
 	if err := a.applyWireGuard(ctx, snapshot); err != nil {
@@ -135,6 +165,7 @@ func (a *Agent) applySnapshotInternal(snapshot Snapshot) error {
 	if err := a.applyRoutes(ctx, snapshot); err != nil {
 		return err
 	}
+	a.pruneRevokedAuth(snapshot)
 	a.killDisabledOpenVPNClients(snapshot)
 	return nil
 }
@@ -147,12 +178,13 @@ func commandOK(ctx context.Context, name string, args ...string) bool {
 func (a *Agent) ensureBaseNetwork(ctx context.Context, snapshot Snapshot) error {
 	_, _ = run(ctx, "sysctl", "-w", "net.ipv4.ip_forward=1")
 	_, _ = run(ctx, "sysctl", "-w", "net.ipv4.conf.all.rp_filter=1")
+	if fwd, err := os.ReadFile("/proc/sys/net/ipv4/ip_forward"); err == nil && strings.TrimSpace(string(fwd)) != "1" {
+		return fmt.Errorf("net.ipv4.ip_forward tidak aktif (harus 1 pada container pemilik namespace)")
+	}
 	for _, address := range []string{snapshot.HubIP + "/32", snapshot.AppIP + "/32"} {
-		if !commandOK(ctx, "ip", "addr", "show", "dev", "lo", "to", address) {
-			// ip addr show mengembalikan sukses walau kosong, jadi add yang
-			// gagal karena sudah ada sengaja diabaikan di bawah.
+		if _, err := run(ctx, "ip", "addr", "replace", address, "dev", "lo"); err != nil {
+			return err
 		}
-		_, _ = run(ctx, "ip", "addr", "add", address, "dev", "lo")
 	}
 	a.wgMu.Lock()
 	wgStale := a.wgUserspace && (a.wg == nil || !a.wg.running())
@@ -386,8 +418,15 @@ func (a *Agent) applyOpenVPNOnce(ctx context.Context, snapshot Snapshot) error {
 		}
 	}
 	for username, peer := range enabled {
+		if !validOpenVPNUsername(username) {
+			return fmt.Errorf("username OpenVPN tidak valid")
+		}
+		target := filepath.Join(ccdDir, username)
+		if filepath.Dir(target) != filepath.Clean(ccdDir) {
+			return fmt.Errorf("jalur CCD OpenVPN tidak valid")
+		}
 		content := fmt.Sprintf("ifconfig-push %s 255.255.0.0\niroute %s 255.255.255.255\n", peer.Address, peer.Address)
-		if err := writeAtomic(filepath.Join(ccdDir, username), []byte(content), 0600); err != nil {
+		if err := writeAtomic(target, []byte(content), 0600); err != nil {
 			return err
 		}
 	}
@@ -737,13 +776,9 @@ func (a *Agent) wireGuardRetryLoop() {
 			a.wgMu.Unlock()
 			return
 		}
-		before := current
-		err := a.applySnapshotInternal(*snapshot)
-		a.wgMu.Lock()
-		after := a.wg
-		a.wgMu.Unlock()
+		err := a.applySnapshotInternal(*snapshot, nil)
 		a.mu.Unlock()
-		if err == nil || (after != before && after != nil && after.running()) {
+		if err == nil {
 			a.wgMu.Lock()
 			if a.wgRetryPending {
 				a.wgRetryPending = false
@@ -850,6 +885,7 @@ func (a *Agent) applyRoutes(ctx context.Context, snapshot Snapshot) error {
 			frozen[allocation.AccountID] = true
 		}
 	}
+	desired := map[string]bool{}
 	for _, peer := range snapshot.Peers {
 		if !peer.Enabled && !frozen[peer.AccountID] {
 			_, _ = run(ctx, "ip", "route", "del", peer.Address+"/32")
@@ -866,8 +902,86 @@ func (a *Agent) applyRoutes(ctx context.Context, snapshot Snapshot) error {
 		if _, err := run(ctx, "ip", "route", "replace", peer.Address+"/32", "dev", iface, "src", source); err != nil {
 			return err
 		}
+		desired[peer.Address] = true
+	}
+	for _, iface := range []string{wgInterface, ovpnInterface} {
+		out, err := run(ctx, "ip", "route", "show", "dev", iface)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) == 0 {
+				continue
+			}
+			dest := strings.TrimSuffix(fields[0], "/32")
+			if strings.HasPrefix(dest, "10.77.") && dest != snapshot.HubIP && dest != snapshot.AppIP && !desired[dest] && validIP(dest) {
+				_, _ = run(ctx, "ip", "route", "del", dest+"/32", "dev", iface)
+			}
+		}
 	}
 	return nil
+}
+
+func formatNFTPortExpr(apiPort, winboxPort int) string {
+	if apiPort == winboxPort {
+		return fmt.Sprintf("tcp dport %d", apiPort)
+	}
+	return fmt.Sprintf("tcp dport { %d, %d }", apiPort, winboxPort)
+}
+
+func validCIDROrEmpty(cidr string) bool {
+	if cidr == "" {
+		return true
+	}
+	_, _, err := net.ParseCIDR(cidr)
+	return err == nil
+}
+
+func validPortString(port string) bool {
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
+}
+
+func (a *Agent) baselineFirewallConfig() string {
+	var b strings.Builder
+	b.WriteString("add table inet mikhmon_vpn\n")
+	b.WriteString("flush table inet mikhmon_vpn\n")
+	b.WriteString("table inet mikhmon_vpn {\n")
+	b.WriteString("  chain input {\n")
+	b.WriteString("    type filter hook input priority 0; policy drop;\n")
+	b.WriteString("    iif \"lo\" accept\n")
+	b.WriteString("    ct state established,related accept\n")
+	agentPort := "8797"
+	if _, port, err := net.SplitHostPort(env("VPN_AGENT_LISTEN", "127.0.0.1:8797")); err == nil && validPortString(port) {
+		agentPort = port
+	}
+	if a.allowCIDR != "" && validCIDROrEmpty(a.allowCIDR) {
+		b.WriteString(fmt.Sprintf("    ip saddr %s tcp dport %s accept\n", a.allowCIDR, agentPort))
+	}
+	appPort := env("VPN_APP_PORT", "8080")
+	appAllow := env("VPN_APP_ALLOW_CIDR", "127.0.0.1/32")
+	if appAllow != "" && validCIDROrEmpty(appAllow) && validPortString(appPort) {
+		b.WriteString(fmt.Sprintf("    ip saddr %s tcp dport %s accept\n", appAllow, appPort))
+	}
+	b.WriteString("  }\n")
+	b.WriteString("  chain forward {\n")
+	b.WriteString("    type filter hook forward priority 0; policy drop;\n")
+	b.WriteString("  }\n")
+	b.WriteString("}\n")
+	return b.String()
+}
+
+func (a *Agent) applyBaselineFirewall(ctx context.Context) error {
+	path := a.path("nftables-baseline.conf")
+	if err := writeAtomic(path, []byte(a.baselineFirewallConfig()), 0600); err != nil {
+		return err
+	}
+	if _, err := run(ctx, "nft", "-c", "-f", path); err != nil {
+		return err
+	}
+	_, err := run(ctx, "nft", "-f", path)
+	return err
 }
 
 func (a *Agent) firewallConfig(snapshot Snapshot) string {
@@ -887,15 +1001,15 @@ func (a *Agent) firewallConfig(snapshot Snapshot) string {
 	b.WriteString(fmt.Sprintf("    udp dport %d accept\n", snapshot.WireGuardPort))
 	b.WriteString(fmt.Sprintf("    tcp dport %d accept\n", snapshot.OpenVPNPort))
 	agentPort := "8797"
-	if _, port, err := net.SplitHostPort(env("VPN_AGENT_LISTEN", "127.0.0.1:8797")); err == nil {
+	if _, port, err := net.SplitHostPort(env("VPN_AGENT_LISTEN", "127.0.0.1:8797")); err == nil && validPortString(port) {
 		agentPort = port
 	}
-	if a.allowCIDR != "" {
+	if a.allowCIDR != "" && validCIDROrEmpty(a.allowCIDR) {
 		b.WriteString(fmt.Sprintf("    ip saddr %s tcp dport %s accept\n", a.allowCIDR, agentPort))
 	}
 	appPort := env("VPN_APP_PORT", "8080")
 	appAllow := env("VPN_APP_ALLOW_CIDR", "127.0.0.1/32")
-	if appAllow != "" && appPort != "" {
+	if appAllow != "" && validCIDROrEmpty(appAllow) && validPortString(appPort) {
 		b.WriteString(fmt.Sprintf("    ip saddr %s tcp dport %s accept\n", appAllow, appPort))
 	}
 	b.WriteString("  }\n")
@@ -921,10 +1035,11 @@ func (a *Agent) firewallConfig(snapshot Snapshot) string {
 			continue
 		}
 		// App dan god boleh ke API. God juga Winbox.
+		ports := formatNFTPortExpr(allocation.APIPort, allocation.WinboxPort)
 		b.WriteString(fmt.Sprintf("    ip saddr %s ip daddr %s tcp dport %d accept\n", snapshot.AppIP, allocation.RouterIP, allocation.APIPort))
-		b.WriteString(fmt.Sprintf("    ip saddr %s ip daddr %s tcp dport { %d, %d } accept\n", snapshot.GodIP, allocation.RouterIP, allocation.APIPort, allocation.WinboxPort))
+		b.WriteString(fmt.Sprintf("    ip saddr %s ip daddr %s %s accept\n", snapshot.GodIP, allocation.RouterIP, ports))
 		if allocation.Plan == "plus" && enabled[fmt.Sprintf("%d:owner", allocation.AccountID)] {
-			b.WriteString(fmt.Sprintf("    ip saddr %s ip daddr %s tcp dport { %d, %d } accept\n", allocation.OwnerIP, allocation.RouterIP, allocation.APIPort, allocation.WinboxPort))
+			b.WriteString(fmt.Sprintf("    ip saddr %s ip daddr %s %s accept\n", allocation.OwnerIP, allocation.RouterIP, ports))
 		}
 	}
 	b.WriteString("  }\n")
@@ -937,7 +1052,7 @@ func (a *Agent) firewallConfig(snapshot Snapshot) string {
 	}
 	b.WriteString("    ct state established,related accept\n")
 	for _, allocation := range snapshot.Allocations {
-		if !allocation.Active {
+		if !allocation.Active || !enabled[fmt.Sprintf("%d:router", allocation.AccountID)] {
 			continue
 		}
 		// Aplikasi berbagi namespace hub. Tanpa aturan output, policy
@@ -951,7 +1066,7 @@ func (a *Agent) firewallConfig(snapshot Snapshot) string {
 	return b.String()
 }
 
-func (a *Agent) applyFirewall(ctx context.Context, snapshot Snapshot) error {
+func (a *Agent) applyFirewall(ctx context.Context, snapshot Snapshot, previous *Snapshot) error {
 	path := a.path("nftables.conf")
 	if err := writeAtomic(path, []byte(a.firewallConfig(snapshot)), 0600); err != nil {
 		return err
@@ -965,11 +1080,37 @@ func (a *Agent) applyFirewall(ctx context.Context, snapshot Snapshot) error {
 	if _, err := run(ctx, "nft", "-f", path); err != nil {
 		return err
 	}
+	flushIPs := map[string]bool{}
+	currentEnabled := map[string]bool{}
 	for _, peer := range snapshot.Peers {
-		if !peer.Enabled {
-			_, _ = run(ctx, "conntrack", "-D", "-s", peer.Address)
-			_, _ = run(ctx, "conntrack", "-D", "-d", peer.Address)
+		if peer.Enabled {
+			currentEnabled[peer.Address] = true
+		} else {
+			flushIPs[peer.Address] = true
 		}
+	}
+	if previous != nil {
+		for _, prevPeer := range previous.Peers {
+			if !currentEnabled[prevPeer.Address] {
+				flushIPs[prevPeer.Address] = true
+			}
+		}
+		currentPorts := map[int]int{}
+		for _, al := range snapshot.Allocations {
+			currentPorts[al.AccountID] = al.APIPort
+		}
+		for _, prevAl := range previous.Allocations {
+			if curPort, ok := currentPorts[prevAl.AccountID]; !ok || curPort != prevAl.APIPort {
+				flushIPs[prevAl.RouterIP] = true
+			}
+		}
+	}
+	for ip := range flushIPs {
+		if !validIP(ip) {
+			continue
+		}
+		_, _ = run(ctx, "conntrack", "-D", "-s", ip)
+		_, _ = run(ctx, "conntrack", "-D", "-d", ip)
 	}
 	return nil
 }
@@ -981,24 +1122,29 @@ func (a *Agent) killDisabledOpenVPNClients(snapshot Snapshot) {
 			enabled[peer.Username] = true
 		}
 	}
-	materialDir := a.path("materials")
-	entries, _ := os.ReadDir(materialDir)
-	for _, entry := range entries {
-		data, err := os.ReadFile(filepath.Join(materialDir, entry.Name()))
-		if err != nil {
-			continue
+	activeClients := a.openVPNClients()
+	toKill := []string{}
+	for username := range activeClients {
+		if !enabled[username] && validOpenVPNUsername(username) {
+			toKill = append(toKill, username)
 		}
-		var material Material
-		if json.Unmarshal(data, &material) != nil || material.Username == "" || enabled[material.Username] {
-			continue
-		}
-		conn, err := net.DialTimeout("unix", a.path("openvpn-management.sock"), time.Second)
-		if err != nil {
-			continue
-		}
-		_, _ = conn.Write([]byte("kill " + material.Username + "\n"))
-		_ = conn.Close()
 	}
+	if len(toKill) == 0 {
+		return
+	}
+	conn, err := net.DialTimeout("unix", a.path("openvpn-management.sock"), 2*time.Second)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 1024)
+	_, _ = conn.Read(buf)
+	for _, username := range toKill {
+		_, _ = conn.Write([]byte("kill " + username + "\n"))
+		_, _ = conn.Read(buf)
+	}
+	_, _ = conn.Write([]byte("quit\n"))
 }
 
 func (a *Agent) peerStatuses(snapshot Snapshot) []map[string]any {

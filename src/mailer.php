@@ -126,39 +126,87 @@ function process_email_outbox(int $limit = 20): array {
     // Tautan token yang sudah kedaluwarsa tidak dikirim dan isinya
     // dihapus dari outbox sebelum antrean diproses.
     $scrubbed = purge_sensitive_email_outbox();
-    $st = $db->prepare("SELECT * FROM email_outbox WHERE status IN ('pending','failed') AND available_at<=? ORDER BY id LIMIT ?");
+    // Pulihkan baris sending yang macet > 5 menit akibat proses sebelumnya mati.
+    $db->prepare("UPDATE email_outbox SET status='failed', available_at=?
+        WHERE status='sending' AND available_at<=?")
+        ->execute([time(), time() - 300]);
+    $st = $db->prepare("SELECT id FROM email_outbox WHERE status IN ('pending','failed') AND available_at<=? ORDER BY id LIMIT ?");
     $st->bindValue(1, time(), PDO::PARAM_INT);
     $st->bindValue(2, $limit, PDO::PARAM_INT);
     $st->execute();
+    $candidateIds = array_map(static fn(array $r): int => (int)$r['id'], $st->fetchAll());
+    $st->closeCursor();
     $sent = 0; $failed = 0;
-    foreach ($st->fetchAll() as $row) {
-        $sensitive = in_array((string)($row['kind'] ?? 'general'), sensitive_email_kinds(), true);
+    foreach ($candidateIds as $rowId) {
+        // Klaim baris atomik sebelum memanggil SMTP agar worker lain tidak
+        // mengirim ganda dan scrub konkuren tidak tertimpa balik.
+        $db->exec('BEGIN IMMEDIATE');
+        try {
+            $claim = $db->prepare("UPDATE email_outbox SET status='sending', available_at=?
+                WHERE id=? AND status IN ('pending','failed') AND available_at<=?");
+            $claim->execute([time(), $rowId, time()]);
+            if ($claim->rowCount() !== 1) {
+                $db->exec('ROLLBACK');
+                continue;
+            }
+            $stRow = $db->prepare("SELECT * FROM email_outbox WHERE id=?");
+            $stRow->execute([$rowId]);
+            $row = $stRow->fetch();
+            $stRow->closeCursor();
+            $db->exec('COMMIT');
+        } catch (Throwable $ex) {
+            try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
+            throw $ex;
+        }
+        if (!$row) continue;
+        $kind = (string)($row['kind'] ?? 'general');
+        $sensitive = in_array($kind, sensitive_email_kinds(), true);
         if ($sensitive && !empty($row['sensitive_expires_at'])
             && (int)$row['sensitive_expires_at'] <= time()) {
-            $db->prepare("UPDATE email_outbox SET status='dead', body=?, last_error=NULL WHERE id=?")
-                ->execute([email_outbox_scrubbed_body(), (int)$row['id']]);
+            $db->prepare("UPDATE email_outbox SET status='dead', body=?, last_error=NULL WHERE id=? AND status='sending'")
+                ->execute([email_outbox_scrubbed_body(), $rowId]);
             $scrubbed++;
             continue;
         }
-        $r = smtp_send((string)$row['recipient'], (string)$row['subject'], (string)$row['body']);
+        $plainBody = email_outbox_decrypt_body((string)$row['body'], $kind);
+        if ($sensitive && ($plainBody === '' || $plainBody === email_outbox_scrubbed_body())) {
+            $db->prepare("UPDATE email_outbox SET status='dead', body=?, last_error=NULL WHERE id=? AND status='sending'")
+                ->execute([email_outbox_scrubbed_body(), $rowId]);
+            $scrubbed++;
+            continue;
+        }
+        $r = smtp_send((string)$row['recipient'], (string)$row['subject'], $plainBody);
         if ($r['ok']) {
             // Isi email bertoken dihapus begitu terkirim. Outbox hanya
             // menyimpan metadata bahwa email pernah terkirim.
-            $db->prepare("UPDATE email_outbox SET status='sent', attempts=attempts+1, last_error=NULL, sent_at=?, body=? WHERE id=?")
-                ->execute([date('c'), $sensitive ? email_outbox_scrubbed_body() : (string)$row['body'], (int)$row['id']]);
+            if ($sensitive) {
+                $db->prepare("UPDATE email_outbox SET status='sent', attempts=attempts+1, last_error=NULL, sent_at=?, body=?
+                    WHERE id=? AND status='sending'")
+                    ->execute([date('c'), email_outbox_scrubbed_body(), $rowId]);
+            } else {
+                $db->prepare("UPDATE email_outbox SET status='sent', attempts=attempts+1, last_error=NULL, sent_at=?
+                    WHERE id=? AND status='sending'")
+                    ->execute([date('c'), $rowId]);
+            }
             $sent++;
         } else {
             $attempts = (int)$row['attempts'] + 1;
             $delay = min(3600, 60 * (2 ** min(6, $attempts)));
             $dead = $attempts >= 8;
-            // Pesan galat SMTP bersifat umum dan tidak memuat isi email
-            // atau token. Isi hanya dipertahankan selagi masih akan
-            // dicoba kirim ulang dan tokennya belum kedaluwarsa.
-            $db->prepare("UPDATE email_outbox SET status=?, attempts=?, last_error=?, available_at=?, body=? WHERE id=?")
-                ->execute([$dead ? 'dead' : 'failed', $attempts,
-                    mb_substr((string)$r['message'], 0, 200), time() + $delay,
-                    $dead && $sensitive ? email_outbox_scrubbed_body() : (string)$row['body'],
-                    (int)$row['id']]);
+            // Jangan pernah menimpa kolom body kecuali saat scrubbing (dead),
+            // dan kondisikan pada status='sending' agar scrub konkuren tidak
+            // bisa dibatalkan.
+            if ($dead && $sensitive) {
+                $db->prepare("UPDATE email_outbox SET status='dead', attempts=?, last_error=?, available_at=?, body=?
+                    WHERE id=? AND status='sending'")
+                    ->execute([$attempts, mb_substr((string)$r['message'], 0, 200),
+                        time() + $delay, email_outbox_scrubbed_body(), $rowId]);
+            } else {
+                $db->prepare("UPDATE email_outbox SET status=?, attempts=?, last_error=?, available_at=?
+                    WHERE id=? AND status='sending'")
+                    ->execute([$dead ? 'dead' : 'failed', $attempts,
+                        mb_substr((string)$r['message'], 0, 200), time() + $delay, $rowId]);
+            }
             $failed++;
         }
     }

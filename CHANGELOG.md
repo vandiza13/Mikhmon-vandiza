@@ -2,6 +2,43 @@
 
 ## Belum rilis
 
+- Perbaikan keamanan & stabilitas audit menyeluruh v0.14.8 (Fase 0–2):
+  - Go VPN Agent: validasi ketat `peer.Kind`/`peer.Username` (cegah path
+    traversal & injeksi socket OpenVPN), validasi kunci publik WireGuard
+    kanonis 32-byte non-zero untuk peer aktif dan beku, deduplikasi port
+    nftables saat `api_port == winbox_port`, penegakan `VPN_AGENT_ALLOW_CIDR`
+    di HTTP middleware, firewall dasar fail-closed saat boot, pengikatan
+    method+path & response nonce pada HMAC, rekonsiliasi route & `conntrack`
+    untuk peer dicabut, serta tidak menyimpan private key/password klien
+    pada disk agent.
+  - Docker VPN: pemindahan `sysctls` ke pemilik namespace `mikhmon` pada
+    `docker-compose.production-vpn.yml`, default `VPN_APP_ALLOW_CIDR`
+    staging `172.30.77.1/32`, `VPN_ENDPOINT` ke `vpn-agent`, dan
+    `cap_drop: ALL` + `read_only: true` pada `vpn-agent`.
+  - Autentikasi, Google OAuth & Kriptografi: blokir reset sandi publik
+    untuk admin, blokir auto-link Google pada admin, hapus `oauth_identities`
+    saat reset TOTP darurat, naikkan `session_version` saat re-aktivasi
+    TOTP pasca recovery, ekstraksi `auth_time` & perbaikan `prompt=select_account`
+    pada Google OAuth, `password_verify()` tak bersyarat & rate-limit atomik
+    login, `session.use_strict_mode=1`, `client_ip()` kanan-ke-kiri dengan
+    kanonisasi IPv6, HKDF+AAD `gcm2:` tanpa fallback CBC tak terautentikasi,
+    dan enkripsi body token sensitif di `email_outbox` dengan klaim atomik.
+  - Pembayaran & Langganan: tabel `subscription_segments` untuk mencegah
+    celah tukar paket berulang, promosi paket otomatis di worker (WIB),
+    pengiriman `expected_proof_hash`/`expected_payer_name` dari form `/admin`,
+    hardening webhook Tripay/Duitku, validasi `checkout_url`, `CSP sandbox`
+    + `attachment` untuk PDF bukti, dan mempertahankan `manual_review` saat
+    pelanggan mengunggah ulang bukti.
+  - RouterOS, Sync, Operator, QR & Ops: perbaikan `!trap` diikuti `!done`
+    pada `RouterOsClient::talk()`, perbaikan `ranges`/blackhole/defconf
+    script VPN + `verify-server-certificate=yes` ROS 6, reset attempts saat
+    batch voucher maju, `flock` & isolasi error worker, migrasi 5 konfirmasi
+    inline operator ke `data-confirm`, paginasi cetak voucher & cache QR,
+    validasi kunci sebelum `eval` di `compose_profile.sh`, perbaikan
+    `backup_offsite.sh`/`backup_host.sh`/`restore.php`/`deploy.sh`/`smoke.sh`
+    /`alert_notify.sh`/systemd, serta perluasan CI (`go test`, `qrcode_test`,
+    `routeros_mock`, `backup_ops_test`).
+
 - Perbaikan firewall script RouterOS VPN v0.14.7, menggantikan
   pendekatan urutan v0.14.6. Bukti router fisik Bagus 2 Januari
   2027 pukul 15.17 WIB: place-before=0 bertumpuk juga tidak

@@ -249,56 +249,70 @@ function central_db(): PDO {
         kind TEXT NOT NULL, days INTEGER, until_date TEXT, note TEXT,
         actor_id INTEGER, at TEXT NOT NULL)");
     $pdo->exec("CREATE INDEX IF NOT EXISTS idx_subscription_events_account ON subscription_events(account_id, id)");
+    $pdo->exec("CREATE TABLE IF NOT EXISTS subscription_segments(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL,
+        plan TEXT NOT NULL, starts_at TEXT NOT NULL, ends_at TEXT NOT NULL,
+        order_id INTEGER, created_at TEXT NOT NULL)");
+    $pdo->exec("CREATE INDEX IF NOT EXISTS idx_sub_segments_account ON subscription_segments(account_id, starts_at, id)");
     $pdo->exec("CREATE TABLE IF NOT EXISTS schema_migrations(
         version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)");
     $pdo->prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(?,?)")
         ->execute(['2026.12.21.1', date('c')]);
-    $migration = $pdo->prepare("SELECT version FROM schema_migrations WHERE version=?");
-    $migration->execute(['2026.12.27.1']);
-    $migrationRow = $migration->fetch();
-    $migration->closeCursor();
-    if (!$migrationRow) {
+    $hasMigration = static function (PDO $db, string $ver): bool {
+        $st = $db->prepare("SELECT 1 FROM schema_migrations WHERE version=?");
+        $st->execute([$ver]);
+        $exists = (bool)$st->fetchColumn();
+        $st->closeCursor();
+        return $exists;
+    };
+    if (!$hasMigration($pdo, '2026.12.27.1')) {
         // Pindah dari QR dinamis manual per order ke QRIS statis kode unik.
         // Order manual lama yang masih terbuka tidak punya kode unik, jadi
         // ditutup dan pelanggan membuat order baru. Bukti lama yang berkasnya
         // masih ada didaftarkan hashnya agar tidak bisa dipakai ulang.
         $now = date('c');
-        $pdo->prepare("UPDATE payment_orders SET base_amount=amount WHERE base_amount IS NULL")
-            ->execute();
-        $pdo->prepare("UPDATE payment_orders SET closed_at=updated_at
-            WHERE closed_at IS NULL AND status IN ('paid','rejected','expired')")
-            ->execute();
-        $pdo->prepare("UPDATE payment_orders SET status='expired', closed_at=?, updated_at=?,
-                review_note='Order lama sebelum QRIS statis kode unik. Buat order baru.'
-            WHERE provider IN ('manual','manual_qris_shopeepay') AND unique_code IS NULL
-            AND status IN ('pending','awaiting_verification','manual_review')")
-            ->execute([$now, $now]);
-        $legacyProofs = $pdo->query("SELECT id, account_id, proof_file FROM payment_orders
-            WHERE proof_file IS NOT NULL AND proof_file<>'' AND (proof_hash IS NULL OR proof_hash='')")->fetchAll();
-        foreach ($legacyProofs as $legacy) {
-            $proofPath = storage_dir() . '/payment_proofs/' . basename((string)$legacy['proof_file']);
-            if (!is_file($proofPath)) continue;
-            $hash = hash_file('sha256', $proofPath);
-            if ($hash === false) continue;
-            $pdo->prepare("INSERT OR IGNORE INTO payment_proof_hashes(proof_hash,order_id,account_id,created_at) VALUES(?,?,?,?)")
-                ->execute([$hash, (int)$legacy['id'], (int)$legacy['account_id'], $now]);
-            $registered = $pdo->prepare("SELECT order_id FROM payment_proof_hashes WHERE proof_hash=?");
-            $registered->execute([$hash]);
-            $owner = $registered->fetch();
-            if ($owner && (int)$owner['order_id'] === (int)$legacy['id']) {
-                $pdo->prepare("UPDATE payment_orders SET proof_hash=? WHERE id=?")
-                    ->execute([$hash, (int)$legacy['id']]);
+        $pdo->exec('BEGIN IMMEDIATE');
+        try {
+            if (!$hasMigration($pdo, '2026.12.27.1')) {
+                $pdo->prepare("UPDATE payment_orders SET base_amount=amount WHERE base_amount IS NULL")
+                    ->execute();
+                $pdo->prepare("UPDATE payment_orders SET closed_at=updated_at
+                    WHERE closed_at IS NULL AND status IN ('paid','rejected','expired')")
+                    ->execute();
+                $pdo->prepare("UPDATE payment_orders SET status='expired', closed_at=?, updated_at=?,
+                        review_note='Order lama sebelum QRIS statis kode unik. Buat order baru.'
+                    WHERE provider IN ('manual','manual_qris_shopeepay') AND unique_code IS NULL
+                    AND status IN ('pending','awaiting_verification','manual_review')")
+                    ->execute([$now, $now]);
+                $legacyProofs = $pdo->query("SELECT id, account_id, proof_file FROM payment_orders
+                    WHERE proof_file IS NOT NULL AND proof_file<>'' AND (proof_hash IS NULL OR proof_hash='')")->fetchAll();
+                foreach ($legacyProofs as $legacy) {
+                    $proofPath = storage_dir() . '/payment_proofs/' . basename((string)$legacy['proof_file']);
+                    if (!is_file($proofPath)) continue;
+                    $hash = hash_file('sha256', $proofPath);
+                    if ($hash === false) continue;
+                    $pdo->prepare("INSERT OR IGNORE INTO payment_proof_hashes(proof_hash,order_id,account_id,created_at) VALUES(?,?,?,?)")
+                        ->execute([$hash, (int)$legacy['id'], (int)$legacy['account_id'], $now]);
+                    $registered = $pdo->prepare("SELECT order_id FROM payment_proof_hashes WHERE proof_hash=?");
+                    $registered->execute([$hash]);
+                    $owner = $registered->fetch();
+                    $registered->closeCursor();
+                    if ($owner && (int)$owner['order_id'] === (int)$legacy['id']) {
+                        $pdo->prepare("UPDATE payment_orders SET proof_hash=? WHERE id=?")
+                            ->execute([$hash, (int)$legacy['id']]);
+                    }
+                }
+                $pdo->prepare("INSERT INTO schema_migrations(version, applied_at) VALUES(?,?)")
+                    ->execute(['2026.12.27.1', $now]);
             }
+            $pdo->exec('COMMIT');
+        } catch (Throwable $ex) {
+            try { $pdo->exec('ROLLBACK'); } catch (Throwable $ignored) {}
+            throw $ex;
         }
-        $pdo->prepare("INSERT INTO schema_migrations(version, applied_at) VALUES(?,?)")
-            ->execute(['2026.12.27.1', $now]);
     }
 
-    $migration = $pdo->prepare("SELECT version FROM schema_migrations WHERE version=?");
-    $migration->execute(['2026.12.27.2']);
-    $migrationRow = $migration->fetch();
-    $migration->closeCursor();
-    if (!$migrationRow) {
+    if (!$hasMigration($pdo, '2026.12.27.2')) {
         // Keputusan Bagus 27 Desember 2026 pukul 22.36 WIB: gratis full
         // 1 bulan, bukan 7 hari. Akun trial yang belum pernah membayar
         // diperpanjang sampai 30 hari sejak trial mulai, termasuk yang
@@ -307,26 +321,28 @@ function central_db(): PDO {
         $now = date('c');
         $pdo->exec('BEGIN IMMEDIATE');
         try {
-            $rows = $pdo->query("SELECT id, trial_started_at, sub_until FROM accounts
-                WHERE role='tenant' AND trial_started_at IS NOT NULL
-                AND NOT EXISTS (SELECT 1 FROM payment_orders p
-                    WHERE p.account_id=accounts.id AND p.status='paid')")->fetchAll();
-            foreach ($rows as $row) {
-                $until = trial_until_date((string)$row['trial_started_at']);
-                if ((string)$row['sub_until'] >= $until) continue;
-                $days = (int)floor((strtotime($until) - strtotime((string)$row['sub_until'])) / 86400);
-                $pdo->prepare("UPDATE accounts SET sub_until=? WHERE id=?")
-                    ->execute([$until, (int)$row['id']]);
-                $pdo->prepare("INSERT INTO subscription_events(account_id,kind,days,until_date,note,actor_id,at) VALUES(?,?,?,?,?,?,?)")
-                    ->execute([(int)$row['id'], 'trial_1_bulan', $days, $until,
-                        'Gratis full 1 bulan keputusan Bagus 27 Desember 2026. Trial lama diperpanjang sampai 30 hari sejak trial mulai.',
-                        null, $now]);
-                $pdo->prepare("INSERT INTO audit_log(account_id,action,detail,at) VALUES(?,?,?,?)")
-                    ->execute([(int)$row['id'], 'trial_1_bulan',
-                        'sub_until ' . $row['sub_until'] . ' menjadi ' . $until, $now]);
+            if (!$hasMigration($pdo, '2026.12.27.2')) {
+                $rows = $pdo->query("SELECT id, trial_started_at, sub_until FROM accounts
+                    WHERE role='tenant' AND trial_started_at IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM payment_orders p
+                        WHERE p.account_id=accounts.id AND p.status='paid')")->fetchAll();
+                foreach ($rows as $row) {
+                    $until = trial_until_date((string)$row['trial_started_at']);
+                    if ((string)$row['sub_until'] >= $until) continue;
+                    $days = (int)floor((strtotime($until) - strtotime((string)$row['sub_until'])) / 86400);
+                    $pdo->prepare("UPDATE accounts SET sub_until=? WHERE id=?")
+                        ->execute([$until, (int)$row['id']]);
+                    $pdo->prepare("INSERT INTO subscription_events(account_id,kind,days,until_date,note,actor_id,at) VALUES(?,?,?,?,?,?,?)")
+                        ->execute([(int)$row['id'], 'trial_1_bulan', $days, $until,
+                            'Gratis full 1 bulan keputusan Bagus 27 Desember 2026. Trial lama diperpanjang sampai 30 hari sejak trial mulai.',
+                            null, $now]);
+                    $pdo->prepare("INSERT INTO audit_log(account_id,action,detail,at) VALUES(?,?,?,?)")
+                        ->execute([(int)$row['id'], 'trial_1_bulan',
+                            'sub_until ' . $row['sub_until'] . ' menjadi ' . $until, $now]);
+                }
+                $pdo->prepare("INSERT INTO schema_migrations(version, applied_at) VALUES(?,?)")
+                    ->execute(['2026.12.27.2', $now]);
             }
-            $pdo->prepare("INSERT INTO schema_migrations(version, applied_at) VALUES(?,?)")
-                ->execute(['2026.12.27.2', $now]);
             $pdo->exec('COMMIT');
         } catch (Throwable $ex) {
             try { $pdo->exec('ROLLBACK'); } catch (Throwable $ignored) {}
@@ -334,11 +350,7 @@ function central_db(): PDO {
         }
     }
 
-    $migration = $pdo->prepare("SELECT version FROM schema_migrations WHERE version=?");
-    $migration->execute(['2027.01.01.1']);
-    $migrationRow = $migration->fetch();
-    $migration->closeCursor();
-    if (!$migrationRow) {
+    if (!$hasMigration($pdo, '2027.01.01.1')) {
         // Anti account pre-hijacking untuk akun yang sudah ada sebelum
         // perbaikan. Tenant belum terverifikasi bisa saja didaftarkan
         // orang lain memakai email korban, jadi kata sandi dan sesinya
@@ -349,9 +361,11 @@ function central_db(): PDO {
         $now = date('c');
         $pdo->exec('BEGIN IMMEDIATE');
         try {
-            revoke_unverified_tenant_credentials($pdo);
-            $pdo->prepare("INSERT INTO schema_migrations(version, applied_at) VALUES(?,?)")
-                ->execute(['2027.01.01.1', $now]);
+            if (!$hasMigration($pdo, '2027.01.01.1')) {
+                revoke_unverified_tenant_credentials($pdo);
+                $pdo->prepare("INSERT INTO schema_migrations(version, applied_at) VALUES(?,?)")
+                    ->execute(['2027.01.01.1', $now]);
+            }
             $pdo->exec('COMMIT');
         } catch (Throwable $ex) {
             try { $pdo->exec('ROLLBACK'); } catch (Throwable $ignored) {}
@@ -359,11 +373,7 @@ function central_db(): PDO {
         }
     }
 
-    $migration = $pdo->prepare("SELECT version FROM schema_migrations WHERE version=?");
-    $migration->execute(['2027.01.02.1']);
-    $migrationRow = $migration->fetch();
-    $migration->closeCursor();
-    if (!$migrationRow) {
+    if (!$hasMigration($pdo, '2027.01.02.1')) {
         // Akun lama yang kata sandinya memang tidak diketahui pemilik.
         // Daftar Google dan klaim Google yang mencabut kredensial
         // pra-verifikasi meninggalkan hash acak. Verifikasi email tanpa
@@ -372,20 +382,51 @@ function central_db(): PDO {
         $now = date('c');
         $pdo->exec('BEGIN IMMEDIATE');
         try {
-            $pdo->exec("UPDATE accounts SET password_is_set=0
-                WHERE role='tenant' AND id IN (
-                    SELECT account_id FROM audit_log
-                    WHERE action='daftar_google'
-                       OR (action IN ('google_login','email_verified')
-                           AND detail LIKE '%kredensial_praverifikasi_dicabut%')
-                       OR (action='email_verified'
-                           AND detail LIKE '%tautan_reset_dikirim%')
-                ) AND id NOT IN (
-                    SELECT account_id FROM audit_log
-                    WHERE action IN ('password_change','password_reset_done','password_setup_done')
-                )");
-            $pdo->prepare("INSERT INTO schema_migrations(version, applied_at) VALUES(?,?)")
-                ->execute(['2027.01.02.1', $now]);
+            if (!$hasMigration($pdo, '2027.01.02.1')) {
+                $pdo->exec("UPDATE accounts SET password_is_set=0
+                    WHERE role='tenant' AND id IN (
+                        SELECT account_id FROM audit_log
+                        WHERE action='daftar_google'
+                           OR (action IN ('google_login','email_verified')
+                               AND detail LIKE '%kredensial_praverifikasi_dicabut%')
+                           OR (action='email_verified'
+                               AND detail LIKE '%tautan_reset_dikirim%')
+                    ) AND id NOT IN (
+                        SELECT account_id FROM audit_log
+                        WHERE action IN ('password_change','password_reset_done','password_setup_done')
+                    )");
+                $pdo->prepare("INSERT INTO schema_migrations(version, applied_at) VALUES(?,?)")
+                    ->execute(['2027.01.02.1', $now]);
+            }
+            $pdo->exec('COMMIT');
+        } catch (Throwable $ex) {
+            try { $pdo->exec('ROLLBACK'); } catch (Throwable $ignored) {}
+            throw $ex;
+        }
+    }
+
+    if (!$hasMigration($pdo, '2027.01.02.2')) {
+        // Migrasi pending_plan lama ke tabel antrean subscription_segments
+        // agar perubahan paket berlapis tidak saling menimpa.
+        $now = date('c');
+        $pdo->exec('BEGIN IMMEDIATE');
+        try {
+            if (!$hasMigration($pdo, '2027.01.02.2')) {
+                $rows = $pdo->query("SELECT id, plan, sub_until, pending_plan, pending_plan_at
+                    FROM accounts WHERE role='tenant' AND pending_plan IS NOT NULL AND pending_plan<>''
+                    AND pending_plan_at IS NOT NULL AND pending_plan_at<>''")->fetchAll();
+                foreach ($rows as $row) {
+                    $pendingAt = (string)$row['pending_plan_at'];
+                    $subUntil = (string)$row['sub_until'];
+                    if ($subUntil <= $pendingAt) continue;
+                    $startsAt = date('Y-m-d', strtotime('+1 day', strtotime($pendingAt)));
+                    $pdo->prepare("INSERT INTO subscription_segments(account_id,plan,starts_at,ends_at,order_id,created_at)
+                        VALUES(?,?,?,?,NULL,?)")
+                        ->execute([(int)$row['id'], (string)$row['pending_plan'], $startsAt, $subUntil, $now]);
+                }
+                $pdo->prepare("INSERT INTO schema_migrations(version, applied_at) VALUES(?,?)")
+                    ->execute(['2027.01.02.2', $now]);
+            }
             $pdo->exec('COMMIT');
         } catch (Throwable $ex) {
             try { $pdo->exec('ROLLBACK'); } catch (Throwable $ignored) {}
@@ -481,7 +522,10 @@ function ensure_admin_from_env(PDO $pdo): void {
     if (strlen($adminPass) < 14 && app_env() === 'production') {
         throw new RuntimeException('MIKHMON_ADMIN_PASSWORD production minimal 14 karakter.');
     }
-    $fingerprint = hash_hmac('sha256', $adminPass, app_key());
+    if (strlen($adminPass) > 72) {
+        throw new RuntimeException('MIKHMON_ADMIN_PASSWORD maksimal 72 byte.');
+    }
+    $fingerprint = hash_hmac('sha256', $adminPass, app_key_derived('admin-env-fingerprint'));
     // Jalur cepat baca saja. Keadaan yang sudah beres tidak membuka
     // transaksi tulis pada setiap permintaan.
     $st = $pdo->prepare("SELECT * FROM accounts WHERE email=?");
@@ -664,20 +708,31 @@ function remote_addr(): string {
  * panjang, atau proxy tidak tepercaya berarti alamat TCP langsung
  * yang dipakai.
  */
+function canonical_ip(string $ip): string {
+    $packed = @inet_pton($ip);
+    if ($packed === false) return '';
+    $norm = @inet_ntop($packed);
+    return is_string($norm) ? $norm : '';
+}
 function client_ip(): string {
-    $remote = remote_addr();
-    if ($remote === '' || !ip_is_trusted_proxy($remote)) return $remote;
+    $remoteRaw = remote_addr();
+    $remote = canonical_ip($remoteRaw);
+    if ($remote === '' || !ip_is_trusted_proxy($remote)) return $remote !== '' ? $remote : $remoteRaw;
     $header = trim((string)($_SERVER['HTTP_X_FORWARDED_FOR'] ?? ''));
     if ($header === '') return $remote;
     $chain = array_map('trim', explode(',', $header));
-    if (count($chain) > 10) return $remote;
-    foreach ($chain as $entry) {
-        if (!filter_var($entry, FILTER_VALIDATE_IP)) return $remote;
-    }
+    // Baca murni dari kanan ke kiri agar entri palsu atau rusak yang
+    // disisipkan klien di kiri rantai tidak pernah memaksa jatuhnya IP
+    // ke alamat proxy. Batasi maksimal 10 hop proxy tepercaya dari kanan.
+    $hops = 0;
     for ($i = count($chain) - 1; $i >= 0; $i--) {
-        if (!ip_is_trusted_proxy($chain[$i])) return $chain[$i];
+        $entry = canonical_ip($chain[$i]);
+        if ($entry === '') return $remote;
+        if (!ip_is_trusted_proxy($entry)) return $entry;
+        $hops++;
+        if ($hops >= 10) return $remote;
     }
-    return $chain[0];
+    return $remote;
 }
 /**
  * Permintaan datang lewat HTTPS langsung, atau lewat proxy tepercaya
@@ -864,34 +919,50 @@ function app_key(): string {
         }
         $f = storage_dir() . '/app_key.txt';
         if (!file_exists($f)) {
-            file_put_contents($f, bin2hex(random_bytes(32)), LOCK_EX);
-            @chmod($f, 0600);
+            $tmp = $f . '.tmp.' . bin2hex(random_bytes(4));
+            if (file_put_contents($tmp, bin2hex(random_bytes(32)), LOCK_EX) !== false) {
+                @chmod($tmp, 0600);
+                if (!@rename($tmp, $f)) @unlink($tmp);
+            }
         }
-        $k = trim((string)file_get_contents($f));
+        $k = trim((string)@file_get_contents($f));
     }
     if (strlen($k) < 32 && app_env() === 'production') {
         throw new RuntimeException('MIKHMON_APP_KEY production minimal 32 karakter.');
     }
     return hash('sha256', $k, true);
 }
-function encrypt_secret(string $plain): string {
-    $iv = random_bytes(12); $tag = '';
-    $ct = openssl_encrypt($plain, 'aes-256-gcm', app_key(), OPENSSL_RAW_DATA, $iv, $tag);
-    if ($ct === false) throw new RuntimeException('Enkripsi secret gagal.');
-    return 'gcm:' . base64_encode($iv . $tag . $ct);
+function app_key_derived(string $context): string {
+    return hash_hkdf('sha256', app_key(), 32, 'mikhmon:' . $context);
 }
-function decrypt_secret(string $enc): string {
+function is_encrypted_secret(string $value): bool {
+    return str_starts_with($value, 'gcm2:') || str_starts_with($value, 'gcm:');
+}
+function encrypt_secret(string $plain, string $aad = ''): string {
+    $iv = random_bytes(12); $tag = '';
+    $key = app_key_derived('secret-enc-v2');
+    $ct = openssl_encrypt($plain, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag, $aad);
+    if ($ct === false) throw new RuntimeException('Enkripsi secret gagal.');
+    return 'gcm2:' . base64_encode($iv . $tag . $ct);
+}
+function decrypt_secret(string $enc, string $aad = ''): string {
+    if (str_starts_with($enc, 'gcm2:')) {
+        $raw = base64_decode(substr($enc, 5), true);
+        if ($raw === false || strlen($raw) < 28) return '';
+        $key = app_key_derived('secret-enc-v2');
+        $pt = openssl_decrypt(substr($raw, 28), 'aes-256-gcm', $key, OPENSSL_RAW_DATA,
+            substr($raw, 0, 12), substr($raw, 12, 16), $aad);
+        return $pt === false ? '' : $pt;
+    }
     if (str_starts_with($enc, 'gcm:')) {
         $raw = base64_decode(substr($enc, 4), true);
-        if ($raw === false || strlen($raw) < 29) return '';
+        if ($raw === false || strlen($raw) < 28) return '';
         $pt = openssl_decrypt(substr($raw, 28), 'aes-256-gcm', app_key(), OPENSSL_RAW_DATA,
             substr($raw, 0, 12), substr($raw, 12, 16));
         return $pt === false ? '' : $pt;
     }
-    $raw = base64_decode($enc, true);
-    if ($raw === false || strlen($raw) < 17) return '';
-    $pt = openssl_decrypt(substr($raw, 16), 'aes-256-cbc', app_key(), OPENSSL_RAW_DATA, substr($raw, 0, 16));
-    return $pt === false ? '' : $pt;
+    // Ciphertext non-GCM tanpa autentikasi (CBC lama) ditolak demi keamanan.
+    return '';
 }
 /**
  * Denylist eksplisit alamat tujuan router. FILTER_FLAG_NO_PRIV_RANGE
@@ -1039,10 +1110,21 @@ function queue_email(string $recipient, string $subject, string $body,
     if (!in_array($kind, ['general', 'email_verification', 'password_reset', 'password_setup'], true)) {
         $kind = 'general';
     }
+    $storedBody = in_array($kind, sensitive_email_kinds(), true)
+        ? encrypt_secret($body, 'outbox:' . $kind)
+        : $body;
     central_db()->prepare("INSERT INTO email_outbox(recipient,subject,body,status,available_at,created_at,kind,sensitive_expires_at)
         VALUES(?,?,?,'pending',?,?,?,?)")
-        ->execute([$recipient, $subject, $body, time(), date('c'), $kind,
+        ->execute([$recipient, $subject, $storedBody, time(), date('c'), $kind,
             $kind === 'general' ? null : $sensitiveExpiresAt]);
+}
+function email_outbox_decrypt_body(string $storedBody, string $kind): string {
+    if (is_encrypted_secret($storedBody)) {
+        $plain = decrypt_secret($storedBody, 'outbox:' . $kind);
+        if ($plain !== '') return $plain;
+        return decrypt_secret($storedBody);
+    }
+    return $storedBody;
 }
 function sensitive_email_kinds(): array {
     return ['email_verification', 'password_reset', 'password_setup'];

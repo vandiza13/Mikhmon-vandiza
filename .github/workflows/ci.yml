@@ -11,12 +11,29 @@ jobs:
         with:
           php-version: '8.4'
           extensions: pdo_sqlite, curl, openssl, mbstring
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
       - name: Lint PHP
         run: find public src scripts tests -name '*.php' -print0 | xargs -0 -n1 php -l
-      - name: Test
+      - name: Test QR Code
+        run: php tests/qrcode_test.php
+      - name: Test PHP
         run: php tests/run.php
+      - name: Test RouterOS mock
+        run: |
+          php tests/mock_routeros.php 18728 /tmp/mock-stats.json &
+          MOCK_PID=$!
+          sleep 1
+          php tests/routeros_mock.php 200
+          kill $MOCK_PID 2>/dev/null || true
+      - name: Test Go VPN Agent
+        working-directory: agent
+        run: go vet ./... && go test -race -v ./...
       - name: Test deploy pack
         run: python3 tests/deploy_pack_test.py
+      - name: Test backup ops
+        run: python3 tests/backup_ops_test.py
       - name: Benchmark voucher
         run: php scripts/benchmark.php 5000
       - name: Build image

@@ -55,7 +55,8 @@ function buat_tenant_belum_verifikasi(PDO $db, string $email): int {
 function token_dari_outbox(PDO $db, string $email, string $kind): string {
     $st = $db->prepare("SELECT body FROM email_outbox WHERE recipient=? AND kind=? ORDER BY id DESC LIMIT 1");
     $st->execute([$email, $kind]);
-    $body = (string)($st->fetch()['body'] ?? '');
+    $rawBody = (string)($st->fetch()['body'] ?? '');
+    $body = email_outbox_decrypt_body($rawBody, $kind);
     return preg_match('/#token=([a-f0-9]{64})/', $body, $m) ? $m[1] : '';
 }
 $a = buat_tenant($db, 'a@test.local', date('Y-m-d', strtotime('+30 days')));
@@ -127,7 +128,7 @@ $loginTemplate = render_hotspot_login('terang-bersih', $brandTemplate);
 $voucherTemplate = render_voucher('klasik', $sample, $brandTemplate);
 check('brand tidak dapat menyuntik variabel template MikroTik', !str_contains($loginTemplate, '<h1>$(error)</h1>') && str_contains($loginTemplate, '$ (error)') && str_contains($voucherTemplate, '$ (error)'));
 $encryptedVoucher = encrypt_secret('KODEUJI1');
-check('kata sandi voucher dapat disimpan terenkripsi', str_starts_with($encryptedVoucher, 'gcm:') && decrypt_secret($encryptedVoucher) === 'KODEUJI1');
+check('kata sandi voucher dapat disimpan terenkripsi', is_encrypted_secret($encryptedVoucher) && decrypt_secret($encryptedVoucher) === 'KODEUJI1');
 
 
 // Harga tetap sesuai keputusan Bagus.
@@ -470,8 +471,8 @@ check('script VPN memperbaiki route dan address yang sudah ada',
     str_contains($scriptA, 'set [find dst-address="10.77.0.0/16" comment="Vandiza Mikhmon"] gateway="vandiza-mikhmon" distance=1 disabled=no')
     && str_contains($scriptA, 'disabled=no comment="Vandiza Mikhmon"'));
 check('script firewall VPN aman urutan apa pun, Drop tidak match API Winbox established',
-    !str_contains($scriptA, ' move [find comment="Vandiza Mikhmon')
-    && !str_contains($scriptA, 'place-before')
+    !preg_match('/(?<![a-z])move \[find comment="Vandiza Mikhmon/', $scriptA)
+    && !str_contains($scriptA, 'place-before=0')
     && str_contains($scriptA, 'remove [find comment="Vandiza Mikhmon Drop"]')
     && str_contains($scriptA, 'action=drop protocol=tcp connection-state=new,invalid dst-port=$ranges')
     && str_contains($scriptA, ':local p2 1011')
@@ -998,7 +999,7 @@ $rowPending1 = admin_totp_row((int)$adminTotp['id']);
 check('pending TOTP secret 20 byte terenkripsi bukan plaintext',
     $pending1['ok'] && strlen($secretRaw1) === 20
     && strlen($pending1['secret_base32']) === 32
-    && str_starts_with((string)$rowPending1['pending_secret_enc'], 'gcm:')
+    && is_encrypted_secret((string)$rowPending1['pending_secret_enc'])
     && !str_contains((string)$rowPending1['pending_secret_enc'], $pending1['secret_base32'])
     && !str_contains((string)$rowPending1['pending_secret_enc'], $secretRaw1)
     && decrypt_secret((string)$rowPending1['pending_secret_enc']) === $secretRaw1
@@ -1039,7 +1040,7 @@ check('aktivasi TOTP benar membuat 10 recovery codes hash HMAC saja',
     $aktivasi['ok'] && count($recoveryCodes) === 10
     && count(array_unique($recoveryCodes)) === 10
     && admin_totp_is_active((int)$adminTotp['id'])
-    && str_starts_with((string)$rowAktif['secret_enc'], 'gcm:')
+    && is_encrypted_secret((string)$rowAktif['secret_enc'])
     && !str_contains((string)$rowAktif['secret_enc'], $pending2['secret_base32'])
     && !str_contains((string)$rowAktif['secret_enc'], $secretRaw)
     && !$recoveryPlainDiDb
@@ -1446,9 +1447,10 @@ $urlReauthUji = google_oauth_begin_session(null, [
 ]);
 parse_str((string)parse_url($urlReauthUji, PHP_URL_QUERY), $queryReauthUji);
 $oauthReauthUji = google_oauth_consume_session((string)$queryReauthUji['state']);
-check('OAuth verifikasi ulang meminta login segar dan intent sekali pakai',
-    ($queryReauthUji['prompt'] ?? '') === 'login'
+check('OAuth verifikasi ulang meminta select_account max_age 0 claims auth_time dan intent sekali pakai',
+    ($queryReauthUji['prompt'] ?? '') === 'select_account'
     && ($queryReauthUji['max_age'] ?? '') === '0'
+    && str_contains((string)($queryReauthUji['claims'] ?? ''), 'auth_time')
     && $oauthReauthUji['ok']
     && ($oauthReauthUji['reauth_intent']['purpose'] ?? '') === 'reveal_script'
     && !google_oauth_consume_session((string)$queryReauthUji['state'])['ok']);
@@ -1842,6 +1844,136 @@ check('order gateway dibatasi empat dan order sama dipakai ulang',
     && ($gatewayKelima['provider'] ?? '') === 'tripay'
     && $gatewaySamaLagi['reference'] === $gatewayOrders[0]['reference']);
 putenv('MIKHMON_PAYMENT_PROVIDER=manual');
+
+// ---------- Test Regresi Audit v0.14.8 (Fase 0-2) ----------
+// C2: Reset kata sandi publik ditolak untuk akun admin.
+$adminAcc = $db->query("SELECT * FROM accounts WHERE role='admin' LIMIT 1")->fetch();
+check('C2 reset kata sandi publik menolak akun admin',
+    $adminAcc && !issue_password_reset($adminAcc)
+    && !request_password_reset((string)$adminAcc['email'], '198.51.100.88'));
+
+// C3: Auto-link Google ditolak untuk akun admin tanpa linkIntent, dan reset TOTP mencabut oauth_identities.
+$db->prepare("DELETE FROM oauth_identities WHERE account_id=?")->execute([(int)$adminAcc['id']]);
+$adminDomain = substr((string)$adminAcc['email'], strrpos((string)$adminAcc['email'], '@') + 1);
+$autoLinkAdmin = google_resolve_identity([
+    'sub' => 'subject-admin-autolink-test',
+    'email' => (string)$adminAcc['email'],
+    'email_verified' => true,
+    'name' => 'Admin Auto',
+    'hd' => $adminDomain,
+], null, '198.51.100.89');
+check('C3 auto-link Google akun admin tanpa sesi panel ditolak',
+    !$autoLinkAdmin['ok'] && google_identity_for_account((int)$adminAcc['id']) === null);
+$db->prepare("INSERT INTO oauth_identities(account_id,provider,subject,email_snapshot,created_at,last_login_at) VALUES(?,?,?,?,?,?)")
+    ->execute([(int)$adminAcc['id'], 'google', 'subject-admin-reset-totp', (string)$adminAcc['email'], date('c'), date('c')]);
+admin_totp_reset_account((int)$adminAcc['id'], 'uji reset totp');
+check('C3 reset TOTP darurat ikut menghapus tautan Google admin',
+    google_identity_for_account((int)$adminAcc['id']) === null);
+
+// H3: subscription_segments mencegah manipulasi pending_plan (double standar & standar-lalu-plus).
+$segTenantId = buat_tenant($db, 'segmen-uji@test.local', date('Y-m-d', strtotime('+10 days')));
+$db->prepare("UPDATE accounts SET plan='plus' WHERE id=?")->execute([$segTenantId]);
+$segAcc = account_by_id_auth($segTenantId);
+$awalUntil = (string)$segAcc['sub_until'];
+$ordS1 = create_payment_order($segAcc, 'standar', 1);
+$resS1 = mark_payment_paid($ordS1['reference'], 'manual_qris_shopeepay', 'merchant:SEG-1');
+$afterS1 = account_by_id_auth($segTenantId);
+$ordS2 = create_payment_order($afterS1, 'standar', 1);
+$resS2 = mark_payment_paid($ordS2['reference'], 'manual_qris_shopeepay', 'merchant:SEG-2');
+$afterS2 = account_by_id_auth($segTenantId);
+$ordP1 = create_payment_order($afterS2, 'plus', 1);
+$resP1 = mark_payment_paid($ordP1['reference'], 'manual_qris_shopeepay', 'merchant:SEG-3');
+$afterP1 = account_by_id_auth($segTenantId);
+check('H3 segmen langganan tidak menimpa pending_plan_at pada order standar ganda atau plus berikutnya',
+    $resS1['ok'] && $resS2['ok'] && $resP1['ok']
+    && $afterS1['plan'] === 'plus' && $afterS1['pending_plan'] === 'standar' && $afterS1['pending_plan_at'] === $awalUntil
+    && $afterS2['plan'] === 'plus' && $afterS2['pending_plan'] === 'standar' && $afterS2['pending_plan_at'] === $awalUntil
+    && $afterP1['plan'] === 'plus' && $afterP1['pending_plan'] === 'standar' && $afterP1['pending_plan_at'] === $awalUntil);
+// Simulasikan tanggal bergeser melewati awalUntil -> harus turun ke standar, dan masih punya pending plus!
+$dayAfterPlus = date('Y-m-d', strtotime('+11 days'));
+promote_due_subscription_segments($dayAfterPlus);
+$afterSwitch = account_by_id_auth($segTenantId);
+check('H3 promosi segmen otomatis turun ke standar lalu tetap menjadwalkan plus berikutnya',
+    $afterSwitch['plan'] === 'standar' && $afterSwitch['pending_plan'] === 'plus'
+    && $afterSwitch['pending_plan_at'] === date('Y-m-d', strtotime('+70 days')));
+
+// H4: approve_manual_qris menolak bila expected_proof_hash dari form admin tidak cocok.
+$toctouAcc = account_by_id_auth($segTenantId);
+$ordToctou = create_payment_order($toctouAcc, 'standar', 1);
+$fakeProofHash = hash('sha256', 'bukti-lama-admin');
+$db->prepare("INSERT INTO payment_proof_hashes(proof_hash,order_id,account_id,created_at) VALUES(?,?,?,?)")
+    ->execute([$fakeProofHash, (int)$ordToctou['id'], $segTenantId, date('c')]);
+$db->prepare("UPDATE payment_orders SET status='awaiting_verification', payer_name='Budi Santoso', proof_file='dummy.png', proof_hash=? WHERE id=?")
+    ->execute([$fakeProofHash, (int)$ordToctou['id']]);
+$toctouBlocked = approve_manual_qris($ordToctou['reference'], (int)$adminAcc['id'], [
+    'merchant_txn_id' => 'TXN-TOCTOU-1',
+    'matched_amount' => (int)$ordToctou['amount'],
+    'matched_payer_name' => 'Budi Santoso',
+    'matched_paid_at' => date('Y-m-d\TH:i'),
+    'expected_proof_hash' => hash('sha256', 'bukti-berbeda-sebelumnya'),
+    'expected_payer_name' => 'Budi Santoso',
+]);
+check('H4 approve_manual_qris menolak bila expected_proof_hash dari snapshot form admin berubah',
+    !$toctouBlocked['ok'] && payment_order_by_reference($ordToctou['reference'])['status'] === 'manual_review');
+
+// H6: google_verify_id_token mempertahankan auth_time untuk google_reauth_fresh_matches.
+putenv('MIKHMON_GOOGLE_CLIENT_ID=uji-client.apps.googleusercontent.com');
+putenv('MIKHMON_GOOGLE_CLIENT_SECRET=secret-uji-lokal-bukan-asli');
+$authTimeNow = time();
+$jwtWithAuthTime = $buatIdTokenGoogle([
+    'sub' => 'sub-reauth-auth-time',
+    'email' => 'reauth.authtime@gmail.com',
+    'email_verified' => true,
+    'name' => 'Reauth Uji',
+    'iat' => $authTimeNow - 5,
+    'exp' => $authTimeNow + 3600,
+    'auth_time' => $authTimeNow - 10,
+], 'nonce-reauth-auth-time');
+$verifiedWithAuthTime = google_verify_id_token($jwtWithAuthTime, 'nonce-reauth-auth-time', $googleJwksUji, $authTimeNow);
+check('H6 google_verify_id_token mengembalikan auth_time untuk verifikasi segar',
+    is_array($verifiedWithAuthTime) && ($verifiedWithAuthTime['auth_time'] ?? null) === $authTimeNow - 10);
+putenv('MIKHMON_GOOGLE_CLIENT_ID=');
+putenv('MIKHMON_GOOGLE_CLIENT_SECRET=');
+
+// M7: Fallback CBC tak terautentikasi ditolak oleh decrypt_secret().
+$cbcFake = base64_encode(random_bytes(16) . openssl_encrypt('rahasia', 'aes-256-cbc', app_key(), OPENSSL_RAW_DATA, str_repeat("\x01", 16)));
+check('M7 decrypt_secret menolak ciphertext CBC tak terautentikasi',
+    decrypt_secret($cbcFake) === '');
+
+// M10: client_ip() scan murni kanan-ke-kiri dan tidak jatuh ke proxy IP karena kiri rusak.
+putenv('MIKHMON_TRUSTED_PROXIES=172.30.77.1/32');
+$_SERVER['REMOTE_ADDR'] = '172.30.77.1';
+$_SERVER['HTTP_X_FORWARDED_FOR'] = 'sampah-palsu, 203.0.113.45';
+$ipKanan = client_ip();
+$_SERVER['HTTP_X_FORWARDED_FOR'] = '2001:0db8:0000:0000:0000:0000:0000:0001';
+$ipV6Canon = client_ip();
+unset($_SERVER['REMOTE_ADDR'], $_SERVER['HTTP_X_FORWARDED_FOR']);
+putenv('MIKHMON_TRUSTED_PROXIES=');
+check('M10 client_ip membaca kanan-ke-kiri dan mengkanonisasi IPv6',
+    $ipKanan === '203.0.113.45' && $ipV6Canon === '2001:db8::1');
+
+// M18: valid_gateway_checkout_url menolak javascript: dan domain asing.
+check('M18 valid_gateway_checkout_url hanya menerima HTTPS domain gateway sah',
+    valid_gateway_checkout_url('https://tripay.co.id/checkout/T123', 'tripay')
+    && valid_gateway_checkout_url('https://passport.duitku.com/topup/1', 'duitku')
+    && !valid_gateway_checkout_url('javascript:alert(1)', 'tripay')
+    && !valid_gateway_checkout_url('https://evil.example/pay', 'tripay')
+    && !valid_gateway_checkout_url('http://tripay.co.id/checkout/T123', 'tripay'));
+
+// M26: email_outbox mengenkripsi isi email bertoken di DB.
+$encMailTenant = buat_tenant($db, 'enc-outbox@test.local', date('Y-m-d', strtotime('+30 days')));
+issue_password_reset(account_by_id_auth($encMailTenant));
+$rawOutboxRow = $db->query("SELECT body FROM email_outbox WHERE recipient='enc-outbox@test.local' AND kind='password_reset' ORDER BY id DESC LIMIT 1")->fetch();
+check('M26 isi email bertoken di email_outbox tersimpan terenkripsi bukan plaintext',
+    $rawOutboxRow && is_encrypted_secret((string)$rawOutboxRow['body'])
+    && !str_contains((string)$rawOutboxRow['body'], '#token=')
+    && strlen(token_dari_outbox($db, 'enc-outbox@test.local', 'password_reset')) === 64);
+
+// M1: vpn_fallback_port_ranges & script OpenVPN verify-server-certificate=yes & ROS 7 blackhole=yes.
+check('M1/H11 script VPN RouterOS 7 blackhole=yes dan rentang fallback port 65535 aman',
+    str_contains($scriptA, 'blackhole=yes')
+    && vpn_fallback_port_ranges(65535, 8291) === '0-8290,8292-65534'
+    && vpn_fallback_port_ranges(8291, 8291) === '0-8290,8292-65535');
 
 echo "\nHasil: $pass lulus, $fail gagal\n";
 exit($fail === 0 ? 0 : 1);

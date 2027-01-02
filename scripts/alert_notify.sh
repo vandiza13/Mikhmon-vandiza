@@ -121,7 +121,14 @@ if [ -z "$CHANNEL" ]; then
 fi
 
 # Tahan pengulangan CRIT yang persis sama.
-STATE_FILE="${MIKHMON_ALERT_STATE_FILE:-/var/tmp/mikhmon-alert-state}"
+STATE_DIR="${STATE_DIRECTORY:-/var/lib/mikhmon}"
+if [ -n "${MIKHMON_ALERT_STATE_FILE:-}" ]; then
+  STATE_FILE="$MIKHMON_ALERT_STATE_FILE"
+elif [ -d "$STATE_DIR" ] && [ -w "$STATE_DIR" ]; then
+  STATE_FILE="$STATE_DIR/alert-state-${MODE}"
+else
+  STATE_FILE="/var/lib/mikhmon/alert-state-${MODE}"
+fi
 THROTTLE="${MIKHMON_ALERT_THROTTLE_SECONDS:-1800}"
 # Hash dedupe stabil: hanya baris WARN dan CRIT, angka volatil
 # seperti persen disk, umur jam, detik antrean, dan hitungan restart
@@ -181,7 +188,8 @@ $TEXT" >/dev/null
       TLS_OPT="--ssl-reqd"
     fi
     # Kata sandi lewat berkas konfigurasi curl mode 600, bukan argumen.
-    printf 'user = "%s:%s"\n' "$SMTP_USER" "$SMTP_PASSWORD" > "$WORK/curl.conf"
+    CURL_USER_ESC="$(printf '%s:%s' "$SMTP_USER" "$SMTP_PASSWORD" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+    printf 'user = "%s"\n' "$CURL_USER_ESC" > "$WORK/curl.conf"
     chmod 600 "$WORK/curl.conf"
     # shellcheck disable=SC2086
     curl -fsS --max-time 30 $TLS_OPT -K "$WORK/curl.conf" \
@@ -189,9 +197,10 @@ $TEXT" >/dev/null
       --upload-file "$WORK/message.txt" >/dev/null
     ;;
   webhook)
-    JSON_TEXT="$(printf '%s' "$SUBJECT $TEXT" | tr '\n' ' ' | sed 's/\\/\\\\/g; s/"/\\"/g' | cut -c1-900)"
+    JSON_TEXT="$(printf '%s' "$SUBJECT $TEXT" | tr '\r\n\t' '   ' | tr -d '\000-\037' | cut -c1-800 | sed 's/\\/\\\\/g; s/"/\\"/g')"
     if [ -n "${MIKHMON_ALERT_TOKEN:-}" ]; then
-      printf 'header = "Authorization: Bearer %s"\n' "$MIKHMON_ALERT_TOKEN" > "$WORK/curl.conf"
+      CURL_TOK_ESC="$(printf '%s' "$MIKHMON_ALERT_TOKEN" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+      printf 'header = "Authorization: Bearer %s"\n' "$CURL_TOK_ESC" > "$WORK/curl.conf"
       chmod 600 "$WORK/curl.conf"
       curl -fsS --max-time 20 -K "$WORK/curl.conf" \
         -H 'Content-Type: application/json' \
@@ -203,6 +212,13 @@ $TEXT" >/dev/null
     ;;
 esac
 
-printf 'hash=%s\nat=%s\nchannel=%s\n' "$HASH" "$(date +%s)" "$CHANNEL" > "$STATE_FILE.tmp" 2>/dev/null \
-  && mv "$STATE_FILE.tmp" "$STATE_FILE" 2>/dev/null || true
+STATE_PARENT="$(dirname "$STATE_FILE")"
+mkdir -p "$STATE_PARENT" 2>/dev/null || true
+chmod 700 "$STATE_PARENT" 2>/dev/null || true
+STATE_TMP="$(mktemp "${STATE_FILE}.XXXXXX" 2>/dev/null || true)"
+if [ -n "$STATE_TMP" ]; then
+  chmod 600 "$STATE_TMP" 2>/dev/null || true
+  printf 'hash=%s\nat=%s\nchannel=%s\n' "$HASH" "$(date +%s)" "$CHANNEL" > "$STATE_TMP" 2>/dev/null \
+    && mv "$STATE_TMP" "$STATE_FILE" 2>/dev/null || rm -f "$STATE_TMP" 2>/dev/null || true
+fi
 echo "Alert $LEVEL terkirim lewat kanal $CHANNEL."

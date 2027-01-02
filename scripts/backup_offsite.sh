@@ -64,9 +64,28 @@ DEST="${MIKHMON_BACKUP_UPLOAD_DEST:-GANTI_DENGAN_TUJUAN_BACKUP_LUAR_SERVER}"
 TOOL="${MIKHMON_BACKUP_UPLOAD_TOOL:-rsync}"
 SSH_KEY="${MIKHMON_BACKUP_SSH_KEY:-}"
 SSH_PORT="${MIKHMON_BACKUP_SSH_PORT:-22}"
+SSH_KNOWN_HOSTS="${MIKHMON_BACKUP_SSH_KNOWN_HOSTS:-}"
 LOCAL_DIR="${MIKHMON_BACKUP_LOCAL_DIR:-backups-offsite}"
 LOCAL_KEEP="${MIKHMON_BACKUP_LOCAL_KEEP:-7}"
 NAME="$(basename "$BACKUP_DIR")"
+case "$NAME" in
+  ''|-*|*[!A-Za-z0-9._-]*)
+    echo "Ditolak: nama folder backup tidak aman: $NAME" >&2
+    exit 1
+    ;;
+esac
+case "$SSH_PORT" in
+  ''|*[!0-9]*)
+    echo "Ditolak: MIKHMON_BACKUP_SSH_PORT harus angka." >&2
+    exit 1
+    ;;
+esac
+case "$LOCAL_KEEP" in
+  ''|*[!0-9]*)
+    echo "Ditolak: MIKHMON_BACKUP_LOCAL_KEEP harus angka." >&2
+    exit 1
+    ;;
+esac
 
 METHOD=""
 EXT=""
@@ -164,7 +183,13 @@ cp "$WORK/$ARCHIVE.sha256" "$LOCAL_DIR/$ARCHIVE.sha256"
 chmod 600 "$LOCAL_DIR/$ARCHIVE.sha256"
 
 if [ -n "$DEST" ]; then
-  SSH_CMD="ssh -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 -p $SSH_PORT"
+  if [ -n "$SSH_KNOWN_HOSTS" ]; then
+    [ -f "$SSH_KNOWN_HOSTS" ] || { echo "Ditolak: berkas known_hosts SSH tidak ditemukan." >&2; exit 1; }
+    SSH_HOSTKEY_OPTS="-o StrictHostKeyChecking=yes -o UserKnownHostsFile=$SSH_KNOWN_HOSTS"
+  else
+    SSH_HOSTKEY_OPTS="-o StrictHostKeyChecking=accept-new"
+  fi
+  SSH_CMD="ssh -o IdentitiesOnly=yes $SSH_HOSTKEY_OPTS -o ConnectTimeout=20 -p $SSH_PORT"
   if [ -n "$SSH_KEY" ]; then
     [ -f "$SSH_KEY" ] || { echo "Ditolak: kunci SSH backup tidak ditemukan." >&2; exit 1; }
     SSH_CMD="$SSH_CMD -i $SSH_KEY"
@@ -174,7 +199,7 @@ if [ -n "$DEST" ]; then
       command -v rsync >/dev/null 2>&1 || { echo "Ditolak: rsync tidak terpasang." >&2; exit 1; }
       # Tujuan rrsync di host backup membatasi kunci ini hanya menulis
       # folder backup di sana, tanpa shell.
-      rsync -a --timeout=120 -e "$SSH_CMD" \
+      rsync -a --timeout=120 -e "$SSH_CMD" -- \
         "$WORK/$ARCHIVE" "$WORK/$ARCHIVE.sha256" "$DEST"
       # Verifikasi checksum di tujuan sesudah rsync. Dry-run dengan
       # --checksum membandingkan isi tujuan lewat protokol rsync
@@ -182,7 +207,7 @@ if [ -n "$DEST" ]; then
       # berarti arsip dan checksum di tujuan sama persis. Bila masih
       # ada yang akan ditransfer, tujuan belum terbukti dan penanda
       # sukses tidak ditulis.
-      VERIFY_OUT="$(rsync -a --checksum --dry-run --itemize-changes --timeout=120 -e "$SSH_CMD" \
+      VERIFY_OUT="$(rsync -a --checksum --dry-run --itemize-changes --timeout=120 -e "$SSH_CMD" -- \
         "$WORK/$ARCHIVE" "$WORK/$ARCHIVE.sha256" "$DEST")"
       if [ -n "$VERIFY_OUT" ]; then
         echo "Ditolak: verifikasi checksum di tujuan rsync gagal, tujuan berbeda dari arsip lokal:" >&2
@@ -194,12 +219,19 @@ if [ -n "$DEST" ]; then
     scp)
       # shellcheck disable=SC2086
       scp -P "$SSH_PORT" ${SSH_KEY:+-i "$SSH_KEY"} -o IdentitiesOnly=yes \
-        -o StrictHostKeyChecking=accept-new \
+        $SSH_HOSTKEY_OPTS -- \
         "$WORK/$ARCHIVE" "$WORK/$ARCHIVE.sha256" "$DEST/"
-      # Tujuan scp punya shell, checksum dihitung ulang di sana.
+      # Tujuan scp punya shell, checksum dihitung ulang di sana dengan
+      # validasi jalur ketat agar tidak ada injeksi perintah remote.
       DEST_HOST="${DEST%%:*}"
       DEST_PATH="${DEST#*:}"
-      DEST_SHA="$($SSH_CMD "$DEST_HOST" "sha256sum '$DEST_PATH/$ARCHIVE'" | cut -d' ' -f1)"
+      case "$DEST_PATH" in
+        ''|*[!A-Za-z0-9._/@~+-]*)
+          echo "Ditolak: jalur tujuan scp memuat karakter tidak aman." >&2
+          exit 1
+          ;;
+      esac
+      DEST_SHA="$($SSH_CMD "$DEST_HOST" "sha256sum -- '$DEST_PATH/$ARCHIVE'" | cut -d' ' -f1)"
       if [ "$DEST_SHA" != "$ARCHIVE_SHA" ]; then
         echo "Ditolak: checksum arsip di tujuan scp tidak cocok." >&2
         exit 1

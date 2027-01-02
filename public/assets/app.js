@@ -8,7 +8,8 @@
     // tidak tercatat pada access log server. Pindahkan ke formulir lalu
     // hapus dari bilah alamat supaya tidak ikut tersalin atau terlihat.
     if (window.location.hash.indexOf('#token=') === 0) {
-      var token = decodeURIComponent(window.location.hash.slice(7));
+      var token = '';
+      try { token = decodeURIComponent(window.location.hash.slice(7)); } catch (e) { token = ''; }
       var tokenInput = document.querySelector('input[name="token"]');
       if (tokenInput && /^[a-f0-9]{64}$/.test(token)) tokenInput.value = token;
       if (window.history && window.history.replaceState) {
@@ -32,18 +33,17 @@
       render();
     });
     var topbar=document.querySelector('.topbar'); if(topbar){var logout=topbar.querySelector('.logout-form'); topbar.insertBefore(b,logout||null);}else{document.body.appendChild(b);}
-    document.querySelectorAll('form[data-confirm]').forEach(function(form){
-      form.addEventListener('submit', function(event){
-        if (!window.confirm(form.getAttribute('data-confirm') || 'Lanjutkan?')) {
-          event.preventDefault();
-          event.stopImmediatePropagation();
-        }
-      });
-    });
     document.querySelectorAll('form').forEach(function(form){
       form.addEventListener('submit', function(event){
-        if (event.defaultPrevented) return;
-        var submitter=document.activeElement;
+        var submitter = event.submitter || document.activeElement;
+        var confirmMsg = (submitter && submitter.getAttribute && submitter.getAttribute('data-confirm'))
+          || form.getAttribute('data-confirm');
+        if (confirmMsg && !window.confirm(confirmMsg)) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          return;
+        }
+        if (event.defaultPrevented || form.hasAttribute('data-download')) return;
         if(!submitter || submitter.tagName!=='BUTTON') submitter=form.querySelector('button[type="submit"],button:not([type])');
         if(submitter && !submitter.disabled){
           submitter.setAttribute('aria-busy','true');
@@ -101,7 +101,10 @@
       });
     });
     document.querySelectorAll('form').forEach(function(form){
-      form.addEventListener('submit', startProgress);
+      form.addEventListener('submit', function(event){
+        if (event.defaultPrevented || form.hasAttribute('data-download')) return;
+        startProgress();
+      });
     });
 
     if (reduced) return;

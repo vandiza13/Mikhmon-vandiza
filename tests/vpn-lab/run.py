@@ -38,7 +38,8 @@ def agent(path, payload):
     body = json.dumps(payload, separators=(",", ":")).encode()
     timestamp = str(int(time.time()))
     nonce = secrets.token_hex(16)
-    signature = hmac.new(TOKEN.encode(), timestamp.encode() + b"\n" + nonce.encode() + b"\n" + body,
+    signature = hmac.new(TOKEN.encode(),
+                         b"POST\n" + path.encode() + b"\n" + timestamp.encode() + b"\n" + nonce.encode() + b"\n" + body,
                          hashlib.sha256).hexdigest()
     script = (
         "curl -sS -X POST http://127.0.0.1:8797" + path +

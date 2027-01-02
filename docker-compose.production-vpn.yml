@@ -44,6 +44,9 @@ services:
     ports: !override
       - "51820:51820/udp"
       - "1195:1195/tcp"
+    sysctls:
+      net.ipv4.ip_forward: "1"
+      net.ipv4.conf.all.rp_filter: "1"
     environment:
       MIKHMON_VPN_ENDPOINT: vpn.mikhmon.vandiza.com
       MIKHMON_VPN_WIREGUARD_PORT: "51820"
@@ -70,7 +73,7 @@ services:
     # versi plus commit, sama seperti staging dan image aplikasi.
     # Tag production yang selalu ditimpa membuat rollback agent tidak
     # bisa dibedakan versinya.
-    image: mikhmon-vpn-agent:${MIKHMON_IMAGE_TAG:-0.14.5}
+    image: mikhmon-vpn-agent:${MIKHMON_IMAGE_TAG:-0.14.8}
     container_name: mikhmon-production-vpn-agent
     restart: unless-stopped
     logging:
@@ -84,6 +87,7 @@ services:
         condition: service_started
     environment:
       VPN_AGENT_TOKEN: ${MIKHMON_VPN_AGENT_TOKEN:?isi token agent VPN minimal 32 karakter}
+      VPN_ENDPOINT: ${MIKHMON_VPN_ENDPOINT:-vpn.mikhmon.vandiza.com}
       # App dan worker satu namespace, jadi agent cukup loopback.
       # Tidak ada lagi pemanggil dari jaringan Docker.
       VPN_AGENT_LISTEN: 127.0.0.1:8797
@@ -93,13 +97,16 @@ services:
       VPN_AGENT_STATE: /var/lib/mikhmon-vpn
     volumes:
       - mikhmon_vpn_state:/var/lib/mikhmon-vpn
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /run
+    cap_drop:
+      - ALL
     cap_add:
       - NET_ADMIN
     devices:
       - /dev/net/tun:/dev/net/tun
-    sysctls:
-      net.ipv4.ip_forward: "1"
-      net.ipv4.conf.all.rp_filter: "1"
     security_opt:
       - no-new-privileges:true
     mem_limit: 256m

@@ -20,11 +20,18 @@ $isHttps = request_is_https();
 // dipaksa pada production, tidak bergantung pada deteksi skema
 // permintaan, agar header proxy yang hilang tidak menurunkan keamanan.
 $isProduction = app_env() === 'production';
+ini_set('session.use_strict_mode', '1');
+ini_set('session.use_only_cookies', '1');
 session_name('mikhmon_sesi');
 session_set_cookie_params(['httponly' => true, 'samesite' => 'Lax',
     'secure' => $isHttps || $isProduction]);
 session_start();
-if ((!empty($_SESSION['last_seen']) && time() - (int)$_SESSION['last_seen'] > 43200) || (!empty($_SESSION['created_at']) && time() - (int)$_SESSION['created_at'] > 604800)) { $_SESSION = []; session_destroy(); session_start(); }
+if ((!empty($_SESSION['last_seen']) && time() - (int)$_SESSION['last_seen'] > 43200) || (!empty($_SESSION['created_at']) && time() - (int)$_SESSION['created_at'] > 604800)) {
+    $_SESSION = [];
+    session_destroy();
+    session_start();
+    session_regenerate_id(true);
+}
 if (empty($_SESSION['created_at'])) $_SESSION['created_at'] = time();
 $_SESSION['last_seen'] = time();
 header('X-Content-Type-Options: nosniff');
@@ -62,6 +69,23 @@ function account(): ?array {
     $st = central_db()->prepare("SELECT * FROM accounts WHERE id=?");
     $st->execute([(int)$_SESSION['account_id']]);
     $row = $st->fetch() ?: null;
+    $st->closeCursor();
+    if ($row && ($row['role'] ?? '') === 'tenant'
+        && !empty($row['pending_plan_at']) && (string)$row['pending_plan_at'] < date('Y-m-d')
+        && function_exists('sync_account_plan_projection')) {
+        $db = central_db();
+        $db->exec('BEGIN IMMEDIATE');
+        try {
+            sync_account_plan_projection($db, (int)$row['id'], date('Y-m-d'));
+            $db->exec('COMMIT');
+        } catch (Throwable $ex) {
+            try { $db->exec('ROLLBACK'); } catch (Throwable $ignored) {}
+        }
+        $st = $db->prepare("SELECT * FROM accounts WHERE id=?");
+        $st->execute([(int)$row['id']]);
+        $row = $st->fetch() ?: null;
+        $st->closeCursor();
+    }
     if (!$row) {
         clear_account_session_keys();
         return null;
@@ -608,7 +632,8 @@ if ($path === '/auth/google/callback') {
                 audit((int)$current['id'], 'google_reauth_gagal',
                     $purpose . ' ip ' . client_ip());
             }
-            flash('Verifikasi Google segar belum berhasil. Pakai akun Google yang sama dengan akun Mikhmon ini, lalu coba lagi. Secret tidak ditampilkan.', 'err');
+            flash('Verifikasi Google segar belum diterima (Google tidak mengirim autentikasi baru dalam 5 menit terakhir atau akun berbeda). '
+                . 'Agar tidak tertahan, Anda dapat membuat kata sandi Mikhmon lewat tautan email dari halaman Akun lalu gunakan kata sandi itu.', 'err');
             redirect($failRedirect);
         }
         session_regenerate_id(true);
@@ -700,8 +725,11 @@ if ($path === '/daftar') {
         $email = strtolower(trim((string)($_POST['email'] ?? '')));
         $pass = (string)($_POST['password'] ?? '');
         $plan = ($_POST['plan'] ?? 'standar') === 'plus' ? 'plus' : 'standar';
-        if (mb_strlen($name) < 2 || mb_strlen($business) < 2 || !filter_var($email, FILTER_VALIDATE_EMAIL) || (mb_strlen($pass) < 10 || strlen($pass) > 72)) {
-            flash('Periksa kembali isian. Kata sandi 10 sampai 72 karakter.', 'err'); redirect('/daftar');
+        if (mb_strlen($name) < 2 || mb_strlen($name) > 80
+            || mb_strlen($business) < 2 || mb_strlen($business) > 80
+            || !filter_var($email, FILTER_VALIDATE_EMAIL)
+            || (mb_strlen($pass) < 10 || strlen($pass) > 72)) {
+            flash('Periksa kembali isian. Nama dan nama usaha 2 sampai 80 karakter, kata sandi 10 sampai 72 karakter.', 'err'); redirect('/daftar');
         }
         $db = central_db();
         $existing = account_by_email($email);
@@ -772,12 +800,19 @@ if ($path === '/masuk') {
         // login lain commit lebih dulu, terbukti pada uji beban
         // 27 Desember 2026.
         $counts = login_attempt_counts($email, client_ip(), time() - 900);
-        if ($counts['email'] >= 5 || $counts['ip'] >= 20) {
+        if ($counts['email'] >= 5 || $counts['ip'] >= 20
+            || !rate_limit_allow([
+                ['masuk-burst-email:' . hash('sha256', $email), 10, 900],
+                ['masuk-burst-ip:' . hash('sha256', client_ip()), 30, 900],
+            ])) {
             flash('Terlalu banyak percobaan masuk. Tunggu 15 menit lalu coba lagi.', 'err'); redirect('/masuk');
         }
         $acc = account_by_email($email);
-        $hash = $acc['pass_hash'] ?? '$2y$10$usesomesillystringfore7hnbRJHxXVLeakoG8K30oukPsA.ztMG';
-        if (!$acc || !password_verify($pass, $hash) || ($acc['status'] ?? 'active') !== 'active') {
+        $hash = $acc['pass_hash'] ?? '$2y$12$usesomesillystringfore7hnbRJHxXVLeakoG8K30oukPsA.ztMG';
+        // Selalu jalankan password_verify sebelum memeriksa $acc agar waktu
+        // respons email terdaftar dan tidak terdaftar seragam.
+        $passwordOk = password_verify($pass, $hash);
+        if (!$acc || !$passwordOk || ($acc['status'] ?? 'active') !== 'active') {
             login_record_failure($email, client_ip(),
                 isset($acc['id']) ? (int)$acc['id'] : null);
             flash('Email atau kata sandi salah.', 'err'); redirect('/masuk');
@@ -865,6 +900,7 @@ if ($path === '/admin/aktivasi-totp') {
         // terenkripsi pada sesi server, bukan polos, dan panel belum
         // terbuka.
         $authAt = (int)($_SESSION['admin_pending_auth_at'] ?? time());
+        $acc = account_by_id_auth((int)$acc['id']) ?? $acc;
         admin_pending_session_start($acc, 'recovery_ack',
             admin_recovery_ack_session_ttl_seconds(), 'aktivasi', $authAt, time());
         $_SESSION['admin_recovery_codes_enc'] = encrypt_secret(
@@ -886,12 +922,18 @@ if ($path === '/admin/aktivasi-totp') {
         ? 'Recovery code diterima. Demi keamanan, aktivasi TOTP baru wajib selesai sebelum panel dibuka. '
             . 'Secret dan recovery codes lama digugurkan sesudah aktivasi baru ini terkonfirmasi.'
         : 'Kata sandi benar. Sebelum panel dibuka, aktifkan TOTP untuk akun admin ini.';
+    $totpQr = '';
+    try {
+        $totpQr = '<p style="text-align:center">' . qr_svg($pendingSecret['otpauth_uri'], 220) . '</p>';
+    } catch (Throwable $ex) {
+        $totpQr = '<p class="muted small">QR terlalu panjang untuk email admin ini. Masukkan secret manual di bawah ke aplikasi authenticator Anda.</p>';
+    }
     $body = '<div class="card form-narrow"><h1>Aktivasi TOTP admin</h1>'
         . '<p class="muted">' . e($intro) . '</p>'
         . '<p class="muted">Pindai QR ini dengan aplikasi authenticator, lalu masukkan kode 6 digit dari aplikasi. '
         . 'Secret berlaku sampai ' . e(date('H:i', $pendingSecret['expires_at'])) . ' WIB. '
         . 'Jangan kirim QR atau secret ini lewat chat dan jangan simpan tangkapan layarnya di tempat umum.</p>'
-        . '<p style="text-align:center">' . qr_svg($pendingSecret['otpauth_uri'], 220) . '</p>'
+        . $totpQr
         . '<label>Secret manual bila QR tidak bisa dipindai</label>'
         . '<input value="' . e($secretGrouped) . '" readonly autocomplete="off" spellcheck="false">'
         . '<form method="post">' . csrf_field()
@@ -1136,27 +1178,29 @@ if ($path === '/reset-kata-sandi') {
     if ($method === 'POST') {
         check_csrf();
         $ip = client_ip();
-        if (!auth_rate_allow([['reset-konfirmasi-ip:' . $ip, 20, 3600]])) {
+        if (!auth_rate_allow([['reset-konfirmasi-ip:' . hash('sha256', $ip), 20, 3600]])) {
             flash('Terlalu banyak percobaan reset. Tunggu sebentar lalu minta tautan baru.', 'err');
             redirect('/lupa-kata-sandi');
         }
         $pass = (string)($_POST['password'] ?? '');
         $confirm = (string)($_POST['password_confirm'] ?? '');
         if ((mb_strlen($pass) < 10 || strlen($pass) > 72) || $pass !== $confirm) {
+            // Render ulang langsung tanpa redirect agar token mentah tidak
+            // pernah ditulis ke header HTTP Location.
             flash('Kata sandi baru 10 sampai 72 karakter dan harus sama pada kedua kolom.', 'err');
-            redirect('/reset-kata-sandi' . (preg_match('/^[a-f0-9]{64}$/', $token) ? '#token=' . $token : ''));
+        } else {
+            $result = consume_password_reset($token, $pass);
+            if (!$result['ok']) {
+                flash($result['message'], 'err');
+                redirect('/lupa-kata-sandi');
+            }
+            $_SESSION = [];
+            session_regenerate_id(true);
+            $_SESSION['csrf'] = bin2hex(random_bytes(24));
+            $_SESSION['created_at'] = time();
+            flash($result['message']);
+            redirect('/masuk');
         }
-        $result = consume_password_reset($token, $pass);
-        if (!$result['ok']) {
-            flash($result['message'], 'err');
-            redirect('/lupa-kata-sandi');
-        }
-        $_SESSION = [];
-        session_regenerate_id(true);
-        $_SESSION['csrf'] = bin2hex(random_bytes(24));
-        $_SESSION['created_at'] = time();
-        flash($result['message']);
-        redirect('/masuk');
     }
     $body = '<div class="card form-narrow"><h1>Buat kata sandi baru</h1>'
         . '<p class="muted">Sesudah kata sandi diganti, semua sesi masuk lain dikeluarkan. '
@@ -1181,7 +1225,7 @@ if ($path === '/buat-kata-sandi') {
     $token = (string)($_POST['token'] ?? '');
     if ($method === 'POST') {
         check_csrf();
-        if (!auth_rate_allow([['buat-sandi-konfirmasi-ip:' . client_ip(), 20, 3600]])) {
+        if (!auth_rate_allow([['buat-sandi-konfirmasi-ip:' . hash('sha256', client_ip()), 20, 3600]])) {
             flash('Terlalu banyak percobaan. Tunggu sebentar lalu minta tautan baru dari halaman Akun.', 'err');
             redirect('/masuk');
         }
@@ -1189,19 +1233,19 @@ if ($path === '/buat-kata-sandi') {
         $confirm = (string)($_POST['password_confirm'] ?? '');
         if ((mb_strlen($pass) < 10 || strlen($pass) > 72) || $pass !== $confirm) {
             flash('Kata sandi baru 10 sampai 72 karakter dan harus sama pada kedua kolom.', 'err');
-            redirect('/buat-kata-sandi' . (preg_match('/^[a-f0-9]{64}$/', $token) ? '#token=' . $token : ''));
-        }
-        $result = consume_password_setup($token, $pass);
-        if (!$result['ok']) {
-            flash($result['message'], 'err');
+        } else {
+            $result = consume_password_setup($token, $pass);
+            if (!$result['ok']) {
+                flash($result['message'], 'err');
+                redirect('/masuk');
+            }
+            $_SESSION = [];
+            session_regenerate_id(true);
+            $_SESSION['csrf'] = bin2hex(random_bytes(24));
+            $_SESSION['created_at'] = time();
+            flash($result['message']);
             redirect('/masuk');
         }
-        $_SESSION = [];
-        session_regenerate_id(true);
-        $_SESSION['csrf'] = bin2hex(random_bytes(24));
-        $_SESSION['created_at'] = time();
-        flash($result['message']);
-        redirect('/masuk');
     }
     $body = '<div class="card form-narrow"><h1>Buat kata sandi Mikhmon</h1>'
         . '<p class="muted">Tautan ini untuk akun terverifikasi yang belum punya kata sandi, contoh daftar Google. '
@@ -1219,44 +1263,93 @@ if ($path === '/buat-kata-sandi') {
 if (($path === '/webhook/tripay' || $path === '/webhook/duitku') && $method === 'POST') {
     $raw = file_get_contents('php://input') ?: '';
     header('Content-Type: application/json');
+    if (!rate_limit_allow([['webhook-ip:' . hash('sha256', client_ip()), 120, 300]])) {
+        http_response_code(429); echo json_encode(['success' => false]); exit;
+    }
+    $notifyWebhookReview = static function (array $order, string $provider, string $provRef, string $reason): void {
+        audit((int)$order['account_id'], 'payment_webhook_review', $provider . ' ' . $order['reference'] . ' ' . $reason);
+        $adminEmail = envv('MIKHMON_ADMIN_EMAIL');
+        if ($adminEmail !== '') {
+            queue_email($adminEmail, 'Webhook pembayaran butuh pemeriksaan: ' . $order['reference'],
+                "Webhook $provider bertanda tangan sah menerima status PAID untuk order {$order['reference']} "
+                . "(ref $provRef) tetapi pelunasan otomatis ditolak: $reason\n"
+                . "Status order saat ini: {$order['status']}. Periksa manual di panel admin.");
+        }
+    };
     if ($path === '/webhook/tripay') {
         $privateKey = envv('MIKHMON_TRIPAY_PRIVATE_KEY');
-        $signature = $_SERVER['HTTP_X_CALLBACK_SIGNATURE'] ?? '';
+        $signature = (string)($_SERVER['HTTP_X_CALLBACK_SIGNATURE'] ?? '');
+        $event = (string)($_SERVER['HTTP_X_CALLBACK_EVENT'] ?? '');
         $expected = hash_hmac('sha256', $raw, $privateKey);
-        if ($privateKey === '' || !hash_equals($expected, (string)$signature)) {
+        if ($privateKey === '' || !hash_equals($expected, $signature)) {
             http_response_code(403); echo json_encode(['success' => false]); exit;
         }
-        $data = json_decode($raw, true) ?: [];
-        $reference = (string)($data['merchant_ref'] ?? '');
-        $status = strtoupper((string)($data['status'] ?? ''));
-        $amount = (int)($data['amount'] ?? 0);
+        if ($event !== '' && $event !== 'payment_status') {
+            echo json_encode(['success' => true]); exit;
+        }
+        $data = json_decode($raw, true);
+        if (!is_array($data)) {
+            http_response_code(400); echo json_encode(['success' => false]); exit;
+        }
+        $reference = is_string($data['merchant_ref'] ?? null) ? $data['merchant_ref'] : '';
+        $status = strtoupper(is_string($data['status'] ?? null) ? $data['status'] : '');
+        $amount = is_numeric($data['amount'] ?? null) ? (int)$data['amount'] : 0;
+        $provRef = is_string($data['reference'] ?? null) ? $data['reference'] : '';
         $order = payment_order_by_reference($reference);
-        if (!$order || $amount !== (int)$order['amount']) {
+        if (!$order || ($order['provider'] ?? '') !== 'tripay' || $amount !== (int)$order['amount']) {
             http_response_code(422); echo json_encode(['success' => false]); exit;
         }
-        record_payment_event('tripay', 'tripay:' . ($data['reference'] ?? $reference) . ':' . $status, $reference, $raw, $status);
-        if ($status === 'PAID') mark_payment_paid($reference, 'tripay', (string)($data['reference'] ?? ''));
+        $isNew = record_payment_event('tripay', 'tripay:' . ($provRef !== '' ? $provRef : $reference) . ':' . $status, $reference, $raw, $status);
+        if (!$isNew) {
+            echo json_encode(['success' => true]); exit;
+        }
+        if ($status === 'PAID') {
+            $paid = mark_payment_paid($reference, 'tripay', $provRef);
+            if (!$paid['ok']) {
+                $notifyWebhookReview($order, 'tripay', $provRef, (string)($paid['message'] ?? 'gagal'));
+                http_response_code(422); echo json_encode(['success' => false]); exit;
+            }
+        }
         echo json_encode(['success' => true]); exit;
     }
     $merchantCode = envv('MIKHMON_DUITKU_MERCHANT_CODE');
     $apiKey = envv('MIKHMON_DUITKU_API_KEY');
     $data = $_POST;
-    if (!$data) $data = json_decode($raw, true) ?: [];
-    $reference = (string)($data['merchantOrderId'] ?? '');
-    $amount = (int)($data['amount'] ?? 0);
-    $resultCode = (string)($data['resultCode'] ?? '');
-    $signature = (string)($data['signature'] ?? '');
-    $expectedHmac = hash_hmac('sha256', $merchantCode . $amount . $reference, $apiKey);
-    $expectedMd5 = md5($merchantCode . $amount . $reference . $apiKey);
-    if ($merchantCode === '' || $apiKey === '' || (!hash_equals($expectedHmac, $signature) && !hash_equals($expectedMd5, $signature))) {
+    if (!$data) {
+        $decoded = json_decode($raw, true);
+        $data = is_array($decoded) ? $decoded : [];
+    }
+    $reqMerchant = is_scalar($data['merchantCode'] ?? null) ? (string)$data['merchantCode'] : '';
+    $reference = is_scalar($data['merchantOrderId'] ?? null) ? (string)$data['merchantOrderId'] : '';
+    $amountRaw = is_scalar($data['amount'] ?? null) ? trim((string)$data['amount']) : '';
+    $resultCode = is_scalar($data['resultCode'] ?? null) ? (string)$data['resultCode'] : '';
+    $signature = is_scalar($data['signature'] ?? null) ? (string)$data['signature'] : '';
+    $provRef = is_scalar($data['reference'] ?? null) ? (string)$data['reference'] : '';
+    if ($merchantCode === '' || $apiKey === '' || $amountRaw === '' || !preg_match('/^\d+(?:\.00)?$/', $amountRaw)
+        || ($reqMerchant !== '' && !hash_equals($merchantCode, $reqMerchant))) {
+        http_response_code(403); echo json_encode(['success' => false]); exit;
+    }
+    $amount = (int)$amountRaw;
+    $expectedHmac = hash_hmac('sha256', $merchantCode . $amountRaw . $reference, $apiKey);
+    $expectedMd5 = md5($merchantCode . $amountRaw . $reference . $apiKey);
+    if (!hash_equals($expectedHmac, $signature) && !hash_equals($expectedMd5, $signature)) {
         http_response_code(403); echo json_encode(['success' => false]); exit;
     }
     $order = payment_order_by_reference($reference);
-    if (!$order || $amount !== (int)$order['amount']) {
+    if (!$order || ($order['provider'] ?? '') !== 'duitku' || $amount !== (int)$order['amount']) {
         http_response_code(422); echo json_encode(['success' => false]); exit;
     }
-    record_payment_event('duitku', 'duitku:' . ($data['reference'] ?? $reference) . ':' . $resultCode, $reference, $raw !== '' ? $raw : json_encode($data), $resultCode);
-    if ($resultCode === '00') mark_payment_paid($reference, 'duitku', (string)($data['reference'] ?? ''));
+    $isNew = record_payment_event('duitku', 'duitku:' . ($provRef !== '' ? $provRef : $reference) . ':' . $resultCode, $reference, $raw !== '' ? $raw : json_encode($data), $resultCode);
+    if (!$isNew) {
+        echo json_encode(['success' => true]); exit;
+    }
+    if ($resultCode === '00') {
+        $paid = mark_payment_paid($reference, 'duitku', $provRef);
+        if (!$paid['ok']) {
+            $notifyWebhookReview($order, 'duitku', $provRef, (string)($paid['message'] ?? 'gagal'));
+            http_response_code(422); echo json_encode(['success' => false]); exit;
+        }
+    }
     echo json_encode(['success' => true]); exit;
 }
 
@@ -1306,9 +1399,13 @@ if (($path === '/admin/payment-file' || $path === '/app/langganan/file') && $met
         $full = payment_file_dir($kind) . '/' . basename((string)$file);
     }
     if (!$file || !is_file($full)) { http_response_code(404); exit('Berkas tidak ditemukan.'); }
+    $safeRef = preg_replace('/[^A-Za-z0-9-]/', '', $reference);
+    $isPdf = strtolower((string)$mime) === 'application/pdf';
+    header("Content-Security-Policy: default-src 'none'; sandbox");
     header('Content-Type: ' . ($mime ?: 'application/octet-stream'));
-    header('Content-Disposition: inline; filename="pembayaran-' . preg_replace('/[^A-Za-z0-9-]/', '', $reference) . '"');
+    header('Content-Disposition: ' . ($isPdf ? 'attachment' : 'inline') . '; filename="pembayaran-' . $safeRef . ($isPdf ? '.pdf' : '') . '"');
     header('X-Content-Type-Options: nosniff');
+    header('Referrer-Policy: no-referrer');
     header('Cache-Control: private, no-store');
     readfile($full);
     exit;
@@ -1316,6 +1413,7 @@ if (($path === '/admin/payment-file' || $path === '/app/langganan/file') && $met
 
 // ---------- Panel admin Vandiza ----------
 if ($path === '/admin' || $path === '/admin/pelanggan') {
+    admin_no_store_headers();
     $acc = require_admin_full();
     if ($method === 'POST') {
         check_csrf();
@@ -1374,6 +1472,8 @@ if ($path === '/admin' || $path === '/admin/pelanggan') {
                     'matched_payer_name' => (string)($_POST['matched_payer_name'] ?? ''),
                     'matched_paid_at' => (string)($_POST['matched_paid_at'] ?? ''),
                     'note' => (string)($_POST['note'] ?? ''),
+                    'expected_proof_hash' => (string)($_POST['expected_proof_hash'] ?? ''),
+                    'expected_payer_name' => (string)($_POST['expected_payer_name'] ?? ''),
                 ]);
             } else {
                 $r = reject_payment($reference, (int)$acc['id'], (string)($_POST['reason'] ?? ''));
@@ -1467,8 +1567,10 @@ if ($path === '/admin' || $path === '/admin/pelanggan') {
         $actions = '';
         if (in_array($pay['status'], payment_open_statuses(), true)) {
             if (!empty($pay['proof_file'])) {
-                $actions .= '<p><a class="btn ghost small" target="_blank" href="/admin/payment-file?kind=proof&reference=' . e(urlencode($pay['reference'])) . '">Lihat bukti</a></p>'
+                $actions .= '<p><a class="btn ghost small" target="_blank" rel="noopener noreferrer" href="/admin/payment-file?kind=proof&reference=' . e(urlencode($pay['reference'])) . '">Lihat bukti</a></p>'
                     . '<form method="post">' . csrf_field() . '<input type="hidden" name="reference" value="' . e($pay['reference']) . '">'
+                    . '<input type="hidden" name="expected_proof_hash" value="' . e($pay['proof_hash'] ?? '') . '">'
+                    . '<input type="hidden" name="expected_payer_name" value="' . e($pay['payer_name'] ?? '') . '">'
                     . '<label>ID transaksi merchant dari riwayat</label><input name="merchant_txn_id" required maxlength="80" autocomplete="off">'
                     . '<label>Nominal di riwayat merchant, ketik persis dari riwayat</label><input name="matched_amount" required inputmode="numeric" placeholder="Contoh ' . (int)$pay['amount'] . '">'
                     . '<label>Nama pembayar di riwayat merchant, ketik persis dari riwayat</label><input name="matched_payer_name" required maxlength="80" placeholder="Nama dari pelanggan: ' . e($pay['payer_name'] ?? '') . '">'
@@ -1497,7 +1599,7 @@ if ($path === '/admin' || $path === '/admin/pelanggan') {
             . '<td>' . e(payment_provider_label($pay['provider'])) . '<br><span class="badge">' . e(payment_status_label($pay['status'])) . '</span>'
             . (!empty($pay['expires_at']) && $pay['status'] === 'pending' ? '<br><span class="muted small">Berlaku sampai ' . e(date('d M Y H:i', strtotime($pay['expires_at']))) . ' WIB</span>' : '')
             . (!empty($pay['proof_uploaded_at']) ? '<br><span class="muted small">Bukti masuk ' . e(date('d M Y H:i', strtotime($pay['proof_uploaded_at']))) . ' WIB</span>' : '')
-            . (!empty($pay['review_note']) && in_array($pay['status'], ['manual_review','rejected'], true) ? '<br><span class="muted small">' . e($pay['review_note']) . '</span>' : '') . '</td>'
+            . (!empty($pay['review_note']) && in_array($pay['status'], ['manual_review','rejected','awaiting_verification'], true) ? '<br><span class="muted small">' . e($pay['review_note']) . '</span>' : '') . '</td>'
             . '<td>' . $actions . '</td></tr>';
     }
     if (!$payRows) $payRows = '<tr><td colspan="4" class="muted">Belum ada order pembayaran.</td></tr>';
@@ -1980,7 +2082,7 @@ if (str_starts_with($path, '/app')) {
             $valid = function_exists('hotspot_themes') ? array_column(hotspot_themes(), 'slug') : [];
             if (!in_array($slug, $valid, true)) { flash('Tema tidak dikenal.', 'err'); redirect('/app/tema-login'); }
             setting_set($db, 'hotspot_theme', $slug);
-            setting_set($db, 'brand_tagline', trim((string)($_POST['brand_tagline'] ?? '')));
+            setting_set($db, 'brand_tagline', mb_substr(trim((string)($_POST['brand_tagline'] ?? '')), 0, 90));
             flash('Tema login hotspot disimpan. Unduh berkasnya lalu pasang di router.');
             redirect('/app/tema-login');
         }
@@ -2195,12 +2297,12 @@ if (str_starts_with($path, '/app')) {
                 . ($ownerPeer && subscription_active($acc)
                     ? (account_password_is_set($acc)
                         ? '<p class="muted small">Konfigurasi memuat kunci privat owner, jadi kata sandi akun wajib diisi ulang untuk mengunduhnya.</p>'
-                            . '<form method="post" class="row">' . csrf_field()
+                            . '<form method="post" class="row" data-download="1">' . csrf_field()
                             . '<input type="password" name="reveal_password" required autocomplete="current-password" placeholder="Kata sandi akun" style="min-width:240px">'
                             . '<button class="btn ghost" name="action" value="unduh_owner">Unduh konfigurasi WireGuard</button></form>'
                         : (google_reauth_grant_valid($acc, 'reveal_owner')
                             ? '<p class="muted small">Google sudah terverifikasi segar. Unduh konfigurasi sekarang, kesempatan ini berlaku 5 menit dan hanya sekali pakai.</p>'
-                                . '<form method="post">' . csrf_field()
+                                . '<form method="post" data-download="1">' . csrf_field()
                                 . '<button class="btn ghost" name="action" value="unduh_owner_google">Unduh konfigurasi WireGuard sekarang</button></form>'
                             : '<p class="muted small">Konfigurasi memuat kunci privat owner. Akun Google Anda belum punya kata sandi Mikhmon, jadi verifikasi Google segar untuk mengunduhnya, atau buat kata sandi dari halaman Akun.</p>'
                                 . (google_identity_for_account((int)$acc['id']) && google_login_enabled()
@@ -2379,7 +2481,9 @@ if (str_starts_with($path, '/app')) {
                 flash((string)$order['error'], 'err');
                 redirect('/app/langganan');
             }
-            if (!empty($order['checkout_url'])) redirect($order['checkout_url']);
+            if (!empty($order['checkout_url']) && valid_gateway_checkout_url((string)$order['checkout_url'], (string)($order['provider'] ?? ''))) {
+                redirect((string)$order['checkout_url']);
+            }
             if (in_array($order['status'], ['awaiting_verification', 'manual_review'], true)) {
                 flash('Order ' . $order['reference'] . ' sudah ada dan buktinya sedang diperiksa. Jangan membayar lagi untuk order ini.');
             } else {
@@ -2397,8 +2501,9 @@ if (str_starts_with($path, '/app')) {
         $orderRows = '';
         foreach ($st->fetchAll() as $o) {
             $detail = '';
-            if (!empty($o['checkout_url']) && $o['status'] === 'pending') {
-                $detail = '<a class="btn small" href="' . e($o['checkout_url']) . '">Bayar</a>';
+            if (!empty($o['checkout_url']) && $o['status'] === 'pending'
+                && valid_gateway_checkout_url((string)$o['checkout_url'], (string)($o['provider'] ?? ''))) {
+                $detail = '<a class="btn small" rel="noopener noreferrer" href="' . e($o['checkout_url']) . '">Bayar</a>';
             } elseif (in_array($o['status'], payment_open_statuses(), true)) {
                 if ($o['status'] === 'manual_review') {
                     $detail .= '<p><strong>Pembayaran sedang diperiksa manual.</strong><br>'
@@ -2426,7 +2531,7 @@ if (str_starts_with($path, '/app')) {
                         . '. Jangan transfer sebelum kode QRIS muncul di halaman ini. Hubungi Vandiza Tech pukul 08.00 sampai 21.00 WIB bila kode belum muncul.</span></p>';
                 }
                 if (!empty($o['proof_file'])) {
-                    $detail .= '<p><a target="_blank" href="/app/langganan/file?kind=proof&reference=' . e(urlencode($o['reference'])) . '">Lihat bukti yang diunggah</a>'
+                    $detail .= '<p><a target="_blank" rel="noopener noreferrer" href="/app/langganan/file?kind=proof&reference=' . e(urlencode($o['reference'])) . '">Lihat bukti yang diunggah</a>'
                         . (!empty($o['payer_name']) ? '<br><span class="muted small">Nama pembayar: ' . e($o['payer_name']) . '</span>' : '') . '</p>';
                 }
                 $detail .= '<form method="post" enctype="multipart/form-data">' . csrf_field()

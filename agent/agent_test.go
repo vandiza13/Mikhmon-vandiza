@@ -1,15 +1,27 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
+
+func testWGKey(seed byte) string {
+	return base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{seed}, 32))
+}
 
 func testSnapshot() Snapshot {
 	return Snapshot{
@@ -20,9 +32,9 @@ func testSnapshot() Snapshot {
 			{AccountID: 2, Network: "10.77.0.16/29", RouterIP: "10.77.0.17", OwnerIP: "10.77.0.18", APIPort: 8728, WinboxPort: 8291, Plan: "standar", Active: true},
 		},
 		Peers: []Peer{
-			{AccountID: 0, Kind: "god", Protocol: "wireguard", Address: "10.77.0.2", PublicKey: strings.Repeat("A", 43) + "=", Generation: 1, Enabled: true},
-			{AccountID: 1, Kind: "router", Protocol: "wireguard", Address: "10.77.0.9", PublicKey: strings.Repeat("B", 43) + "=", Generation: 1, Enabled: true},
-			{AccountID: 1, Kind: "owner", Protocol: "wireguard", Address: "10.77.0.10", PublicKey: strings.Repeat("C", 43) + "=", Generation: 1, Enabled: true},
+			{AccountID: 0, Kind: "god", Protocol: "wireguard", Address: "10.77.0.2", PublicKey: testWGKey(1), Generation: 1, Enabled: true},
+			{AccountID: 1, Kind: "router", Protocol: "wireguard", Address: "10.77.0.9", PublicKey: testWGKey(2), Generation: 1, Enabled: true},
+			{AccountID: 1, Kind: "owner", Protocol: "wireguard", Address: "10.77.0.10", PublicKey: testWGKey(3), Generation: 1, Enabled: true},
 			{AccountID: 2, Kind: "router", Protocol: "openvpn", Address: "10.77.0.17", Username: "mikhmon-2-router-1", Generation: 1, Enabled: true},
 		},
 	}
@@ -293,4 +305,113 @@ func TestOpenVPNRestartGagalSebelumProsesMenjadwalkanRetry(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatal("loop retry tidak berhenti sesudah retryStop ditutup")
+}
+
+func TestSecurityHardeningAuditV0148(t *testing.T) {
+	// C1: Path traversal pada peer.Username ditolak validateSnapshot.
+	badUser := testSnapshot()
+	badUser.Peers[3].Username = "../openvpn.conf"
+	if err := validateSnapshot(badUser); err == nil {
+		t.Fatal("username path traversal harus ditolak")
+	}
+
+	// C1: peer.Kind tidak valid ditolak sebelum loadOrCreateMaterial.
+	if err := validateProvisionPeer(Peer{
+		AccountID: 1, Kind: "../../etc", Protocol: "openvpn", Address: "10.77.0.9", Generation: 1,
+	}, testSnapshot()); err == nil {
+		t.Fatal("peer.Kind path traversal harus ditolak")
+	}
+	if err := validateProvisionPeer(Peer{
+		AccountID: 0, Kind: "god", Protocol: "wireguard", Address: "10.77.0.2", Generation: 1,
+	}, testSnapshot()); err == nil {
+		t.Fatal("provision god tanpa VPN_AGENT_ALLOW_GOD_PROVISION=1 harus ditolak")
+	}
+
+	// H2: PublicKey tidak valid pada peer frozen tetap ditolak.
+	badFrozen := testSnapshot()
+	badFrozen.Peers[1].Enabled = false
+	badFrozen.Peers[1].PublicKey = "bad\nAllowedIPs = 0.0.0.0/0"
+	if err := validateSnapshot(badFrozen); err == nil {
+		t.Fatal("public key korup pada peer frozen harus ditolak")
+	}
+	zeroKey := testSnapshot()
+	zeroKey.Peers[0].PublicKey = strings.Repeat("A", 43) + "="
+	if err := validateSnapshot(zeroKey); err == nil {
+		t.Fatal("public key all-zero harus ditolak")
+	}
+
+	// H1: api_port == winbox_port tidak menghasilkan set duplikat { 8291, 8291 }.
+	samePort := testSnapshot()
+	samePort.Allocations[0].APIPort = 8291
+	samePort.Allocations[0].WinboxPort = 8291
+	agent := &Agent{allowCIDR: "127.0.0.1/32"}
+	fw := agent.firewallConfig(samePort)
+	if strings.Contains(fw, "{ 8291, 8291 }") {
+		t.Fatalf("nftables tidak boleh memuat set port duplikat:\n%s", fw)
+	}
+	if !strings.Contains(fw, "ip saddr 10.77.0.2 ip daddr 10.77.0.9 tcp dport 8291 accept") {
+		t.Fatalf("aturan port tunggal 8291 tidak ditemukan:\n%s", fw)
+	}
+
+	// H12: allowCIDR ditegakkan di middleware HTTP & HMAC mengikat method+path+response nonce.
+	_, allowNet, _ := net.ParseCIDR("127.0.0.1/32")
+	secAgent := &Agent{
+		stateDir:  t.TempDir(),
+		token:     strings.Repeat("t", 32),
+		allowCIDR: "127.0.0.1/32",
+		allowNet:  allowNet,
+		nonces:    map[string]time.Time{},
+	}
+	handler := secAgent.authenticated(secAgent.handleStatus)
+
+	// IP luar CIDR ditolak 403.
+	reqForeign := httptest.NewRequest(http.MethodPost, "/v1/status", strings.NewReader(`{}`))
+	reqForeign.RemoteAddr = "198.51.100.5:44444"
+	recForeign := httptest.NewRecorder()
+	handler(recForeign, reqForeign)
+	if recForeign.Code != http.StatusForbidden {
+		t.Fatalf("IP di luar allowCIDR harus 403, dapat %d", recForeign.Code)
+	}
+
+	// Tanda tangan untuk /v1/status tidak boleh dipakai pada /v1/rollback.
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
+	nonce := "0123456789abcdef0123456789abcdef"
+	body := []byte(`{}`)
+	mac := hmac.New(sha256.New, []byte(secAgent.token))
+	mac.Write([]byte("POST\n/v1/status\n" + ts + "\n" + nonce + "\n"))
+	mac.Write(body)
+	sig := hex.EncodeToString(mac.Sum(nil))
+
+	reqReplay := httptest.NewRequest(http.MethodPost, "/v1/rollback", bytes.NewReader(body))
+	reqReplay.RemoteAddr = "127.0.0.1:44444"
+	reqReplay.Header.Set("X-Mikhmon-Timestamp", ts)
+	reqReplay.Header.Set("X-Mikhmon-Nonce", nonce)
+	reqReplay.Header.Set("X-Mikhmon-Signature", sig)
+	recReplay := httptest.NewRecorder()
+	secAgent.authenticated(secAgent.handleRollback)(recReplay, reqReplay)
+	if recReplay.Code != http.StatusUnauthorized {
+		t.Fatalf("replay signature lintas path harus 401, dapat %d", recReplay.Code)
+	}
+
+	// Request valid ke /v1/status diterima dan response signature mengikat nonce + status.
+	reqOk := httptest.NewRequest(http.MethodPost, "/v1/status", bytes.NewReader(body))
+	reqOk.RemoteAddr = "127.0.0.1:44444"
+	reqOk.Header.Set("X-Mikhmon-Timestamp", ts)
+	reqOk.Header.Set("X-Mikhmon-Nonce", nonce)
+	reqOk.Header.Set("X-Mikhmon-Signature", sig)
+	recOk := httptest.NewRecorder()
+	handler(recOk, reqOk)
+	if recOk.Code != http.StatusOK {
+		t.Fatalf("request valid harus 200, dapat %d: %s", recOk.Code, recOk.Body.String())
+	}
+	wantRespMac := hmac.New(sha256.New, []byte(secAgent.token))
+	wantRespMac.Write([]byte(nonce + "\n200\n"))
+	wantRespMac.Write(recOk.Body.Bytes())
+	if recOk.Header().Get("X-Mikhmon-Signature") != hex.EncodeToString(wantRespMac.Sum(nil)) {
+		t.Fatal("signature respons harus mengikat nonce dan status HTTP")
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(recOk.Body.Bytes(), &decoded); err != nil || decoded["ok"] != true {
+		t.Fatalf("respons status tidak valid: %s", recOk.Body.String())
+	}
 }

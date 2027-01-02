@@ -18,7 +18,7 @@ COPY scripts /var/www/html/scripts
 COPY VERSION /var/www/html/VERSION
 RUN mkdir -p /var/www/html/storage/tenants \
  && chown -R www-data:www-data /var/www/html/storage \
- && chmod -R a+rX /var/www/html/public /var/www/html/src /var/www/html/scripts && chmod a+r /var/www/html/VERSION && printf 'display_errors=Off\nlog_errors=On\nexpose_php=Off\nsession.cookie_httponly=1\nsession.cookie_samesite=Lax\nupload_max_filesize=5M\npost_max_size=6M\n' > /usr/local/etc/php/conf.d/mikhmon-production.ini \
+ && chmod -R a+rX /var/www/html/public /var/www/html/src /var/www/html/scripts && chmod a+r /var/www/html/VERSION && printf 'display_errors=Off\nlog_errors=On\nexpose_php=Off\nsession.cookie_httponly=1\nsession.cookie_samesite=Lax\nsession.use_strict_mode=1\nsession.use_only_cookies=1\nupload_max_filesize=5M\npost_max_size=6M\n' > /usr/local/etc/php/conf.d/mikhmon-production.ini \
  && sed -i 's|DocumentRoot /var/www/html|DocumentRoot /var/www/html/public|' /etc/apache2/sites-available/000-default.conf \
  && sed -i 's|Listen 80|Listen 8080|' /etc/apache2/ports.conf \
  && sed -i 's|<VirtualHost \*:80>|<VirtualHost *:8080>|' /etc/apache2/sites-available/000-default.conf \

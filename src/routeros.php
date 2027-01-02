@@ -75,28 +75,29 @@ final class RouterOsClient {
             $rawSocket = @socket_import_stream($this->sock);
             if ($rawSocket) @socket_set_option($rawSocket, SOL_TCP, TCP_NODELAY, 1);
         }
-        $r = $this->talk(['/login', '=name=' . $this->user, '=password=' . $this->pass]);
+        try {
+            $r = $this->talk(['/login', '=name=' . $this->user, '=password=' . $this->pass]);
+        } catch (Throwable $ex) {
+            $this->close();
+            return ['ok' => false, 'message' => $ex->getMessage()];
+        }
         if ($this->hasTrap($r)) {
             $this->close();
             return ['ok' => false, 'message' => 'Login API ditolak router. Periksa username dan password API.'];
         }
         return ['ok' => true, 'message' => 'Terhubung ke router.'];
     }
-    private function writeWord(string $w): void {
+    public function __destruct() {
+        $this->close();
+    }
+    private function encodeWord(string $w): string {
         $len = strlen($w);
         if ($len < 0x80) $h = chr($len);
         elseif ($len < 0x4000) $h = chr(($len >> 8) | 0x80) . chr($len & 0xFF);
         elseif ($len < 0x200000) $h = chr(($len >> 16) | 0xC0) . chr(($len >> 8) & 0xFF) . chr($len & 0xFF);
-        elseif ($len < 0x10000000) $h = chr(0xE0) . chr(($len >> 16) & 0xFF) . chr(($len >> 8) & 0xFF) . chr($len & 0xFF);
+        elseif ($len < 0x10000000) $h = chr(($len >> 24) | 0xE0) . chr(($len >> 16) & 0xFF) . chr(($len >> 8) & 0xFF) . chr($len & 0xFF);
         else $h = chr(0xF0) . chr(($len >> 24) & 0xFF) . chr(($len >> 16) & 0xFF) . chr(($len >> 8) & 0xFF) . chr($len & 0xFF);
-        $packet = $h . $w;
-        $written = 0;
-        while ($written < strlen($packet)) {
-            $this->applyRemainingTimeout();
-            $n = fwrite($this->sock, substr($packet, $written));
-            if ($n === false || $n === 0) throw new RuntimeException('Koneksi router terputus saat mengirim perintah.');
-            $written += $n;
-        }
+        return $h . $w;
     }
     private function applyRemainingTimeout(): void {
         $this->checkDeadline();
@@ -150,7 +151,7 @@ final class RouterOsClient {
             $x = $this->readExact(4); if ($x === null) return null;
             $len = (ord($x[0]) << 24) + (ord($x[1]) << 16) + (ord($x[2]) << 8) + ord($x[3]);
         }
-        if ($len > routeros_response_limits()['max_word_bytes']) {
+        if ($len < 0 || $len > routeros_response_limits()['max_word_bytes']) {
             throw new RuntimeException('Respons router terlalu besar.');
         }
         return $len === 0 ? '' : $this->readExact($len);
@@ -167,14 +168,7 @@ final class RouterOsClient {
         $this->bytesRead = 0;
         $packet = '';
         foreach (array_merge($words, ['']) as $w) {
-            $w = (string)$w;
-            $len = strlen($w);
-            if ($len < 0x80) $h = chr($len);
-            elseif ($len < 0x4000) $h = chr(($len >> 8) | 0x80) . chr($len & 0xFF);
-            elseif ($len < 0x200000) $h = chr(($len >> 16) | 0xC0) . chr(($len >> 8) & 0xFF) . chr($len & 0xFF);
-            elseif ($len < 0x10000000) $h = chr(0xE0) . chr(($len >> 16) & 0xFF) . chr(($len >> 8) & 0xFF) . chr($len & 0xFF);
-            else $h = chr(0xF0) . chr(($len >> 24) & 0xFF) . chr(($len >> 16) & 0xFF) . chr(($len >> 8) & 0xFF) . chr($len & 0xFF);
-            $packet .= $h . $w;
+            $packet .= $this->encodeWord((string)$w);
         }
         $written = 0;
         while ($written < strlen($packet)) {
@@ -195,7 +189,10 @@ final class RouterOsClient {
                 }
                 $row = [];
                 $last = end($rows);
-                if ($last && (isset($last['!done']) || isset($last['!trap']) || isset($last['!fatal']))) break;
+                // Sesuai spesifikasi RouterOS API (v6 & v7), kalimat !trap
+                // selalu diikuti !done; berhenti hanya pada !done atau !fatal
+                // agar buffer tidak bergeser pada koneksi persisten.
+                if ($last && (isset($last['!done']) || isset($last['!fatal']))) break;
                 continue;
             }
             if (str_starts_with($w, '!')) { $row[$w] = true; continue; }
@@ -348,10 +345,13 @@ final class RouterOsClient {
 }
 
 function router_client(array $router): RouterOsClient {
+    $host = (string)$router['host'];
     $isVpn = (($router['mode'] ?? '') === 'vpn')
-        && preg_match('/^10\.77\.(?:[0-9]{1,3})\.(?:[0-9]{1,3})$/', (string)$router['host']) === 1;
+        && filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false
+        && str_starts_with($host, '10.77.')
+        && !in_array($host, ['10.77.0.0', '10.77.0.1', '10.77.0.2', '10.77.0.3', '10.77.0.4', '10.77.0.5', '10.77.0.6', '10.77.0.7'], true);
     return new RouterOsClient(
-        (string)$router['host'], (int)$router['api_port'], (string)$router['username'],
+        $host, (int)$router['api_port'], (string)$router['username'],
         decrypt_secret((string)$router['pass_enc']), (($router['mode'] ?? '') === 'nyata-ssl'),
         $isVpn ? true : null, (int)($router['tls_verify'] ?? 1) === 1
     );

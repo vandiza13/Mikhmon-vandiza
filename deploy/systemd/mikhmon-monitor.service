@@ -10,6 +10,10 @@ Type=oneshot
 User=root
 WorkingDirectory=/opt/mikhmon-production/app
 EnvironmentFile=-/etc/mikhmon/monitor.env
+StateDirectory=mikhmon
+StateDirectoryMode=0700
+UMask=0077
+PrivateTmp=yes
 # WARN dan CRIT tidak membuat unit gagal bila alertnya terkirim
 # atau tertahan dedupe. Unit hanya gagal bila alert tidak terkirim,
 # supaya keadaan gagal systemd berarti sinyal benar benar hilang.
