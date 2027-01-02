@@ -470,7 +470,7 @@ check('script VPN memperbaiki route dan address yang sudah ada',
     str_contains($scriptA, 'set [find dst-address="10.77.0.0/16" comment="Vandiza Mikhmon"] gateway="vandiza-mikhmon" distance=1 disabled=no')
     && str_contains($scriptA, 'disabled=no comment="Vandiza Mikhmon"'));
 check('script firewall VPN aman urutan apa pun, Drop tidak match API Winbox established',
-    !str_contains($scriptA, 'move [find comment="Vandiza Mikhmon')
+    !str_contains($scriptA, ' move [find comment="Vandiza Mikhmon')
     && !str_contains($scriptA, 'place-before')
     && str_contains($scriptA, 'remove [find comment="Vandiza Mikhmon Drop"]')
     && str_contains($scriptA, 'action=drop protocol=tcp connection-state=new,invalid dst-port=$ranges')

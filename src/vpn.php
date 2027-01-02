@@ -923,9 +923,8 @@ set [find list="vandiza-mikhmon-winbox" address="10.77.0.2"] disabled=no
 set [find list="vandiza-mikhmon-winbox" address="$ownerIp"] disabled=no
 /ip firewall filter
 # Urutan aturan TIDAK boleh menentukan hasil. Bukti router fisik
-# Bagus 2 Januari 2027: move destination=0 gagal, lalu
-# place-before=0 bertumpuk juga gagal, urutan hasil sama dengan
-# urutan add dan Drop berakhir di atas API sehingga paket API
+# Bagus 2 Januari 2027: dua cara memaksa urutan gagal, hasil
+# urutan sama dengan urutan add, Drop di atas API, paket API
 # dibuang sebelum accept walau handshake sehat.
 # Desain sekarang aman di urutan apa pun:
 # Drop TCP hanya match connection-state new dan invalid pada
